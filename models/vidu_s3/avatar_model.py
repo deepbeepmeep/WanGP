@@ -5,15 +5,17 @@ captions, with up to three reference images. The backbone works at half the outp
 decodes it; the frames are streamed live and recorded with the driving audio."""
 import hashlib
 import json
+import math
 import os
 import tempfile
 import time
+from contextlib import ExitStack, nullcontext
 
 import numpy as np
 import torch
 from accelerate import init_empty_weights
 from tqdm import tqdm
-from mmgp import cuda_graphs, offload, quant_router, runtime
+from mmgp import cuda_graphs, offload, quant_router, runtime, transfer
 from PIL import Image
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
 
@@ -22,12 +24,14 @@ from shared.kernels import vae_ops
 from shared.utils.cancellation import interrupt_checker
 from shared.utils import files_locator as fl
 from postprocessing.model_upsampling import ModelUpsampling
-from shared.utils import live_stream
-from shared.utils.phase_progress import generation_progress, set_phase_status
+from shared.utils import live_edit, live_stream
+from shared.utils.utils import guide_to_float
+from shared.utils.phase_progress import check_abort, generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
-from .avatar_audio import AUDIO_RATE, CHUNK_SAMPLES, CHUNK_TOKENS, HEAD_SAMPLES, HEAD_TOKENS, AvatarAudio, DacEncoder, chunk_audio, live_audio_features, load_audio
+from .avatar_audio import AUDIO_RATE, CHUNK_SAMPLES, CHUNK_TOKENS, HEAD_SAMPLES, HEAD_TOKENS, TOKEN_SAMPLES, AvatarAudio, DacEncoder, chunk_audio, live_audio_features, load_audio
 from .avatar_backbone import BODY_FRAMES, CAPTION_BUCKET, MOTION_JUMP, SINK_CHUNKS, SINK_FRAMES, TIMESTEPS, UPPER_JUMP, WINDOW_CHUNKS, Rows, ViduS3AvatarBackbone, audio_table, video_table
 from .avatar_refiner import ViduS3AvatarRefiner
+from .avatar_preview import AvatarPreview, FirstPass
 from .captions import build_avatar_caption, parse_timeline
 from .vidu_s3_model import FPS, PROGRESS_SECONDS, ViduS3EditingModel, ViduS3TextEncoder, backbone_preset, model_resolution
 
@@ -89,6 +93,15 @@ def _tower_config(config, checkpoint, *, refiner=False):
     return dict(config, video_ffn=widths, video_steps=int(steps))
 
 
+def _encode_pose_chunk(vae, anchor, maps, bias, scale):
+    """One independent VAE sequence. Only its motion latents leave the graph."""
+    from models.wan.modules.vae2_2 import VAEStream
+    stream = VAEStream(vae.encoder)
+    vae.stream_encode(anchor.unsqueeze(0), stream, (bias, scale))
+    latents = [vae.stream_encode(part.unsqueeze(0), stream, (bias, scale)) for part in maps.split(4, dim=1)]
+    return torch.cat(latents, dim=2)[0].flatten(1).T.to(torch.bfloat16).contiguous()
+
+
 class ViduS3AvatarModel(ViduS3EditingModel):
     def __init__(self, model_filename, model_def, text_encoder_filename, dtype=torch.bfloat16, VAE_dtype=torch.bfloat16, save_quantized=False, model_type=None, avatar_options=None):
         self.device = torch.device("cuda")
@@ -138,6 +151,17 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             save_quantized_model(self.backbone, model_type, files[0], torch.bfloat16, None)
             save_quantized_model(self.refiner, model_type, files[1], torch.bfloat16, None, submodel_no=2)
         self.backbone.split_streams()
+        if options.get("pose_adapter"):
+            from .avatar_lora import install_pose_adapter
+            pose_sd, _, _ = offload.load_sd(fl.locate_file("vidu_s3/" + options["pose_adapter"]), writable_tensors=False)
+            install_pose_adapter(self.backbone, pose_sd)
+            del pose_sd
+            # The growing history needs separate graphs for the first pass with pose
+            # and subsequent passes. Keep these across restarts of the camera.
+            for block in self.backbone.vidu_blocks:
+                block._mm_graph_keys = 27
+            for block in self.backbone.audio_blocks:
+                block._mm_graph_keys = 26
         runtime.restore_towers(self.backbone, "caption_blocks", "audio_blocks", "vidu_blocks")
         if self.refinement == "full" and not self.light_refiner:
             runtime.restore_towers(self.refiner, "vidu_blocks")
@@ -157,6 +181,41 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         """The portrait resized to height x width (bicubic, as released) -> its latent (1, channels, 1, height / 16, width / 16)."""
         pixels = torch.from_numpy(np.array(image.resize((width, height), Image.Resampling.BICUBIC))).to(self.device).permute(2, 0, 1).float().div_(127.5).sub_(1)  # (on the GPU: CPU tensor work wakes PyTorch's CPU threads)
         return self._encode_image(pixels)
+
+    def _pose_tokens(self, anchor, guide, size, tile_size):
+        """A fresh causal encode of the previous visible frame and the current pose frames.
+        Discard the anchor latent. No encoder history crosses a chunk boundary."""
+        height, width = size
+        image = np.array(anchor.resize((width, height), Image.Resampling.BICUBIC))
+        first = torch.from_numpy(image).permute(2, 0, 1).unsqueeze(1)
+        stream = self.vae.encode_stream(size, tile_size)
+        latents = []
+        with live_edit.stream_tiles(self.vae.model.encoder, stream, 1 + guide.shape[1] // 4, "Encoding Pose Video", "Generating Video"):
+            # At 480p the Python launches of four encoder passes can take longer
+            # than their GPU work, especially beside the pose worker.
+            if stream.exact is None and height * width <= 512 * 512 and getattr(self.vae, "stream_graphs", False):
+                net = self.vae.model
+                runtime.ensure_loaded(net)
+                with cuda_graphs.scope():
+                    if runtime.weights_resident(net) and cuda_graphs.is_enabled(net):
+                        anchor = guide_to_float(transfer.from_ram(first, self.device)).to(self.vae.dtype)
+                        maps = guide_to_float(transfer.from_ram(guide, self.device))
+                        if maps.shape[-2:] != size:
+                            maps = torch.nn.functional.interpolate(maps.transpose(0, 1), size, mode="bicubic", align_corners=False, antialias=True)
+                            maps = maps.clamp_(-1, 1).transpose(0, 1)
+                        output = cuda_graphs.run(net, anchor, maps.to(self.vae.dtype), *stream.scale, method=_encode_pose_chunk)
+                        return None if self._interrupt or self._early_stop else output
+            for frames in (first, *guide.split(4, dim=1)):
+                pixels = guide_to_float(transfer.from_ram(frames, self.device))
+                if pixels.shape[-2:] != size:
+                    pixels = torch.nn.functional.interpolate(pixels.transpose(0, 1), size, mode="bicubic", align_corners=False, antialias=True)
+                    pixels = pixels.clamp_(-1, 1).transpose(0, 1)
+                latent = self.vae.stream_encode(pixels, stream)
+                if frames is not first:
+                    latents.append(latent)
+                if self._interrupt or self._early_stop:
+                    return None
+        return torch.cat(latents, dim=1).flatten(1).T.to(torch.bfloat16).contiguous()
 
     def _refine(self, video, audio, state, timing=None):
         """The refined output latents of backbone latents video (1, channels, frames, h, w): the first call takes the head and the first chunk
@@ -206,7 +265,20 @@ class ViduS3AvatarModel(ViduS3EditingModel):
         of age (as released), for the frames and for their audio tokens alike."""
         height, width = state["grid"]
         frame, head_dim, shared = height * width, self.backbone.head_dim, self.backbone.shared.sets[parity]
-        frames, tokens = (1, HEAD_TOKENS) if chunk_index == 0 else (BODY_FRAMES, CHUNK_TOKENS)
+        updates = state.get("camera_updates")
+        if not chunk_index:
+            frames, tokens = 1, HEAD_TOKENS
+            row = audio_row = pose_rows = 0
+        elif updates is not None:
+            count, tokens = updates.size(chunk_index - 1)
+            frames = count // 4
+            position, audio_row = updates.position(chunk_index)
+            row, pose_rows = position * frame, frames * frame
+        else:
+            frames, tokens = BODY_FRAMES, CHUNK_TOKENS
+            slot = chunk_index - 1 if chunk_index < SINK_CHUNKS else SINK_CHUNKS - 1 + (chunk_index - SINK_CHUNKS) % WINDOW_CHUNKS
+            row, audio_row = (1 + slot * BODY_FRAMES) * frame, HEAD_TOKENS + slot * CHUNK_TOKENS
+            pose_rows = state.get("pose_rows", 0)
         parts = state["cache"]
         history = sum(part["frames"] for part in parts)
         audio_history = sum(part["tokens"] for part in parts)
@@ -228,7 +300,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if scene is not None and not state["pdd_edges"]:
                     scale = self.backbone.portrait_key_scale if state.get("pdd_body_motion") else 1.
                 focus = state.get("portrait_focus")
-                if chunk_index < SINK_CHUNKS:
+                if chunk_index < (updates.sink if updates is not None else SINK_CHUNKS):
                     scale = 1.
                 elif state.get("portrait_background_changed") and self.backbone.portrait_key_scale == 1.:
                     # The normal three-step model has no changed-scene scale. Reuse
@@ -272,10 +344,8 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 position = end
             torch.cat([item for _, item in sorted(physical)], dim=1, out=shared.audio_history_table[:, :audio_history])
         shared.audio_table[:, :tokens].copy_(audio[:, audio_history:])
-        slot = None if chunk_index < SINK_CHUNKS else (chunk_index - SINK_CHUNKS) % WINDOW_CHUNKS
-        row = (0 if chunk_index == 0 else frame) if slot is None else (SINK_FRAMES + slot * BODY_FRAMES) * frame
-        audio_row = (0 if chunk_index == 0 else HEAD_TOKENS) if slot is None else HEAD_TOKENS + CHUNK_TOKENS * (SINK_CHUNKS - 1 + slot)
-        rows = Rows(state["reference_rows"], history * frame, tokens, audio_history, self.backbone.attended_captions(state["caption_rows"]))
+        references = state["reference_rows"] + pose_rows
+        rows = Rows(references, history * frame, tokens, audio_history, self.backbone.attended_captions(state["caption_rows"]))
         return rows, {"frames": frames, "row": row, "tokens": tokens, "audio_row": audio_row}
 
     def _cache_portrait(self, portrait, audio, state):
@@ -326,14 +396,14 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 yield chunk, None, None
                 return
             height, width = state["grid"]
-            latent = video.T.reshape(1, self.backbone.channels, BODY_FRAMES, height, width)
+            latent = video.T.reshape(1, self.backbone.channels, -1, height, width)
             dac_features = features[offset][:, :64]
             projected[offset] = feature = next_features = None
             yield chunk, latent, dac_features
             if self._early_stop or self._interrupt:
                 return
 
-    def _denoise(self, chunk_index, features, state, next_features=None, timing=None):
+    def _denoise(self, chunk_index, features, state, next_features=None, timing=None, *, preview=None):
         """The backbone latents (frames tokens, channels, BF16) of a chunk after the head; its keys and values go to the cache, its audio
         stream runs with its first step. With dynamic state the layers share graphs even as the history grows. With the next chunk's
         audio features, when a joint pass saves the transfers of the blocks MMGP streams (mmgp.runtime.joint_pass_useful): the chunk's last
@@ -370,10 +440,14 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             if step == last_step:
                 return -TIMESTEPS[1]
             return TIMESTEPS[step - 1] - TIMESTEPS[step]
+        updates = state.get("camera_updates")
+        frames = updates.size(chunk_index - 1)[0] // 4 if updates is not None else BODY_FRAMES
         def graph_ready():
             return state.get("share_startup", False) or len(state["cache"]) == SINK_CHUNKS + WINDOW_CHUNKS
-        # the noise rounded to BF16, then the Euler steps in FP32, the latent rounded to BF16 (as released); drawn in chunk order
-        noise = lambda: torch.randn((BODY_FRAMES * height * width, self.backbone.channels), generator=state["generator"], device="cpu", dtype=torch.float32).to(self.device, non_blocking=True).to(torch.bfloat16).float()  # (rounded on the GPU: a CPU cast wakes PyTorch's CPU threads, which then spin)
+        def noise():
+            # Round on the GPU. A CPU cast wakes PyTorch's CPU threads, which then spin.
+            value = torch.randn((frames * height * width, self.backbone.channels), generator=state["generator"], device="cpu", dtype=torch.float32)
+            return value.to(self.device, non_blocking=True).to(torch.bfloat16).float()
         current = state.pop("started", None)
         # each chunk reads a StepSet: the first, but for a chunk started with the previous chunk's last step (the other set, as it ran)
         if current is None:
@@ -382,7 +456,10 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             video, steps = noise(), schedule
         else:  # its first step ran with the previous chunk's last
             rows, entry, video, parity, steps = current["rows"], current["entry"], current["video"], current["parity"], schedule[1:]
-        clean_sink = chunk_index < SINK_CHUNKS
+        clean_sink = chunk_index < (updates.sink if updates is not None else SINK_CHUNKS)
+        prefix = state.pop("prepared_pass", None)
+        if preview is not None and (clean_sink or len(schedule) < 2 or current is not None):
+            return None
         if len(schedule) == 1:
             # One evaluation reads the chunk's audio and commits both histories. No clean
             # refresh or speculative next step: a joint video call permits only one writer.
@@ -403,9 +480,11 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if step == last_step and not clean_sink:
                     break
                 first = step == first_step
-                self.backbone.prepare_step(step, None, entry["audio_row"] if first else None, parity=parity)
+                self.backbone.prepare_step(step, None, entry["audio_row"] if first and preview is None else None, parity=parity)
                 conditioned = video
-                use_prior = temporal is not None and not clean_sink and not state.get("pdd_motion")
+                # The prior belongs only to the fused early prediction. Short
+                # camera updates also run the last step here until the sink fills.
+                use_prior = first and temporal is not None and chunk_index >= SINK_CHUNKS and not state.get("pdd_motion")
                 if use_prior:
                     previous = state["pdd_previous"].float()
                     conditioned = temporal.condition(video, previous)
@@ -417,7 +496,19 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                     previous = state["pdd_previous"].float()
                     z = video.view(BODY_FRAMES, *previous.shape)
                     conditioned = ((1 - weight) * z + weight * previous).view_as(video)
-                velocity = self.backbone(conditioned, step, rows, audio=features if first else None, parity=parity)
+                if preview is not None:
+                    velocity = self.backbone(conditioned, step, rows, audio=features, parity=parity, prefix=preview)
+                    preview.capture(self.backbone, step, rows, velocity)
+                    return None  # never enter the pass that commits video history
+                if first and prefix is not None and prefix.step == step and prefix.rows == rows:
+                    prefix.install(self.backbone, entry["audio_row"])
+                    velocity = prefix.velocity
+                    if velocity is None:
+                        velocity = self.backbone(conditioned, step, rows, audio=features, parity=parity, prefix=prefix)
+                elif first and "pose" in state:
+                    velocity = self.backbone(conditioned, step, rows, audio=features, parity=parity, pose=state.pop("pose"))
+                else:
+                    velocity = self.backbone(conditioned, step, rows, audio=features if first else None, parity=parity)
                 if velocity is None:
                     return None
                 if use_prior:
@@ -426,7 +517,7 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 if timing is not None:
                     timing.mark(last_mark if step == last_step else "step3" if first else "step2")
         if not clean_sink:  # the last step, alone or with the next chunk's first step
-            self.backbone.prepare_step(last_step, entry["row"], parity=parity)
+            self.backbone.prepare_step(last_step, entry["row"], frames=frames, parity=parity)
             items, following, enabled = [(video, last_step, rows, None, parity)], None, graph_ready()
             if next_features is not None:
                 self._remember(state, entry)  # its rows, written by this pass in each block before the next chunk's step reads them there
@@ -453,20 +544,22 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             return video
         video = video.to(torch.bfloat16)
         # a sink chunk's keys and values are those of its clean frames
-        self.backbone.prepare_step(0, entry["row"], parity=parity)
+        self.backbone.prepare_step(0, entry["row"], frames=frames, parity=parity)
         with cuda_graphs.scope(enabled=graph_ready()):
             if self.backbone(video, 0, rows, parity=parity) is None:
                 return None
         if temporal is not None:
             state["pdd_previous"] = video[-height * width:].clone()
-            if adaptive:
+            if adaptive and chunk_index == 1:
                 state["pdd_local_motion"], state["pdd_upper"] = temporal.opening(video, state["grid"], self.backbone.motion_threshold, state)
         self._remember(state, entry)
         return video
 
     def _remember(self, state, entry):
         cache = state["cache"] + [entry]
-        state["cache"] = cache[:SINK_CHUNKS] + cache[SINK_CHUNKS:][-WINDOW_CHUNKS:] if len(cache) > SINK_CHUNKS + WINDOW_CHUNKS else cache
+        updates = state.get("camera_updates")
+        sink, window = (updates.sink, updates.window) if updates is not None else (SINK_CHUNKS, WINDOW_CHUNKS)
+        state["cache"] = cache[:sink] + cache[sink:][-window:] if len(cache) > sink + window else cache
 
     def _instructed_plan(self, instructions, now, duration, plan, embeddings, latents, stream, preset):
         """The plan (segments, their reference positions, their captions) after live instructions received at time now: the earlier segments
@@ -509,6 +602,46 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             del embeddings[caption]
         return new_segments, new_refs, new_captions
 
+    @torch.no_grad()
+    def _preview_chunk(self, key, chunk, state, encoder, previous, decoder, embeddings, pieces, caption, changes, timing, stopping):
+        """Called only with the feed's GPU turn held, while its reader is asleep before this chunk."""
+        if (stopping() or self._interrupt or chunk < SINK_CHUNKS or previous is None
+                or "started" in state or self.backbone.video is not key):
+            return None
+        draft = AvatarPreview(key, chunk, pieces, caption, changes, timing)
+        wave = torch.from_numpy(draft.samples)[None].to(self.device)
+        draft.features = live_audio_features(encoder, wave, previous)
+        if not stopping():
+            draft.decoder = [entry.to(self.device) if torch.is_tensor(entry) else entry for entry in decoder.cache]
+        backbone = self.backbone
+        if (stopping() or state["reference_rows"] or not caption or backbone.parked or backbone.shared is None
+                or len(backbone.schedule) < 2):
+            return draft
+        embedding = embeddings.get(caption)
+        if embedding is None:
+            if caption not in self.text_encoder_cache:
+                return draft
+            embedding, = self.text_encoder_cache.encode(self.text_encoder.encode, [caption], device=self.device)
+        if len(embedding) > backbone.capacity[0]:
+            return draft
+        runtime.ensure_loaded(backbone)
+        first = FirstPass(stopping, timing)
+        with first.scratch(backbone):
+            projected = backbone.projected_caption(embedding)
+            if projected is None:
+                with cuda_graphs.scope(enabled=state["share_startup"]):
+                    ready = backbone.encode_caption(embedding.to(self.device, torch.bfloat16))
+            else:
+                ready = backbone.encode_caption(None, projected=projected)
+            if ready and not stopping():
+                private = dict(state, **changes, motion_end=chunk, caption_text=caption, caption_rows=len(embedding),
+                               generator=state["generator"].clone_state(), cache=list(state["cache"]))
+                self._denoise(chunk, draft.features, private, preview=first)
+                if first.audio is not None:
+                    draft.prefix = first
+                    timing["video_blocks"] = first.blocks
+        return draft
+
     def _wait_stream(self, stream, waiting, cache_key):
         """A live video waiting for speech (a feed idle between lines): the causal state of its VAE decoder stream goes to RAM meanwhile (other
         videos made in turns, a language model, use the VRAM), and comes back for its next chunk."""
@@ -519,34 +652,212 @@ class ViduS3AvatarModel(ViduS3EditingModel):
 
     @generation_progress
     def generate(self, input_prompt, image_start=None, audio_guide=None, input_ref_images=None, height=None, width=None, frame_num=None, seed=None, callback=None,
-                 VAE_tile_size=None, custom_settings=None, model_upsampling=None, **kwargs):
+                 VAE_tile_size=None, custom_settings=None, model_upsampling=None, input_frames=None, audio_prompt_type="", video_guide=None,
+                 video_prompt_type="", fit_into_canvas=0, fps=FPS, **kwargs):
         self._interrupt = self._early_stop = False
-        if image_start is None or audio_guide is None:
+        vtuber = (self.model_def.get("avatar_options") or {}).get("pose_adapter")
+        soundtrack = "K" in (audio_prompt_type or "")
+        camera_audio = vtuber and soundtrack and live_stream.camera_address(video_guide) is not None
+        if vtuber and audio_guide is None and not camera_audio:
+            raise ValueError("Live VTuber needs a video soundtrack, a camera microphone or Separate Driving Audio.")
+        if image_start is None or (audio_guide is None and not camera_audio):
             raise ValueError("Vidu S3 Avatar needs a portrait (Start Image) and a driving audio")
         seed = 0 if seed is None or seed < 0 else int(seed)
         preset = backbone_preset(width, height)
         portrait = Image.fromarray(image_start.float().add(1).mul(127.5).clamp(0, 255).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy()) if torch.is_tensor(image_start) else image_start.convert("RGB")
         max_chunks = max(1, ((frame_num or 13) - 1) // 12)
-        microphone = live_stream.microphone_address(audio_guide)
-        if microphone is not None:  # a live microphone: the avatar speaks as it is heard, until Early Stop or the video length
-            audio, chunks = live_stream.open_microphone(microphone, AUDIO_RATE), max_chunks  # (or a program's audio feed: live_stream.create_feed)
-        else:
-            audio = load_audio(audio_guide)
-            chunks = min(max_chunks, max(1, -(-audio.shape[-1] // (AUDIO_RATE // 2))))
         listen = (custom_settings or {}).get("live_audio", "off") == "on"
         precision = (custom_settings or {}).get("kv_cache", "bf16")
         idle_modes = (custom_settings or {}).get("idle_kv")
         identity = kwargs.get("identity_portrait")
-        resume = {"identity_portrait": identity} if identity is not None and self.backbone.portrait_key_scale != 1.0 else {}
+        options = {"identity_portrait": identity} if identity is not None and self.backbone.portrait_key_scale != 1.0 else {}
         if kwargs.get("portrait_focus") is not None:
-            resume["portrait_focus"] = kwargs["portrait_focus"]
-        return self._animate(portrait, audio, chunks, input_prompt, input_ref_images or [], preset, seed, callback, VAE_tile_size or 0,
-                             listen, precision, model_upsampling, idle_modes, **resume)
+            options["portrait_focus"] = kwargs["portrait_focus"]
+        with ExitStack() as stack:
+            poses = None
+            camera = False
+            if vtuber:
+                options["live_stats"] = (custom_settings or {}).get("live_stats") == "on"
+            if vtuber and input_frames is None and video_guide is not None:
+                from .avatar_pose import PoseStream
+                mode = video_prompt_type or ""
+                poses = PoseStream(stack, video_guide, "U" in mode, width, height, fit_into_canvas == 2,
+                                   frame_num or 13, self.device, lambda: self._interrupt or self._early_stop, fps, custom_settings,
+                                   portrait=None if "2" in mode else portrait, face_only="1" in mode)
+                max_chunks, camera = poses.chunks, poses.camera
+            elif vtuber:
+                if input_frames is None or input_frames.ndim != 4 or input_frames.shape[0] != 3 or input_frames.shape[1] < 13:
+                    raise ValueError("Live VTuber needs at least 13 control frames at 24 fps.")
+                poses = input_frames
+                max_chunks = min(max_chunks, (poses.shape[1] - 1) // 12)
+            microphone = poses.camera_microphone() if camera and soundtrack else live_stream.microphone_address(audio_guide)
+            if microphone is not None:
+                chunks = max_chunks
+                if camera and not microphone.startswith(live_stream.FEED_PREFIX):
+                    if (custom_settings or {}).get("camera_update", "8") == "8" and not self.light_refiner:
+                        from .avatar_pose import CameraUpdates
+                        poses.updates = CameraUpdates(chunks)
+                    # The microphone owns the output timeline, even when generation
+                    # has to skip video. Keep the OBS source opt-in and local.
+                    delay = None
+                    if (custom_settings or {}).get("obs_output") == "on":
+                        # One microphone window plus a bounded generation and display budget.
+                        delay = (8 if poses.updates is not None else 12) / FPS + (.36 if model_upsampling else .23)
+                    track = live_stream.CameraAudio(AUDIO_RATE, FPS, poses.audio_samples, obs_delay=delay)
+                    audio = poses.microphone = live_stream.LiveMicrophone(microphone, AUDIO_RATE, camera_audio=track)
+                    stack.callback(audio.close)
+                else:
+                    audio = live_stream.open_microphone(microphone, AUDIO_RATE)
+            else:
+                audio = load_audio(audio_guide)
+                if poses is not None and soundtrack:
+                    # The portrait is frame zero. Offset only the conditioning,
+                    # keeping even speech under the opening frame in the recording.
+                    options["source_audio"] = audio
+                    audio = audio[..., AUDIO_RATE // FPS:]
+                    if not audio.shape[-1]:
+                        raise ValueError("Live VTuber needs a soundtrack longer than one video frame.")
+                chunks = min(max_chunks, max(1, -(-audio.shape[-1] // (AUDIO_RATE // 2))))
+            return self._animate(portrait, audio, chunks, input_prompt, input_ref_images or [], preset, seed, callback, VAE_tile_size or 0,
+                                 listen, precision, model_upsampling, idle_modes, poses=poses, **options)
+
+    def _warm_camera_audio(self, encoder, updates, silence):
+        # The short webcam cadence alternates between two speech window sizes.
+        # Recording them after the microphone starts can skip the next picture
+        # window. Reuse the silent head's zero-padded history without consuming
+        # audio or changing the state handed to the first real update.
+        models = (encoder.dac, encoder.wav2vec)
+        with cuda_graphs.scope():
+            if not any(cuda_graphs.is_enabled(model) for model in models) or not all(runtime.weights_resident(model) for model in models):
+                return
+        for index in range(min(2, updates.count)):
+            if self._interrupt or self._early_stop:
+                return
+            frames, tokens = updates.size(index)
+            if frames == updates.frames:
+                live_audio_features(encoder, silence[..., :tokens * TOKEN_SAMPLES], silence, camera_tokens=tokens)
+
+    def _prepare_camera(self, state, head, audio, portrait, tile_size, chunks, precision):
+        """Pay first-use costs before the microphone opens. No pictures or speech are recorded here."""
+        updates = state.get("camera_updates")
+        count, tokens = updates.size(0) if updates is not None else (12, CHUNK_TOKENS)
+        # Check while the backbone is active. The refiner's first load can park it.
+        with cuda_graphs.scope():
+            warm_motion = cuda_graphs.is_enabled(self.backbone) and not runtime.requires_staging(self.backbone, tower="vidu_blocks")
+        set_phase_status("Preparing Camera Refiner")
+        opening = head.expand(-1, -1, 1 + count // 4, -1, -1).contiguous()
+        refiner_state = dict(state)
+        refined = self._refine(opening, audio.new_zeros((tokens, 64)), refiner_state)
+        if refined is None:
+            return False
+        # A new attention shape otherwise records a graph on every update until
+        # the history fills. Avoid an extra pass over weights on streaming profiles.
+        # The short cadence has two different audio lengths at full history.
+        full = updates.sink + updates.window + 1 if updates is not None else SINK_CHUNKS + WINDOW_CHUNKS
+        steps = min(chunks, full)
+        key = (state["grid"], state["caption_rows"], state["reference_rows"], precision, count)
+        if not warm_motion or getattr(self, "_camera_warm", None) == key:
+            return True
+        height, width = state["grid"]
+        if updates is not None and runtime.weights_resident(self.refiner):
+            # Pay for first-frame and multi-frame decoding on a disposable
+            # stream. Never advance the real decoder or reuse its output.
+            if not self.full_decoder:
+                decoder = self.vae.decode_stream((32 * height, 32 * width), tile_size if self.vae.tiny_decoder else 0)
+                with cuda_graphs.scratch(self.backbone, self.refiner):
+                    for i in range(2):
+                        if self._interrupt or self._early_stop:
+                            return False
+                        frames = self.vae.stream_decode(refined[0, :, i:i + 1], decoder)
+                        vae_ops.pack_rgb([frames])
+                del decoder, frames
+            # Subsequent refinement includes the DAC tail. Both regular
+            # speech lengths have a different signature from the opening.
+            for i in range(1, min(3, chunks)):
+                length, size = updates.size(i)
+                if self._interrupt or self._early_stop:
+                    return False
+                if length == count and self._refine(opening[:, :, 1:], audio.new_zeros((size, 64)), refiner_state) is None:
+                    return False
+        del refined, refiner_state
+        set_phase_status("Preparing Camera Motion")
+        maps = torch.zeros((count, 32 * height, 32 * width, 3), dtype=torch.uint8, device="cpu").permute(3, 0, 1, 2)
+        pose = self._pose_tokens(portrait, maps, (16 * height, 16 * width), tile_size)
+        if pose is None:
+            return False
+        # Only the portrait is valid in the live history. The scratch pass writes
+        # later slots, which live updates overwrite before they can attend to them.
+        scratch = dict(state, generator=torch.Generator(device="cpu").manual_seed(0))
+        for index in range(1, steps + 1):
+            if self._interrupt or self._early_stop:
+                return False
+            length, size = updates.size(index - 1) if updates is not None else (count, tokens)
+            scratch["pose"] = pose[:length // 4 * height * width]
+            if self._denoise(index, audio.new_zeros((size, audio.shape[1])), scratch) is None:
+                return False
+        if steps == full:
+            self._camera_warm = key
+        return True
+
+    def _publish_camera(self, stream, refined, decoder, captures, state, tile_size, upsampler=None):
+        """Publish each decoded latent before doing feedback for the next update."""
+        if decoder.first:
+            captures = [captures[0] - 1 / FPS, *captures]
+        first, previous = state.get("camera_position", (0, 0))
+        # A skipped interval holds the previous picture. The audio never jumps.
+        skipped = state.get("camera_skips", 0)
+        track = stream.timed if isinstance(stream.timed, live_stream.CameraAudio) else None
+        # A skip may leave a partial update. Its audio features can use padding,
+        # but the output must end on the microphone's clock.
+        limit = len(captures)
+        if track is not None:
+            limit = min(limit, track.limit // track.frame_samples + 1 - first - skipped)
+        times = [(first + skipped + i) / FPS for i in range(limit)]
+        if stream.stats is not None and limit:
+            # Each retained latent goes to the upsampler separately, including
+            # the single opening portrait. Count the whole microphone window once.
+            parts = 1 + (limit - 1 + 3) // 4 if decoder.first else (limit + 3) // 4
+            stream.stats.camera_input(captures[:limit], FPS, FPS, parts=parts if upsampler is not None else 1)
+        if upsampler is None:
+            stream.start_chunk(times, limit, FPS)
+        publish = stream.publish if upsampler is None else upsampler.publish
+        offset = submitted = 0
+        with cuda_graphs.scratch(self.backbone, self.refiner):
+            for index in range(refined.shape[2]):
+                frames = self.vae.stream_decode(refined[0, :, index:index + 1], decoder)
+                feedback = frames[:, -1] if index == refined.shape[2] - 1 and self.refinement == "full" else None
+                output, frames = [frames], None
+                pixels = vae_ops.pack_rgb(output).cpu().numpy()
+                start, end = offset, min(limit, offset + len(pixels))
+                if upsampler is not None and track is not None and track.obs_delay and end > start and first + start:
+                    # Leave one frame interval for upsampling and transport.
+                    # Always keep the latest image in the group and the opening portrait.
+                    late = time.perf_counter() - captures[start] + 1 / FPS - track.obs_delay
+                    start += min(end - start - 1, max(0, math.ceil(late * FPS)))
+                if start < end:
+                    publish(pixels[start - offset:end - offset], times[start:end], captures[start:end])
+                    submitted += 1
+                offset += len(pixels)
+                if feedback is not None:
+                    state["reference"] = self._feedback(feedback, tile_size)
+                    feedback = None
+        state["camera_position"] = first + offset, previous + submitted
+        if upsampler is not None:
+            # Each retained latent is one upsampler submission. Only wait for the previous
+            # update, leaving this one in flight while the next is generated.
+            while previous and not (self._interrupt or self._early_stop) and not stream.wait_for_chunk(previous):
+                check_abort()
+                if upsampler.error is not None:
+                    raise upsampler.error
+        return Image.fromarray(pixels[-1])
 
     def _animate(self, portrait, audio, chunks, prompt, ref_images, preset, seed, callback, tile_size, listen=False, precision="bf16", model_upsampling=None, idle_modes=None,
-                 *, identity_portrait=None, portrait_focus=None):
+                 *, identity_portrait=None, portrait_focus=None, poses=None, live_stats=False, source_audio=None):
         lr_height, lr_width = model_resolution(portrait.width, portrait.height, preset)
         duration = chunks / 2
+        updates = getattr(poses, "updates", None)
+        if updates is not None:
+            chunks = updates.count
         segments = parse_timeline(prompt, duration)
         # each segment's reference images (1-based positions; all of them when it names none): its caption numbers them <Image1>... in that order
         segment_refs = [tuple(range(1, len(ref_images) + 1)) if refs is None else tuple(refs) for _, _, _, refs in segments]
@@ -562,22 +873,38 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             return None
         encoder = AvatarAudio(self.dac, self.wav2vec, self.extractor, self.device)
         live = isinstance(audio, live_stream.LiveMicrophone)
-        soundtracks, timing = [], None
-        if live:  # each chunk's 0.5 s read and encoded when the model gets to it (the released live path), the soundtrack what was read
+        track = audio.camera_audio if live else None
+        soundtracks, timing, prepared = [], None, None
+        if live:  # Encode just the microphone window paired with this update.
             previous = {"wave": None}
 
             def chunk_features(chunk, start, count, following=False):
-                nonlocal timing
+                nonlocal timing, prepared
                 if following:
                     wave = audio.read_following(CHUNK_SAMPLES)
                 else:
-                    wave = torch.zeros((1, 2, HEAD_SAMPLES), device=self.device) if chunk == 0 else audio.read(CHUNK_SAMPLES)
+                    wave = torch.zeros((1, 2, HEAD_SAMPLES), device=self.device) if chunk == 0 else audio.read(count * TOKEN_SAMPLES)
                 if wave is None:  # a simulated microphone (a file) played to its end
                     return None
                 if not following and isinstance(audio, live_stream.LiveFeed) and audio.chunk_timing is not None:
                     timing, audio.chunk_timing = _ChunkTiming(audio.chunk_timing), None
+                if prepared is not None and not following:
+                    if prepared.matches(cache_key, chunk, wave):
+                        previous["wave"] = torch.from_numpy(wave)[None].to(self.device)
+                        prepared.timing["video_reused"] = True
+                        return prepared.features
+                    prepared = None
                 wave = (wave if torch.is_tensor(wave) else torch.from_numpy(wave)[None]).to(self.device)  # features on the GPU, as file_features: CPU tensor work wakes PyTorch's CPU threads, which then spin
-                features, previous["wave"] = live_audio_features(encoder, wave, previous["wave"]), wave
+                if track is not None and track.history is not None:
+                    previous["wave"] = torch.from_numpy(track.history)[None].to(self.device)
+                if updates is None:
+                    features, previous["wave"] = live_audio_features(encoder, wave, previous["wave"]), wave
+                else:
+                    # Preserve a half second of speech context even for shorter camera reads.
+                    history = previous["wave"]
+                    features = live_audio_features(encoder, wave, history, camera_tokens=count)
+                    previous["wave"] = (torch.nn.functional.pad(wave, (CHUNK_SAMPLES - wave.size(-1), 0)) if history is None
+                                        else torch.cat((history, wave), dim=-1)[..., -CHUNK_SAMPLES:])
                 return features
 
             def soundtrack():
@@ -591,20 +918,40 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             chunk_features = lambda chunk, start, count: file_features[start:start + count]
             wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
             wav.close()
-            _write_wav(wav.name, chunk_audio(audio, chunks)[0])
+            # Separate audio starts after the portrait. A performance's own
+            # soundtrack already has that frame and starts at time zero.
+            audio_delay = 1 / FPS if source_audio is None else 0.
+            samples = chunk_audio(audio, chunks) if source_audio is None else source_audio[..., :chunks * CHUNK_SAMPLES + AUDIO_RATE // FPS]
+            _write_wav(wav.name, samples[0])
+            del samples
             soundtracks.append(wav.name)
-            soundtrack = lambda: (wav.name, 1 / FPS)
-        # the head frame is shown before the audio starts: the audio follows it by one frame (as released)
+            soundtrack = lambda: (wav.name, audio_delay)
         # DLSS chosen in Post Processing: the frames go through it a chunk at a time, on a thread of its own, before they are shown
         scale = 1 if self.refiner is None else 2
-        upsampler = None if model_upsampling is None else ModelUpsampling(model_upsampling, scale * lr_width, scale * lr_height, FPS, None)
+        pose_stream = poses if poses is not None and not torch.is_tensor(poses) else None
+        camera = pose_stream is not None and pose_stream.camera
+        performance = pose_stream is not None and not camera
+        rate = pose_stream.rate if performance else FPS
+        upsampler = None if model_upsampling is None else ModelUpsampling(model_upsampling, scale * lr_width, scale * lr_height, rate, None, camera=camera)
+        timed = track or False
+        if performance and pose_stream.source is not None:
+            timed = pose_stream.source.recording_timing(upsampler.multiplier if upsampler else 1)
         # a program feeding the audio (the Avatar plugin's conversations) shows the frames itself and keeps no recording
-        stream = live_stream.LiveStream(FPS if upsampler is None else upsampler.fps_out, record=not isinstance(audio, live_stream.LiveFeed), audio_source=soundtrack,
-                                        controls=self.model_def.get("live_controls"), references=ref_images, listen=(wav.name, 1 / FPS) if listen and not live else None,
+        stream = live_stream.LiveStream(rate if upsampler is None else upsampler.fps_out, record=not isinstance(audio, live_stream.LiveFeed), audio_source=soundtrack,
+                                        timed=timed, stats=live_stats,
+                                        controls=self.model_def.get("live_controls"), references=ref_images, listen=soundtrack() if listen and not live else None,
                                         duration=None if live else duration)  # a file's length: the live view waits as long as the model's pace needs
         publish = stream.publish if upsampler is None else upsampler.publish
+        if camera:
+            stream.camera_preview = "smooth"
+        elif live_stats:
+            stream.stats.count_skips = False
         if upsampler is not None:
             upsampler.sink = stream.publish
+            if camera:
+                upsampler.on_chunk = stream.start_chunk
+            elif live_stats:
+                upsampler.on_chunk = stream.stats.start_chunk
         if isinstance(audio, live_stream.LiveFeed):  # the program feeding the audio shows the frames itself
             audio.attach(stream)
         keep, total = False, chunks + 1
@@ -625,15 +972,37 @@ class ViduS3AvatarModel(ViduS3EditingModel):
             # live: room for two caption buckets from the start, so that a longer caption given later (an avatar's lines run 250-300 tokens)
             # does not make new caption buffers, which drops the blocks' CUDA graphs (reserve)
             caption_rows = max(max(len(embedding) for embedding in embeddings.values()), 2 * CAPTION_BUCKET if live else 0)
-            self.backbone.open_cache(frame, caption_rows, max(sum(tokens[ref - 1] for ref in refs) for refs in segment_refs), self.device, precision, cache_key, idle_modes)
-            state["share_startup"] = self.backbone.video_cache.ring is not None
+            pose_rows = BODY_FRAMES * frame if poses is not None else 0
+            pose_anchor = portrait
+            state["pose_rows"] = pose_rows
+            capacity = pose_rows + max(sum(tokens[ref - 1] for ref in refs) for refs in segment_refs)
+            self.backbone.open_cache(frame, caption_rows, capacity, self.device, precision, cache_key, idle_modes)
+            if pose_stream is not None and pose_stream.graph_dispatch_lock is not None:
+                self.backbone.video_cache.commit_guard = pose_stream.graph_dispatch_lock
+            state["share_startup"] = self.backbone.video_cache.ring is not None or (pose_stream is not None and pose_stream.camera)
+            if updates is not None:
+                state["camera_updates"] = updates
             state["reference_rows"] = 0
             if self.refiner is not None:
                 state["reference"] = self._portrait_latent(portrait, 2 * lr_height, 2 * lr_width)
             decode_tile = tile_size if self.full_decoder or self.vae.tiny_decoder else 0
             decode_stream = self.vae.decode_stream((scale * lr_height, scale * lr_width), decode_tile)
             if isinstance(audio, live_stream.LiveFeed):  # waiting for speech: its decoder's causal state leaves the VRAM meanwhile
-                audio.model_waits = lambda waiting: self._wait_stream(decode_stream, waiting, cache_key)
+                def preview_chunk(*args):
+                    return self._preview_chunk(cache_key, chunk, state, encoder, previous["wave"], decode_stream, embeddings, *args)
+
+                def model_waits(waiting):
+                    nonlocal prepared
+                    audio.preview_chunk = None
+                    if not waiting:
+                        prepared, audio.prepared_chunk = audio.prepared_chunk, None
+                        if prepared is not None and prepared.key is cache_key and prepared.chunk == chunk and prepared.decoder is not None:
+                            decode_stream.cache, prepared.decoder = prepared.decoder, None
+                            return
+                    self._wait_stream(decode_stream, waiting, cache_key)
+                    if waiting:
+                        audio.preview_chunk = preview_chunk
+                audio.model_waits = model_waits
             if callback is not None:
                 callback(-1, None, True, override_num_inference_steps=total, progress_unit="chunks")
             segment, active_refs, previewed, progressed, pending = None, (), False, 0.0, None
@@ -644,14 +1013,47 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 prompt_time = max(0, chunk - 1) * 0.5
                 start = 0 if chunk == 0 else HEAD_TOKENS + (chunk - 1) * CHUNK_TOKENS
                 count = HEAD_TOKENS if chunk == 0 else CHUNK_TOKENS
+                if updates is not None and chunk:
+                    prompt_time = updates.offset(chunk - 1) / FPS
+                    start = HEAD_TOKENS + updates.tokens(chunk - 1)
+                    count = updates.size(chunk - 1)[1]
                 # live: the audio first (a feed may wait in its read for the next words), then the instructions given meanwhile, for this chunk
                 if isinstance(audio, live_stream.LiveFeed):
                     # Let speech build a lead only where a tower can use it. Placement may change while
                     # the turn is away, so recheck below before actually claiming a second chunk.
                     audio.joint_reads = chunk >= SINK_CHUNKS and not stream.instructions_waiting and any(self._batch_towers(state))
+                captures = display_times = None
+                if pose_stream is not None and chunk:
+                    packet = pose_stream.take()
+                    if packet is None:
+                        if chunk == 1 and not (self._interrupt or self._early_stop):
+                            raise ValueError("Live VTuber did not receive a complete motion update.")
+                        break
+                    pose_frames, stamps = packet
+                    if camera:
+                        captures = stamps
+                    else:
+                        display_times = stamps
+                    if track is not None:
+                        # The next prefetch can advance the conditioning cursor.
+                        state["camera_skips"] = track.skipped_frames
+                        prompt_time += track.skipped_frames / FPS
+                        # The last camera frame arrives before the microphone window ends.
+                        # Encode its poses with the previous decoded anchor while speech accumulates.
+                        state["pose"] = self._pose_tokens(pose_anchor, pose_frames, (lr_height, lr_width), tile_size)
+                        pose_frames = packet = None
+                        if state["pose"] is None:
+                            break
                 chunk_audio_features = chunk_features(chunk, start, count) if live else None
                 if live and chunk_audio_features is None:
                     break
+                if chunk == 0 and camera and track is not None and updates is not None:
+                    self._warm_camera_audio(encoder, updates, previous["wave"])
+                    if self._interrupt or self._early_stop:
+                        break
+                if pose_stream is not None and 0 < chunk < chunks:
+                    # The read has consumed this window. Prepare the next while encoding and generating this one.
+                    pose_stream.prefetch()
                 if timing is not None:
                     timing.mark("audio")
                 missing = self.backbone.use(cache_key)
@@ -675,7 +1077,8 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                     # motion pair only during that interval. A new live batch supersedes it immediately.
                     motion = batches[-1][0].get("motion_seconds", 0) if batches[-1] else 0
                     state["motion_end"] = chunk + round(motion * 2)
-                    if self.backbone.reserve(max(len(embeddings[caption]) for caption in captions), max(sum(latents[ref - 1].shape[-2] * latents[ref - 1].shape[-1] for ref in refs) for refs in segment_refs)):
+                    capacity = pose_rows + max(sum(latents[ref - 1].shape[-2] * latents[ref - 1].shape[-1] for ref in refs) for refs in segment_refs)
+                    if self.backbone.reserve(max(len(embeddings[caption]) for caption in captions), capacity):
                         active_refs, state["reference_rows"], state["caption_text"] = (), 0, None  # new buffers: the caption and references encoded again
                     segment = None
                     if timing is not None:
@@ -721,9 +1124,23 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                     if chunk_audio_features is None:
                         break
                 audio_features = chunk_audio_features.to(self.device)
+                if prepared is not None:
+                    if prepared.matches_direction(state) and chunk >= state.get("motion_end", 0):
+                        state["prepared_pass"] = prepared.prefix
+                    prepared = None
                 if chunk == 0:  # the head: the portrait's keys and values at t = 0
                     if not self._cache_portrait(head, audio_features, state):
                         break
+                    if camera and track is not None and callback is not None:
+                        # The gallery's first refresh can occupy the Gradio event loop
+                        # for hundreds of milliseconds. Do it before live audio starts.
+                        callback(0, stream.preview(poster=portrait), False, override_num_inference_steps=total, progress_unit="chunks")
+                        previewed, progressed = True, time.perf_counter()
+                    if (pose_stream is not None and pose_stream.microphone is not None and self.refiner is not None
+                            and not self.light_refiner and 4 * frame <= REFINER_GRAPH_FRAME_TOKENS):
+                        if not self._prepare_camera(state, head, audio_features, portrait, tile_size, chunks, precision):
+                            break
+                        set_phase_status("Generating Video")
                     if identity is not None:
                         head_audio = audio_features
                     pending = head
@@ -733,7 +1150,15 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 features, following = [audio_features], None
                 joint_audio = joint_video = False
                 last = chunk
-                if (SINK_CHUNKS <= chunk < chunks and not stream.instructions_waiting
+                if poses is not None and track is None:
+                    if pose_stream is None:
+                        start_frame = 1 + (chunk - 1) * 12
+                        pose_frames = poses[:, start_frame:start_frame + 12]
+                    state["pose"] = self._pose_tokens(pose_anchor, pose_frames, (lr_height, lr_width), tile_size)
+                    pose_frames = packet = None
+                    if state["pose"] is None:
+                        break
+                elif (poses is None and SINK_CHUNKS <= chunk < chunks and not stream.instructions_waiting
                         and (not live or isinstance(audio, live_stream.LiveFeed) and audio.can_read_following(CHUNK_SAMPLES))):
                     joint_audio, joint_video = self._batch_towers(state)
                 while (joint_audio or joint_video) and last < chunks and not stream.instructions_waiting and not (self._interrupt or self._early_stop):
@@ -788,20 +1213,29 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                         break
                     if timing is not None and self.refiner is not None:
                         timing.mark("refine")
-                    with cuda_graphs.scratch(self.backbone, self.refiner):
-                        frames = torch.cat([self.vae.stream_decode(refined[0, :, index:index + 1], decode_stream) for index in range(refined.shape[2])], dim=1)
-                        if timing is not None:
-                            timing.mark("decode")
-                        if self.refinement == "full":
-                            state["reference"] = self._feedback(frames[:, -1], tile_size)
+                    if captures is not None:
+                        pose_anchor = self._publish_camera(stream, refined, decode_stream, captures, state, tile_size, upsampler)
+                    else:
+                        with cuda_graphs.scratch(self.backbone, self.refiner):
+                            frames = torch.cat([self.vae.stream_decode(refined[0, :, index:index + 1], decode_stream) for index in range(refined.shape[2])], dim=1)
                             if timing is not None:
-                                timing.mark("referenceFrame")
-                    output, frames = [frames], None
-                    pixels = vae_ops.pack_rgb(output).cpu().numpy()
-                    if timing is not None:
-                        timing.finish()
-                        timing = None
-                    publish(pixels)
+                                timing.mark("decode")
+                            if self.refinement == "full":
+                                state["reference"] = self._feedback(frames[:, -1], tile_size)
+                                if timing is not None:
+                                    timing.mark("referenceFrame")
+                        output, frames = [frames], None
+                        pixels = vae_ops.pack_rgb(output).cpu().numpy()
+                        if poses is not None:
+                            pose_anchor = Image.fromarray(pixels[-1])
+                        if timing is not None:
+                            timing.finish()
+                            timing = None
+                        if display_times is not None:
+                            if display_times:
+                                publish(pose_stream.display_frames(pixels, display_times, chunk), display_times)
+                        else:
+                            publish(pixels)
                     if remember is not None and not self._interrupt:
                         self.backbone.remember_caption(remember)
                         remember = None
@@ -812,13 +1246,19 @@ class ViduS3AvatarModel(ViduS3EditingModel):
                 batch = projected = None
                 if refined is None or self._interrupt:
                     break
+            if track is not None:
+                audio.close()  # End capture before draining queued DLSS frames on Early Stop.
             if upsampler is not None and not self._interrupt:
                 upsampler.close()  # (its last chunks published)
             keep = stream.frames_published > 0 and not self._interrupt
         finally:
+            if pose_stream is not None:
+                pose_stream.close()
+                if self.backbone.video_cache is not None:
+                    self.backbone.video_cache.commit_guard = nullcontext()
             if isinstance(audio, live_stream.LiveFeed):
                 # The feed can outlive the run. Its idle callback holds the decoder's frame cache.
-                audio.model_waits = None
+                audio.model_waits = audio.preview_chunk = audio.prepared_chunk = None
             if upsampler is not None:
                 upsampler.close(abort=True)
             state = features = decode_stream = None

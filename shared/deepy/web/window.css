@@ -3,6 +3,7 @@
 :root:has(body[data-deepy-window]), body[data-deepy-window] { background: transparent; }
 body[data-deepy-window]:not(.no-contour) .chat { border: 1px solid rgba(31, 94, 132, .22) !important; border-radius: 18px !important; }
 .no-input #assistant_chat_controls, .no-input .chat__empty, .no-stats #assistant_chat_stats_block, .no-avatars .chat__avatar, .no-stop .chat__status-pause, .no-stop .chat__status-stop, .no-actions .chat__message-actions { display: none !important; }
+.copy-only .chat__message-actions > :not(.chat__copy-button) { display: none !important; }
 body[data-deepy-window].wide #assistant_chat_panel { width: 100% !important; padding: 0 !important; }
 .wide .chat__message { padding: 0 !important; }
 .wide .chat__message-card { width: 100%; }

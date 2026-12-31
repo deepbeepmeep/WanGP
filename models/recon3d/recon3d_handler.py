@@ -2,6 +2,8 @@
 from models import goals_3d
 from models.grog3d import settings as grog3d
 from models.lingbot_map2 import settings as lingbot
+from models.mundus import settings as mundus
+from models.mundus.mundus_handler import family_handler as worlds
 from models.sam_3d_body import settings as sam_body
 from models.sam_3d_objects import settings as objects
 
@@ -9,7 +11,7 @@ from .prompts import (DA3_DEEPY_INFOS, DA3_INFOS, DEEPY_PROMPT_INFOS, MAPANYTHIN
                       PROMPT_INFOS)
 from .settings import CUSTOM_SETTINGS, MOGE2_MODES
 
-ARCHITECTURES = ["moge2", "mapanything", "da3_points", lingbot.ARCH, grog3d.ARCH, *sam_body.ARCHITECTURES, objects.ARCH]
+ARCHITECTURES = ["moge2", "mapanything", "da3_points", lingbot.ARCH, grog3d.ARCH, *sam_body.ARCHITECTURES, objects.ARCH, *mundus.ARCHITECTURES]
 INFOS = {"moge2": (MOGE2_INFOS, MOGE2_DEEPY_INFOS), "mapanything": (MAPANYTHING_INFOS, MAPANYTHING_DEEPY_INFOS), "da3_points": (DA3_INFOS, DA3_DEEPY_INFOS),
          lingbot.ARCH: (lingbot.INFOS, lingbot.DEEPY_INFOS), grog3d.ARCH: (grog3d.INFOS, grog3d.DEEPY_INFOS)}
 SPECIALITIES = {
@@ -27,13 +29,13 @@ for arch in sam_body.ARCHITECTURES:
     SPECIALITIES[arch] = [sam_body.SPECIALITY]
 
 SETTINGS = {**CUSTOM_SETTINGS, lingbot.ARCH: lingbot.SETTINGS, grog3d.ARCH: grog3d.SETTINGS,
-            objects.ARCH: [], **dict.fromkeys(sam_body.ARCHITECTURES, sam_body.SETTINGS)}
+            objects.ARCH: [], **dict.fromkeys(sam_body.ARCHITECTURES, sam_body.SETTINGS), **dict.fromkeys(mundus.ARCHITECTURES, ())}
 
 
 class family_handler:
     @staticmethod
     def query_supported_types():
-        return ARCHITECTURES
+        return [*ARCHITECTURES, *worlds.query_supported_types()]
 
     @staticmethod
     def query_family_maps():
@@ -45,14 +47,27 @@ class family_handler:
 
     @staticmethod
     def query_family_infos():
-        return goals_3d.family_infos(goals_3d.RECONSTRUCTION)
+        return {**goals_3d.family_infos(goals_3d.RECONSTRUCTION), **worlds.query_family_infos()}
+
+    query_world_explorer = staticmethod(worlds.query_world_explorer)
 
     @staticmethod
     def get_lora_dir(base_model_type):
         return base_model_type
 
     @staticmethod
+    def get_rgb_factors(base_model_type):
+        if base_model_type in worlds.query_supported_types():
+            return worlds.get_rgb_factors(base_model_type)
+        if base_model_type in (mundus.GENERATE, mundus.DEV):
+            from shared.RGB_factors import get_rgb_factors
+            return get_rgb_factors("flux", sub_family="flux2")
+        return None, None
+
+    @staticmethod
     def query_model_def(base_model_type, model_def):
+        if base_model_type in worlds.query_supported_types():
+            return worlds.query_model_def(base_model_type, model_def)
         extra_model_def = {
             "image_outputs": True,
             "mesh_outputs": True,
@@ -73,6 +88,10 @@ class family_handler:
             "prompt_enhancer_def": {"selection": [], "labels": {}, "default": ""},
             "profiles_dir": [base_model_type],
         }
+        if base_model_type in mundus.ARCHITECTURES:
+            if base_model_type != mundus.PANORAMA:
+                del extra_model_def["no_model_swap"]
+            return {**extra_model_def, **mundus.definition(base_model_type)}
         if base_model_type == objects.ARCH:
             del extra_model_def["no_model_swap"], extra_model_def["mesh_navigation"]
             extra_model_def.update(objects.definition())
@@ -114,7 +133,17 @@ class family_handler:
         return extra_model_def
 
     @staticmethod
+    def query_retired_files(model_type):
+        if model_type in worlds.query_supported_types():
+            return worlds.query_retired_files(model_type)
+        return mundus.retired_files() if model_type == mundus.EXPLORE else []
+
+    @staticmethod
     def resolve_runtime_model_def(model_def, runtime_context):
+        if model_def.get("architecture") in worlds.query_supported_types():
+            return worlds.resolve_runtime_model_def(model_def, runtime_context)
+        if model_def.get("architecture") == mundus.DEV:
+            return mundus.dev_runtime(model_def, runtime_context)
         if model_def.get("architecture") == objects.ARCH:
             graphs = ["transformer", "body_transformer"] if "URLs2" in model_def else ["transformer"]
             return dict(model_def, cuda_graphs=graphs, sam_encoders=objects.ENCODERS.get(runtime_context["transformer_quantization"], objects.ENCODERS["bf16"]))
@@ -122,6 +151,10 @@ class family_handler:
 
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
+        if base_model_type in worlds.query_supported_types():
+            return worlds.query_model_files(computeList, base_model_type, model_def)
+        if base_model_type in mundus.ARCHITECTURES:
+            return mundus.files(base_model_type, computeList, model_def)
         if base_model_type == objects.ARCH:
             files = objects.files(model_def or {})
             if not model_def or "sam_encoders" not in model_def or "URLs2" in model_def:
@@ -151,6 +184,16 @@ class family_handler:
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if base_model_type in worlds.query_supported_types():
+            return worlds.validate_generative_settings(base_model_type, model_def, inputs)
+        if base_model_type in mundus.ARCHITECTURES:
+            if base_model_type == mundus.DEV:
+                try:
+                    mundus.select_recovery(model_def, inputs)
+                except ValueError as exc:
+                    return str(exc)
+            photos = (inputs.get("image_refs") or []) if "I" in (inputs.get("video_prompt_type") or "") else []
+            return mundus.validate(base_model_type, inputs.get("prompt"), photos, inputs.get("model_mode"))
         if base_model_type in (*sam_body.ARCHITECTURES, objects.ARCH):
             from shared import config_groups
             if base_model_type == objects.ARCH:
@@ -183,6 +226,15 @@ class family_handler:
 
     @staticmethod
     def load_model(model_filename, model_type, base_model_type, model_def, save_quantized=False, **kwargs):
+        if base_model_type in worlds.query_supported_types():
+            return worlds.load_model(model_filename, model_type, base_model_type, model_def, save_quantized, **kwargs)
+        if base_model_type in mundus.ARCHITECTURES:
+            if base_model_type == mundus.EXPLORE:
+                from models.mundus.progressive import Progressive as Pipeline
+            else:
+                from models.mundus.pipeline import Pipeline
+            model = Pipeline(model_filename, model_type, base_model_type, kwargs.get("text_encoder_filename"), save_quantized)
+            return model, model.pipe()
         if base_model_type == objects.ARCH:
             from models.sam_3d_objects.pipeline import Pipeline
             model = Pipeline(model_filename, model_type, model_def, save_quantized)
@@ -214,7 +266,13 @@ class family_handler:
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
+        if base_model_type in worlds.query_supported_types():
+            return worlds.update_default_settings(base_model_type, model_def, ui_defaults)
         ui_defaults.update({"image_mode": 1, "video_prompt_type": "I", "batch_size": 1, "num_inference_steps": 1, "remove_background_images_ref": 0})
+        if base_model_type in (mundus.GENERATE, mundus.DEV):
+            ui_defaults.update({"video_prompt_type": "", "num_inference_steps": 50 if base_model_type == mundus.DEV else 8, "model_mode": "empty"})
+        if base_model_type == mundus.EXPLORE:
+            ui_defaults.update({"video_prompt_type": "", "num_inference_steps": 8, "model_mode": "live"})
         if base_model_type == objects.ARCH:
             ui_defaults.update({"video_prompt_type": "VA", "model_mode": "objects", "num_inference_steps": 25, "guidance_scale": 7})
         if base_model_type == "moge2":

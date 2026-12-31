@@ -22,6 +22,8 @@ import numpy as np
 from .presets import UNHEARD
 from .recorder import LISTEN_SECONDS, TAIL_SECONDS
 
+from shared import media_process
+
 HEIGHT, WIDTH, CHAT_MIN, CHAT_GROUP = 1080, 1920, 760, 700  # the video; the chat's width: at least CHAT_MIN beside one character, CHAT_GROUP beside a group
 MARGIN, SPACING, RADIUS, RING = 28, 18, 20, 4  # a group's tiles: around and between them, their corners, the speaker's ring
 RATE = 48000
@@ -267,7 +269,7 @@ class _Run:
 def _decode_audio(path, channels=1):
     """Decode voice recordings in mono and media inserts in stereo at RATE."""
     from shared.utils.video_decode import resolve_media_binary
-    result = subprocess.run([resolve_media_binary("ffmpeg"), "-v", "error", "-i", str(path), "-vn", "-ac", str(channels), "-ar", str(RATE), "-f", "f32le", "-"], capture_output=True)
+    result = media_process.run([resolve_media_binary("ffmpeg"), "-v", "error", "-i", str(path), "-vn", "-ac", str(channels), "-ar", str(RATE), "-f", "f32le", "-"], capture_output=True)
     if result.returncode:
         raise ValueError(f"The recording {Path(path).name} could not be read.")
     audio = np.frombuffer(result.stdout, np.float32)
@@ -406,8 +408,8 @@ class _Inserts:
             from shared.utils.video_decode import resolve_media_binary
             filters = (f"fps={self.fps:g},scale={width}:{height}:force_original_aspect_ratio=decrease,"
                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x0a0b10")
-            self.reader = subprocess.Popen([resolve_media_binary("ffmpeg"), "-nostdin", "-v", "error", "-i", clip["path"], "-an",
-                                            "-vf", filters, "-pix_fmt", "bgr24", "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
+            self.reader = media_process.popen([resolve_media_binary("ffmpeg"), "-nostdin", "-v", "error", "-i", clip["path"], "-an",
+                                               "-vf", filters, "-pix_fmt", "bgr24", "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
         data = self.reader.stdout.read(height * width * 3)
         if len(data) == height * width * 3:
             self.picture = np.frombuffer(data, np.uint8)
@@ -847,7 +849,7 @@ def build(store, conversation_id, target, voice_lines, encode_args, audio_args, 
         partial = target.with_name(target.stem + ".part" + target.suffix)
         command = [resolve_media_binary("ffmpeg"), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{WIDTH}x{HEIGHT}", "-framerate", f"{fps:g}",
                    "-i", "-", "-i", sound, *encode_args, *audio_args, "-shortest", *(["-movflags", "+faststart"] if target.suffix.lower() in (".mp4", ".mov") else []), str(partial)]
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = media_process.popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         cache = {}  # (run folder, frame index, tile) -> the frame at its tile's size (tails are shown many times)
 
         def picture(run, index, tile_index):

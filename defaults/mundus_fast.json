@@ -1,0 +1,21 @@
+{
+    "model": {
+        "name": "Mundus Fast – Text or Photos to 3D",
+        "architecture": "mundus_fast",
+        "description": "Generate a 360° panorama from a prompt or up to four photos with Iris-360 Fast, then reconstruct a Gaussian splat scene. For local noncommercial evaluation.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/iris_360_fast_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/iris_360_fast_int8_convrot.safetensors"
+        ],
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/moge3_vitl_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/moge3_vitl_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "A sunlit courtyard with terracotta tiles, climbing vines and a stone fountain",
+    "video_prompt_type": "",
+    "model_mode": "empty",
+    "num_inference_steps": 8,
+    "batch_size": 1
+}

@@ -526,9 +526,13 @@ def apply_rope_cache_heads_inplace(input_tensor: torch.Tensor, rope_cache: RopeC
     work_dtype = torch.float32 if rope_cache.use_fp32_freqs else input_tensor.dtype
     for layout in rope_cache.layouts:
         rows = input_tensor[:, layout.token_start:layout.token_stop]
+        if hasattr(heads, "counter"):
+            if not split_rope(rows, rope_cache, layout, heads.start, dim_head, counter=heads.counter, head_step=heads.step):
+                raise RuntimeError("The rotary layout selected for a CUDA head loop cannot use a device counter")
+            continue
         if split_rope(rows, rope_cache, layout, heads.start, dim_head):
             continue
-        # Keep the native PyTorch rotation and its rounding on unsupported devices or with strict kernel precision.
+        # Keep the native PyTorch rotation and its rounding for unsupported layouts and devices.
         view = rows.reshape(rows.shape[0], *layout.grid_sizes, len(heads), dim_head)
         for axis_index, axis in enumerate(rope_cache.rope_axes):
             cos_axis = layout.axis_cos[axis_index].to(device=rows.device, dtype=work_dtype)

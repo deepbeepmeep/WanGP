@@ -248,10 +248,11 @@ class CastPhotos:
                          "prompt and input guidance. For silent scenes omit voice samples.")
             return {**result, "note": note}
 
-    def take_note(self):
+    def take_note(self, *, preview=False):
         with self.lock:
             if not self.pending:
                 return ""
             note = " Updated gallery photos from the current scene: " + ", ".join(self.pending.values()) + "."
-            self.pending.clear()
+            if not preview:
+                self.pending.clear()
             return note

@@ -7,7 +7,7 @@ from functools import cached_property
 from pathlib import Path
 
 import gradio as gr
-from shared.utils.plugins import WAN2GPPlugin
+from shared.utils.plugins import WAN2GPPlugin, WorkspaceSession
 
 from . import intelligence
 from .store import Store
@@ -64,7 +64,7 @@ class WanDiniPlugin(WAN2GPPlugin):
         self.register_web_app("/wandini", self.create_web_app)
         self.register_workspace_provider(self.owns_workspace, self.prepare_workspace_delete, icon=self.deepy_workspace_icon,
                                          picker_svg=(Path(__file__).parent / "web" / "wand.svg").read_text(encoding="utf-8"),
-                                         legacy_icon=self.legacy_workspace_icon)
+                                         legacy_icon=self.legacy_workspace_icon, history_sessions=self.history_sessions)
         self.register_deepy_toolbox("Read WanDini projects and propose reversible image and typography edits for review.",
                                    guide="Use projects then document. Submit changes with propose. The user reviews them in WanDini. " + intelligence.GUIDE)
         self.register_deepy_action(self.projects, uses_gpu=False)
@@ -82,6 +82,15 @@ class WanDiniPlugin(WAN2GPPlugin):
     def owns_workspace(self, folder):
         return (folder.name == "media" and folder.parent.parent == self.store.root.resolve()
                 and bool(re.fullmatch("[a-f0-9]{32}", folder.parent.name)))
+
+    @staticmethod
+    def history_sessions(folders):
+        for folder in folders:
+            project = folder.parent
+            if (project / "current.json").is_file():
+                for directory in (project / "sessions").glob("*"):
+                    if re.fullmatch("[a-f0-9]{32}", directory.name):
+                        yield WorkspaceSession(folder, directory, "#" + project.name)
 
     def legacy_workspace_icon(self, folder, icon):
         # A previous gallery may still be visible without a corresponding WanDini project.

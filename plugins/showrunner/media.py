@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from shared import media_process
 from shared.utils.video_decode import frame_passthrough_args, resolve_media_binary
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -29,7 +30,7 @@ def kind_of(path: str | Path) -> str | None:
 
 def _run(arguments: list[str], **kwargs) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(arguments, capture_output=True, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs)
+        return media_process.run(arguments, capture_output=True, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs)
     except subprocess.CalledProcessError as error:  # the tool's own last words say what went wrong, not its exit status
         stderr = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else str(error.stderr or "")
         lines = [line for line in stderr.splitlines() if line.strip()]

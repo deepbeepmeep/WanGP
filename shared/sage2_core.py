@@ -107,6 +107,10 @@ except ImportError:
     _triton_split = _sm89_split = None
 sg2_version = sageattention_version()
 sg2pp = sg2_version.startswith("2.2")
+try:
+    from sagegp.sm100 import forward as _sm100_fp8
+except ImportError:
+    _sm100_fp8 = None
 
 import subprocess
 import re
@@ -342,13 +346,14 @@ def sageattn(
     if (arch == "sm86" and recycle_q and tensor_layout == "NHD" and not is_causal and not return_lse and sm_scale is None
             and qkv_list[0].shape[-1] in (64, 128) and sage_block_query.recyclable_query(qkv_list[0])):
         return _sageattn_staged(qkv_list, attn_mask, scale_v, True)
-    if attn_mask is not None or cuda_graphs.recording() and not cuda_kernels_capturable(qkv_list[0].device):
+    if (attn_mask is not None or (arch in ("sm100", "sm103") and _sm100_fp8 is None)
+            or cuda_graphs.recording() and not cuda_kernels_capturable(qkv_list[0].device)):
         return sageattn_qk_int8_pv_fp16_triton(qkv_list, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, attn_mask=attn_mask, scale_v=scale_v)
     if arch == "sm80":
         return sageattn_qk_int8_pv_fp16_cuda(qkv_list, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32")
     elif arch == "sm86":
         return sageattn_qk_int8_pv_fp16_triton(qkv_list, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, scale_v=scale_v)
-    elif arch in ("sm89", "sm120"):
+    elif arch in ("sm89", "sm100", "sm103", "sm120"):
         return sageattn_qk_int8_pv_fp8_cuda(qkv_list, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, recycle_q = recycle_q, **_fp8_pv_settings(arch))
     elif arch == "sm90":
         return sageattn_qk_int8_pv_fp8_cuda_sm90(qkv_list, tensor_layout=tensor_layout, is_causal=is_causal, sm_scale=sm_scale, return_lse=return_lse, pv_accum_dtype="fp32+fp32", recycle_q = recycle_q)
@@ -399,16 +404,21 @@ def cuda_kernels_capturable(device):
 
 
 def _fp8_pv_settings(arch):
-    """sageattn's settings for the INT8 QK / FP8 PV kernels of sm89 and sm120."""
+    """Keep staged packing and accumulation aligned with the dense CUDA kernels."""
+    if arch == "sm90":
+        return {"qk_quant_gran": "per_thread", "pv_accum_dtype": "fp32+fp32", "smooth_v": False,
+                "q_block": 64, "k_block": 128}
     if arch == "sm89":
         return {"qk_quant_gran": "per_thread", "pv_accum_dtype": "fp32+fp16" if sg2pp else "fp32+fp32", "smooth_v": False}
-    # The SM120 CUDA backend uses per-warp Q/K. Its buffered FP16 accumulation uses per-channel E4M3 V scaled to 2.25.
+    if arch in ("sm100", "sm103"):
+        return {"qk_quant_gran": "per_warp", "pv_accum_dtype": "fp32+fp16", "smooth_v": False}
+    # Blackwell uses per-warp Q/K and buffered FP16 accumulation with E4M3 V scaled to 2.25.
     return {"qk_quant_gran": "per_warp", "pv_accum_dtype": "fp32+fp16" if sg2pp else "fp32", "smooth_v": not sg2pp}
 
 
 # Staged quantization: a caller that computes q, k and v one after another quantizes each as soon as it is ready, so that at most one
-# of them exists in 16 bits. Same kernels and values as sageattn (NHD layout, head_dim 64 or 128): INT8 q/k and FP8 v on sm89 and
-# sm120; INT8 q/k per block and fp16 v with its Triton path (sm86, and masked attentions on every architecture: v keeps 16 bits),
+# of them exists in 16 bits. Same kernels and values as sageattn (NHD layout, head_dim 64 or 128): INT8 q/k and FP8 v on Ada,
+# Hopper and Blackwell, INT8 q/k per block and fp16 v with its Triton path (sm86 and arbitrary masks on every architecture),
 # v scaled by powers of two with scale_v (shared.sage1_core.fp16_v). Heads of 65 to 127 channels are padded to 128 with zeros, as
 # sageattn pads them (settings["padded_dim"]): q, k and v when they are quantized, the output in a buffer of its own; the softmax
 # scale stays that of the real head_dim.
@@ -439,14 +449,42 @@ def staged_settings(device, masked=False, scale_v=False, head_dim=128):
             settings = _SM120_HEAD256_SETTINGS
     elif masked:
         settings = _LOW_SHARED_SETTINGS if _use_low_shared_masked_triton(device) else _PER_BLOCK_SETTINGS
-    elif (arch := _get_cuda_arch(device)) == "sm86" or cuda_graphs.recording() and not cuda_kernels_capturable(device):
+    elif ((arch := _get_cuda_arch(device)) == "sm86" or (arch in ("sm100", "sm103") and _sm100_fp8 is None)
+          or cuda_graphs.recording() and not cuda_kernels_capturable(device)):
         settings = _PER_BLOCK_SETTINGS
     else:
+        if arch == "sm90":
+            return _fp8_pv_settings(arch) if SM90_ENABLED else None
+        if arch in ("sm100", "sm103"):
+            return dict(_fp8_pv_settings(arch), q_block=128, tcgen05=True)
         return _fp8_pv_settings(arch) if SM89_ENABLED and arch in ("sm89", "sm120") else None
     return {**settings, "scale_v": True} if scale_v else settings
 
 
-def indexed_window_plans(settings, ring, steps, global_rows, max_global_keys, group_bytes):
+def head_bytes(settings, batch, tokens, width, dtype, ratio=1):
+    """One K/V head and its query group. Staged GQA never expands K and V to the query count."""
+    if ratio == 1:
+        return batch * tokens * width * (dtype.itemsize + 3)
+    channels = settings.get("padded_dim") or width
+    value_bytes = dtype.itemsize if settings["qk_quant_gran"] == "per_block" else 1
+    return batch * tokens * channels * (ratio * (dtype.itemsize + 1) + 1 + value_bytes)
+
+
+def staged_peak_bytes(settings, tokens, heads, kv_heads, width, dtype, prepared, sinks):
+    """Single group, in-place output. K and V survive projection of Q. Q's preparation is
+    released before its INT8 copy, scales and optional sink correction / log-sum-exp."""
+    if settings.get("padded_dim") or settings["qk_quant_gran"] == "per_block":
+        return None
+    q, kv = tokens * heads * width, tokens * kv_heads * width
+    scales = 4 * (heads * -(-tokens // 16) + kv_heads * (-(-tokens // 16) + width))
+    lse = tokens * heads * 8 if sinks else 0
+    # Packing V can use a 16-bit transpose beside the original. The packed V is padded.
+    padding = (-tokens % 128) * kv_heads * width
+    return max(prepared + (2 * dtype.itemsize + 1) * (kv + padding),
+               q * dtype.itemsize + 2 * kv + padding + scales + max(prepared, q + lse))
+
+
+def indexed_window_plans(settings, ring, steps, global_rows, max_global_keys, group_bytes, *, deferred=False):
     """Batched window preparation for the buffered per-warp SM120 forward."""
     _, heads, _, dim = ring.shape
     if (dim != 64 or _get_cuda_arch(ring.device) != "sm120" or ring.stride(-1) != 1
@@ -459,19 +497,21 @@ def indexed_window_plans(settings, ring, steps, global_rows, max_global_keys, gr
     from shared.kernels.sage2_indexed_windows import make_plans
     choose("Sage2 Indexed Windows", owned_triton=True)
     return make_plans(steps, heads, dim, ring.dtype, ring.device, global_rows, max_global_keys, group_bytes,
-                      _qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf)
+                      _qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf, deferred=deferred)
 
 
 def program_rows(settings, head_dim):
     """Query rows of one head that a program of these settings' attention kernel covers, from the kernels' sources: the INT8 QK / FP8
-    PV CUDA kernels of sm89 and sm120 launch a grid of ceil(queries / CTA_Q) x heads x batch programs with CTA_Q = 128
+    PV CUDA kernels launch a grid of ceil(queries / CTA_Q) x heads x batch programs with CTA_Q = 64 or 128
     (csrc/qattn/*_attn*.cu); the Triton kernel a grid of ceil(queries / BLOCK_M) x heads x batch, BLOCK_M being settings["block_m"]
     (triton/attn_qk_int8_per_block.py). Read by shared.attention.launch_waves."""
     # One wide SM120 tile launches a CTA per half of the output. Express that in equivalent rows per CTA
     # for Head Split. Including the split count in the settings gives the wave probe its own cache entry.
+    if settings.get("masked_tail"):
+        return settings.get("q_block", 64)
     if settings["qk_quant_gran"] == "per_block":
         return settings["block_m"] // settings.get("output_splits", 1)
-    return 128
+    return settings.get("q_block", 128)
 
 
 def fused_qk_layouts(settings, head_dim):
@@ -481,7 +521,12 @@ def fused_qk_layouts(settings, head_dim):
     if _qk_layouts is None:
         return None
     if settings["qk_quant_gran"] == "per_thread":
-        return {"q": (_qk_layouts.LAYOUT_THREAD_Q, 32, 1.0, 1e-7), "k": (_qk_layouts.LAYOUT_THREAD_K, 64, 1.0, 1e-7)}
+        return {"q": (_qk_layouts.LAYOUT_THREAD_Q, settings.get("q_block", 128) // 4, 1.0, 1e-7),
+                "k": (_qk_layouts.LAYOUT_THREAD_K, settings.get("k_block", 64), 1.0, 1e-7)}
+    if settings.get("masked_tail") and settings["qk_quant_gran"] == "per_warp":
+        # SageGP's FP8 padding kernel uses four Q scales per 128 rows and one K scale per 64.
+        # Use the row-aware quantizer so the tail changes neither centering nor the last live scales.
+        return {"q": (_qk_layouts.LAYOUT_WARP_Q, 128, 1.0, 0.0), "k": (_qk_layouts.LAYOUT_PER_BLOCK, 64, 1.0, 0.0)}
     if settings["qk_quant_gran"] == "per_block":
         return {"q": (_qk_layouts.LAYOUT_PER_BLOCK, settings["block_m"], 1.0 / head_dim ** 0.5 * 1.44269504, 0.0), "k": (_qk_layouts.LAYOUT_PER_BLOCK, 64, 1.0, 0.0)}
     return None
@@ -495,6 +540,7 @@ def _pad_dim(x_list, settings):
 
 
 fused_round_cosine = True
+fused_indexed_rope = True
 
 
 def fused_warp_query(q, rope, norm, settings, **options):
@@ -510,18 +556,35 @@ def fused_warp_query(q, rope, norm, settings, **options):
     return _qk_layouts.warp_query(q, norm, rope, recycle=_recycle_query(q, settings.get("recycle_query", False)), **options)
 
 
+def _query_packer_available(device, per_block):
+    if per_block:
+        return _get_cuda_arch(device) == "sm86"
+    return _qk_layouts is not None and _get_cuda_arch(device) in ("sm89", "sm100", "sm103", "sm120")
+
+
 def fused_query_recycle(q, settings):
     """Whether fused quantization can write its INT8 rows into this owned query projection."""
     if settings["qk_quant_gran"] == "per_block":
-        return (settings.get("recycle_query", False) and not settings.get("padded_dim") and _get_cuda_arch(q.device) == "sm86"
+        return (settings.get("recycle_query", False) and not settings.get("padded_dim") and _query_packer_available(q.device, True)
                 and sage_block_query.recyclable_query(q))
     return settings["qk_quant_gran"] == "per_thread" and not settings.get("padded_dim") and _recycle_query(q, settings.get("recycle_query", False))
+
+
+def query_row_limit(device, settings, heads, width, dtype):
+    """Largest contiguous single-item query the in-place packer can address.
+    The actual tensor and stream are still checked when packing."""
+    if (not settings.get("recycle_query") or settings.get("padded_dim") or width not in (64, 128)
+            or dtype not in (torch.float16, torch.bfloat16)):
+        return None
+    if not _query_packer_available(device, settings["qk_quant_gran"] == "per_block"):
+        return None
+    return sage_block_query.MAX_QUERY_BYTES // (heads * width * dtype.itemsize)
 
 
 def _recycle_query(q, owned):
     # The INT8 QK / FP8 PV CUDA forward of SM89 (that SM120 runs too: qk_int_sv_f8_cuda_sm89.cuh) takes byte strides for INT8 Q, copies
     # each CTA's query rows to shared memory before its key loop and writes only its own output tile, at the end.
-    if (not owned or _qk_layouts is None or q.shape[-1] not in (64, 128) or _get_cuda_arch(q.device) not in ("sm89", "sm120")
+    if (not owned or q.shape[-1] not in (64, 128) or not _query_packer_available(q.device, False)
             or not _qk_layouts.recyclable_query(q)):
         return False
     # Older extensions launch on the default stream. Overwriting Q from Triton
@@ -543,15 +606,14 @@ def _warp_key(k, km, tensor_layout):
     return key, scale
 
 
-def _thread_query(q, recycle):
-    """per_thread_int8's query quantization (BLKQ 128, WARPQ 32) of q (NHD view); recycle: into q's own storage, the first bytes of each
-    row (each program reads its 4 rows of one head, then writes them: every value it stores is divided by the maximum of all of them)."""
+def _thread_query(q, recycle, block=128):
+    """per_thread_int8's query quantization, four warps per CTA, eight scales per warp."""
     b, tokens, heads, head_dim = q.shape
     out = q.view(torch.int8)[..., :head_dim] if recycle else torch.empty(q.shape, dtype=torch.int8, device=q.device)
-    blocks = (tokens + 127) // 128 * 32
+    blocks = (tokens + block - 1) // block * 32
     scale = torch.empty((b, heads, blocks), dtype=torch.float32, device=q.device)
     quant_query_per_thread_int8_kernel[(blocks, heads, b)](
-        q, out, scale, tokens, q.stride(0), q.stride(2), q.stride(1), out.stride(0), out.stride(2), out.stride(1), scale.stride(0), scale.stride(1), C=head_dim, BLK=32)
+        q, out, scale, tokens, q.stride(0), q.stride(2), q.stride(1), out.stride(0), out.stride(2), out.stride(1), scale.stride(0), scale.stride(1), C=head_dim, BLK=block // 4)
     if recycle:
         torch.autograd.graph.increment_version(q)
     return out, scale
@@ -590,6 +652,8 @@ def staged_quantize_v(v_list, settings):
         v_list.clear()
         return *fp16_v(v, settings["scale_v"]), None
     _maybe_set_device(v_list[0].device)
+    if settings.get("k_block") == 128 and v_list[0].size(1) % 128:
+        v_list[0] = F.pad(v_list[0], (0, 0, 0, 0, 0, -v_list[0].size(1) % 128))
     scale_max = 2.25 if settings["pv_accum_dtype"] == "fp32+fp16" else 448.0
     return per_channel_fp8(v_list, tensor_layout="NHD", scale_max=scale_max, smooth_v=settings["smooth_v"])
 
@@ -609,14 +673,15 @@ def staged_quantize_k(k_list, settings):
     if settings["qk_quant_gran"] == "per_warp":
         return _warp_key(k, km, "NHD")
     k_int8 = torch.empty(k.shape, dtype=torch.int8, device=k.device)
-    blocks = (kv_len + 63) // 64
+    block = settings.get("k_block", 64)
+    blocks = (kv_len + block - 1) // block
     k.sub_(km)
     if settings["qk_quant_gran"] == "per_block":
         return k_int8, _quant_per_block(k, k_int8, 64, 1.0)
     k_scale = torch.empty((b, heads, blocks * 4), dtype=torch.float32, device=k.device)
     quant_key_per_thread_int8_kernel[(blocks * 4, heads, b)](
         k, k_int8, k_scale, kv_len, k.stride(0), k.stride(2), k.stride(1), k_int8.stride(0), k_int8.stride(2), k_int8.stride(1),
-        k_scale.stride(0), k_scale.stride(1), C=head_dim, BLK=64)
+        k_scale.stride(0), k_scale.stride(1), C=head_dim, BLK=block)
     return k_int8, k_scale
 
 
@@ -629,14 +694,14 @@ def staged_quantize_q(q, settings):
     if (settings["qk_quant_gran"] != "per_block" and not settings.get("padded_dim")
             and _recycle_query(q, settings.get("recycle_query", False))):
         if settings["qk_quant_gran"] == "per_thread":
-            return _thread_query(q, True)
+            return _thread_query(q, True, settings.get("q_block", 128))
         return _qk_layouts.warp_query(q, (None, 0., None), None, recycle=True)
     head_dim = q.shape[-1]
     q_list = [q]
     _pad_dim(q_list, settings)  # a padded copy: q itself stays for the output
     q = q_list.pop()
     if settings["qk_quant_gran"] == "per_thread":
-        return _thread_query(q, False)
+        return _thread_query(q, False, settings.get("q_block", 128))
     b, qo_len, heads, _ = q.shape
     q_int8 = torch.empty(q.shape, dtype=torch.int8, device=q.device)
     if settings["qk_quant_gran"] == "per_block":  # the softmax scale, in base 2, goes into q's scales
@@ -717,7 +782,7 @@ def staged_attention(out, quantized_list, settings, attn_mask=None, return_lse=F
         return (out, lse) if return_lse else out
     gran, sm_scale = 3 if settings["qk_quant_gran"] == "per_thread" else 2, settings.get("softmax_dim", head_dim) ** -0.5
     inputs = (q_int8, k_int8, v, out, q_scale, k_scale, v_scale) + ((v_mean,) if settings["pv_accum_dtype"] == "fp32" and settings["smooth_v"] else ())
-    forward = _fp8_buffered_forward if settings["pv_accum_dtype"] == "fp32+fp16" else _cuda_kernel(settings)
+    forward = _fp8_buffered_forward if settings["pv_accum_dtype"] == "fp32+fp16" and not settings.get("tcgen05") else _cuda_kernel(settings)
     if (LAST_WAVE_SPLIT and _sm89_split is not None and not return_lse and gran == 3 and settings["pv_accum_dtype"] in ("fp32+fp16", "fp32+fp32")
             and _get_cuda_arch(out.device) == "sm89" and _sm89_split.supported(q_int8, out)
             and _sm89_split.attention(_cuda_kernel(settings), q_int8, k_int8, v, out, q_scale, k_scale, v_scale, sm_scale, settings["pv_accum_dtype"] == "fp32+fp16")):
@@ -725,12 +790,16 @@ def staged_attention(out, quantized_list, settings, attn_mask=None, return_lse=F
             torch.autograd.graph.increment_version(out)
         return out
     lse = forward(*inputs, 0, 0, gran, sm_scale, int(return_lse))
-    if settings.get("recycle_query") and q_int8.data_ptr() == out.data_ptr():
+    if not settings.get("tcgen05") and settings.get("recycle_query") and q_int8.data_ptr() == out.data_ptr():
         torch.autograd.graph.increment_version(out)
     return (out, lse) if return_lse else out
 
 
 def _cuda_kernel(settings):
+    if settings.get("tcgen05"):
+        return _sm100_fp8
+    if settings.get("k_block") == 128:
+        return _qattn_sm90.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf
     if settings["pv_accum_dtype"] == "fp32+fp16":
         return _qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf
     if settings["pv_accum_dtype"] == "fp32+fp32":
@@ -742,6 +811,8 @@ def _cuda_kernel(settings):
 
 def _fp8_buffered_forward(q, k, v, out, qs, ks, vs, layout, causal, gran, sm_scale, return_lse):
     """The Sage2++ CUDA forward, or its parallel key ranges for short queries on GeForce Blackwell."""
+    if _sm100_fp8 is not None and gran == 2 and q.size(-1) in (64, 128) and _get_cuda_arch(q.device) in ("sm100", "sm103"):
+        return _sm100_fp8(q, k, v, out, qs, ks, vs, layout, causal, gran, sm_scale, return_lse)
     rows = q.shape[1 if layout == 0 else 2]
     if 0 < rows <= 128 and not causal and gran == 2 and sm_scale > 0 and _get_cuda_arch(q.device) == "sm120" and kernel_policy.allow_approximate():
         query, key, value, target = (q, k, v, out) if layout == 0 else (
@@ -759,6 +830,8 @@ _lse_kernels = {}
 
 def _returns_lse(kernel):
     """Whether a SageAttention CUDA kernel of this build takes return_lse: its operator schema, or a pybind signature naming it."""
+    if kernel is not None and kernel is _sm100_fp8:
+        return True
     found = _lse_kernels.get(kernel)
     if found is None:
         schema = getattr(getattr(kernel, "default", None), "_schema", None)
@@ -1449,7 +1522,7 @@ def sageattn_qk_int8_pv_fp8_cuda(
     # v_list = v
     v_list = [v]
     del v
-    if sg2pp:
+    if sg2pp or (pv_accum_dtype == "fp32+fp16" and _sm100_fp8 is not None and _get_cuda_arch(q.device) in ("sm100", "sm103")):
         if pv_accum_dtype == 'fp32+fp16' and smooth_v:
             warnings.warn("pv_accum_dtype is 'fp32+fp16', smooth_v will be ignored.")
             smooth_v = False

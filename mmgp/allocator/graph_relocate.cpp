@@ -55,6 +55,12 @@ struct NodeParams {
 };
 static_assert(sizeof(NodeParams) == 256 && sizeof(Conditional) == 32);
 
+// graph_arguments.py owns the null-terminated list, including the kernel names and field ranges.
+struct Rule {
+    const char *symbol;
+    unsigned argument, size, begin, end, kind;
+};
+
 struct Driver {
     int (*nodes)(void *, void **, size_t *);
     int (*type)(void *, int *);
@@ -67,7 +73,53 @@ struct Driver {
     int (*get_copy)(void *, Copy *);
     int (*set_copy)(void *, const Copy *);
     int (*get_node)(void *, NodeParams *);
+    int (*func_name)(const char **, void *);
+    const Rule *rules;
 };
+
+enum class Field { Pointer, Scalar, Ambiguous };
+
+bool divider(const unsigned char *raw) {
+    uint32_t fields[3];
+    std::memcpy(fields, raw, sizeof(fields));
+    const auto [divisor, multiplier, shift] = fields;
+    if (!divisor || divisor > INT32_MAX || shift > 31) return false;
+    const uint64_t power = uint64_t(1) << shift;
+    return power / 2 < divisor && divisor <= power && multiplier == ((power - divisor) << 32) / divisor + 1;
+}
+
+// graph_arguments._reciprocal: a multiplier and its shift.
+bool reciprocal(uint64_t value) {
+    const uint64_t multiplier = uint32_t(value), shift = value >> 32;
+    if (multiplier == UINT32_MAX) return true;
+    if (multiplier <= INT32_MAX || shift >= 24) return false;
+    const uint64_t power = uint64_t(1) << (32 + shift), divisor = (power + multiplier - 1) / multiplier;
+    return (power + divisor - 1) / divisor == multiplier;
+}
+
+// Keep in sync with graph_arguments.classify. Read the driver's original bytes, not patched words.
+Field classify(const Driver &driver, void *func, size_t index, const unsigned char *raw, size_t size, size_t offset, uint64_t value) {
+    for (auto rule = driver.rules; rule->symbol; ++rule) {
+        if (rule->argument != index || (rule->size != size && (rule->size || size == 8)) || offset < rule->begin || offset >= rule->end) continue;
+        const char *name = nullptr;
+        if (!driver.func_name || driver.func_name(&name, func) || !name || !std::strstr(name, rule->symbol)) continue;
+        if (rule->kind == 3 && !reciprocal(value)) continue;
+        if (rule->kind >= 2) return Field::Ambiguous;
+        if (rule->kind == 1) {  // OffsetCalculator<uint32_t> prefix
+            uint32_t dims;
+            std::memcpy(&dims, raw, sizeof(dims));
+            if (size < rule->end || !dims || dims > 25) return Field::Ambiguous;
+            for (unsigned i = 0; i < dims; ++i) {
+                if (!divider(raw + 4 + 12 * i)) return Field::Ambiguous;
+            }
+        }
+        return Field::Scalar;
+    }
+    if (size == 8) return Field::Pointer;
+    if (((value >> 32) < (1u << 24) && uint32_t(value) < (1u << 24)) ||
+        (offset >= 4 && divider(raw + offset - 4)) || (offset + 12 <= size && divider(raw + offset))) return Field::Ambiguous;
+    return Field::Pointer;
+}
 
 // _Map checked overlapping views. A patch plan includes unchanged ranges: another layer can move them.
 using SetKernel = int (*)(void *, void *, const Kernel *);
@@ -97,18 +149,20 @@ struct Scanner {
     std::vector<uint64_t> words;
     std::vector<void *> arguments;
 
-    bool move(uint64_t &address, size_t word = 0) {
+    const Range *lookup(uint64_t address) const {
         const auto next = std::upper_bound(ranges, ranges + count, address, [](uint64_t v, const Range &r) { return v < r.start; });
-        if (next == ranges || address >= next[-1].end) return false;
+        return next != ranges && address < next[-1].end ? next - 1 : nullptr;
+    }
+
+    void move(uint64_t &address, const Range *range, size_t word = 0) {
         if (plan) {
-            const size_t index = size_t(next - ranges - 1);
+            const size_t index = size_t(range - ranges);
             pointers.push_back({word, index, address - ranges[index].start});
             ++uses[index];
         } else {
-            address += next[-1].delta;
+            address += range->delta;
         }
         ++changed;
-        return true;
     }
 
     bool kernel(void *node) {
@@ -129,10 +183,13 @@ struct Scanner {
             words.resize(start + (size + 7) / 8);
             std::memcpy(words.data() + start, p.params[i], size);
             for (size_t j = start; j < start + size / 8; ++j) {
-                uint64_t original = words[j];
-                if (!move(words[j], j)) continue;
-                // As in _kernel_patch, two small integer fields in a packed struct can look like a device pointer.
-                if (size > 8 && (original >> 32) < (1u << 24) && uint32_t(original) < (1u << 24)) return false;
+                const Range *range = lookup(words[j]);
+                if (!range) continue;
+                const auto *raw = static_cast<const unsigned char *>(p.params[i]);
+                const auto field = classify(driver, func, i, raw, size, (j - start) * 8, words[j]);
+                if (field == Field::Ambiguous) return false;
+                if (field == Field::Scalar) continue;
+                move(words[j], range, j);
             }
         }
         if (changed == before) return true;
@@ -163,13 +220,18 @@ struct Scanner {
                 if (driver.get_copy(node, &p)) return -1;
                 const int before = changed;
                 for (Endpoint *side : {&p.src, &p.dst}) {
-                    if (side->type == 2 || side->type == 4) move(side->device);  // device or unified memory
+                    if (side->type == 2 || side->type == 4) {  // device or unified memory
+                        if (auto range = lookup(side->device)) move(side->device, range);
+                    }
                 }
                 if (changed != before && (plan || driver.set_copy(node, &p))) return -1;
             } else if (type == 2) {
                 Fill p{};
                 if (driver.get_fill(node, &p)) return -1;
-                if (move(p.dst) && (plan || driver.set_fill(node, &p))) return -1;
+                if (auto range = lookup(p.dst)) {
+                    move(p.dst, range);
+                    if (plan || driver.set_fill(node, &p)) return -1;
+                }
             } else if (type == 13 && plan) {  // CUDA cannot clone a conditional graph. Its body nodes belong to this executable.
                 NodeParams p{};
                 if (driver.get_node(node, &p) || !p.conditional.bodies || !p.conditional.size) return -1;
@@ -186,7 +248,7 @@ struct Scanner {
 };
 }  // namespace
 
-extern "C" EXPORT int mmgp_relocate_clone_v1(const Driver *driver, void *graph, const Range *ranges, size_t count) noexcept {
+extern "C" EXPORT int mmgp_relocate_clone_v3(const Driver *driver, void *graph, const Range *ranges, size_t count) noexcept {
     try {
         Scanner scanner{*driver, ranges, count};
         return scanner.run(graph);
@@ -196,7 +258,7 @@ extern "C" EXPORT int mmgp_relocate_clone_v1(const Driver *driver, void *graph, 
 }
 
 // A plan borrows node identities, never device storage. The caller serializes patching and launch.
-extern "C" EXPORT int mmgp_patch_plan_v2(const Driver *driver, SetKernel set, void *graph, const Range *ranges,
+extern "C" EXPORT int mmgp_patch_plan_v4(const Driver *driver, SetKernel set, void *graph, const Range *ranges,
                                          size_t count, size_t *uses, Plan **out, int *conditional) noexcept {
     try {
         auto plan = std::make_unique<Plan>();

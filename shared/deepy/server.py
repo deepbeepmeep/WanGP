@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from shared.deepy import chat, session_store
+from shared.deepy import chat, documents, session_store
 from shared.deepy.errors import error_payload
 from shared.deepy.gallery import _AUDIO_EXTENSIONS, _IMAGE_EXTENSIONS, _VIDEO_EXTENSIONS
 from shared.deepy.voice import mount_voice_routes, save_upload
@@ -40,7 +40,7 @@ class Message(BaseModel):
 
 
 class Control(BaseModel):
-    action: Literal["stop", "pause", "reset", "resume", "queued", "abort", "rename", "delete", "stop_run"]
+    action: Literal["stop", "pause", "reset", "resume", "queued", "abort", "rename", "delete", "archive", "restore", "stop_run"]
     payload: dict = Field(default_factory=dict)
 
 
@@ -98,11 +98,11 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
         if name == 'mesh_viewer.js':
             from shared.gradio.strip_gallery import MeshGallery
             return Response(MeshGallery.get_viewer_javascript('assets/mesh/'), media_type='text/javascript')
-        if name in {'form_sync.js', 'progress.css', 'image_zoom.js', 'image_zoom.css'}:
+        if name in {'form_sync.js', 'progress.css', 'image_zoom.js', 'image_zoom.css', 'media_viewer.js', 'media_viewer.css'}:
             return FileResponse(WEB.parents[1] / 'gradio' / name)
         if name == "icon.png":
             return FileResponse(WEB.parents[2] / "favicon.png")
-        if name not in {"window.js", "window.css", "chat.js", "compact_actions.js", "chat.css", "voice.js", "app.js", "app.css", "gradio_transport.js", "manifest.webmanifest", "icon.svg", "transport.js", "hybrid_transport.js", "workspaces.js", "workspaces.css", "media_view.js", "app_player.js", "app_player.css"}:
+        if name not in {"window.js", "window.css", "chat.js", "compact_actions.js", "chat.css", "voice.js", "app.js", "app.css", "gradio_transport.js", "manifest.webmanifest", "icon.svg", "transport.js", "hybrid_transport.js", "workspaces.js", "workspaces.css", "media_view.js", "app_player.js", "app_player.css", "session_browser.js", "session_browser.css", "plugin_chat.js"}:
             raise HTTPException(404)
         return FileResponse(WEB / name, media_type="application/manifest+json" if name == "manifest.webmanifest" else None)
 
@@ -120,6 +120,8 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
     def current_chat():
         return service.chat_snapshot()
 
+    from shared.deepy.session_browser import mount_session_browser
+    mount_session_browser(app, service)
     if service.workspace_viewer is not None:
         from shared.deepy.workspace_viewer_api import mount_workspace_viewer
         mount_workspace_viewer(app, service)
@@ -261,6 +263,8 @@ def create_app(service, *, token=None, auth=None, voice_language=None, https_por
     @app.post("/deepy_api/media")
     async def upload(file: UploadFile = File(...), from_chat: bool = Form(False)):
         session_epoch = service._session.chat_epoch
+        if from_chat and Path(file.filename or '').suffix.lower() in documents.EXTENSIONS:
+            return await documents.receive(file, service.import_document, session_epoch)
         with service._mutation_lock:
             service.prepare_media_workspace()
             workspace_id = service.media_workspace_id(from_chat)

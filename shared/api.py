@@ -29,7 +29,7 @@ from shared.tinyvae.media import VideoPreview
 from shared.utils.generation_estimate import generation_status, left_text
 from shared.utils.generation_state import generation_clock
 
-from shared.utils.frame_scheduler import fit_video_length, normalize_output_frame_count
+from shared.utils.frame_scheduler import frames_from_seconds, normalize_output_frame_count
 from shared.utils.gallery_sources import GALLERY_SOURCES, gallery_state_defaults
 from shared.utils.process_locks import set_main_generation_running
 from shared.utils.virtual_media import get_virtual_media_vsource, parse_virtual_media_path, replace_virtual_media_source
@@ -116,6 +116,8 @@ def apply_media_flag_defaults(settings: dict[str, Any], model_def: dict[str, Any
 
 
 def _model_frames_maximum(runtime_module: Any, model_type: str, model_def: dict[str, Any]) -> int:
+    if "max_duration_seconds" in model_def:
+        return frames_from_seconds(model_def["max_duration_seconds"], model_def["fps"], model_def)
     handler_defaults = {}
     runtime_module.get_model_handler(model_type).update_default_settings(model_def["architecture"], model_def, handler_defaults)
     sliding_window_size = handler_defaults.get("sliding_window_size")
@@ -150,8 +152,7 @@ def apply_video_length_duration(settings: dict[str, Any], model_def: dict[str, A
         fps = float(model_def.get("fps", 16))
     if not math.isfinite(fps) or fps <= 0:
         raise ValueError("A positive numeric force_fps or model fps is required when video_length uses seconds")
-    requested_frames = int(round(seconds * fps))
-    frames = fit_video_length(requested_frames, model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4), model_def.get("frames_offset", 1))
+    frames = frames_from_seconds(seconds, fps, model_def)
     settings["video_length"] = frames
     return {"input": raw_value, "seconds": seconds, "fps": fps, "frames": frames}
 

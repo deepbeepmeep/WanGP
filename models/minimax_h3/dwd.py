@@ -24,9 +24,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mmgp import transfer
+from mmgp import cuda_graphs, transfer
 
-from .components.sol_decoder import BLOCK, CHUNK_ROWS, EMIT_BYTES, EMIT_TOKEN_BYTES, MiniMaxH3SolDecoder3d, _State
+from .components.sol_decoder import BLOCK, CHUNK_ROWS, EMIT_BYTES, EMIT_TOKEN_BYTES, MiniMaxH3SolDecoder3d, _LayerPlan, _State
+from .interrupt import GenerationInterrupted
 
 PI_RELEASE = "1.5"  # the release the model definitions load by default
 # each release's trained schedules: the first time before the flow shift (per step count), and the last step as a fraction of the others
@@ -58,6 +59,7 @@ class MiniMaxH3DWDRefiner(MiniMaxH3SolDecoder3d):
         super().__init__(num_layers=num_layers)
         del self.x_embedder
         self.expansion = expansion
+        self._interrupt = False
         self.feature_expand = nn.Linear(in_channels, self.dim * expansion * expansion)
         self.first_frame_proj_out = nn.Linear(self.dim, self.out_channels * self.patch_size * self.patch_size)  # stored and run in FP32, as proj_out
 
@@ -83,7 +85,9 @@ class MiniMaxH3DWDRefiner(MiniMaxH3SolDecoder3d):
         """features_list: [(t * h * w, in_channels) rows in (t, h, w) order], handed off. emit: as the Sol decoder's."""
         features = features_list.pop()
         (t, h, w), e = grid, self.expansion
-        state = _State(self, features.new_empty(1).expand(1, 1, t, h * e, w * e), emit)
+        with cuda_graphs.scope():
+            graph = self.progress is None and cuda_graphs.is_enabled(self)
+            state = _State(self, features.new_empty(1).expand(1, 1, t, h * e, w * e), emit, graph=graph)
         tokens, dtype = h * w, self.feature_expand.weight.dtype
         for frame in range(t):  # a token's e x e Sol tokens, into the frame's rows of Sol tokens
             expanded = self.feature_expand(features[frame * tokens:(frame + 1) * tokens].to(dtype)).view(h, w, e, e, self.dim)
@@ -91,8 +95,29 @@ class MiniMaxH3DWDRefiner(MiniMaxH3SolDecoder3d):
             del expanded
         del features
         state.x[state.N:] = torch.cat([self.register_tokens[0].to(state.dtype), state.x.new_zeros(1, self.dim)]).repeat(state.nb, 1)
-        for layer, block in enumerate(self.transformer_blocks):
-            block(state, layer)
+        if not graph:
+            for layer, block in enumerate(self.transformer_blocks):
+                block(state, layer)
+            return
+
+        # Only the residual crosses layers. The shifted windows and the last
+        # layer (no global output) each need their own recording.
+        plans = {}
+        with cuda_graphs.scope():
+            for layer, block in enumerate(self.transformer_blocks):
+                if self._interrupt:
+                    raise GenerationInterrupted
+                parity, last = layer % 2, layer == len(self.transformer_blocks) - 1
+                key = parity, last
+                if key not in plans:
+                    plans[key] = _LayerPlan.prepare(state, state.parities[parity], last)
+                state.x = block(state.x, plans[key])
+        # The writer advances a host cursor and transfers each band to RAM.
+        # Run it once per clip, never during graph warmup or recording.
+        for _, lo, hi, _ in state.parities[layer % 2].steps:
+            if self._interrupt:
+                raise GenerationInterrupted
+            self._emit(state.x[lo * state.HW:hi * state.HW], lo, hi, state)
 
 
 class MiniMaxH3DWDHead(nn.Module):

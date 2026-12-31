@@ -47,6 +47,8 @@ result. **Soulmancer: Say** shows the dialogue and cues sent to the stage. **Sou
 You can reopen the conversation even if the tab was off during setup. Older recordings with separate
 writing steps keep their step menu. The tab is off by default. Manual takes do not start a writing job.
 
+In Deepy Prime's **History**, choose **Soulmancer · Avatar** or **Soulmancer · Studio** to review saved Deepy sessions. Conversations with the same cast share a gallery. **Session Media** shows the items used in one conversation and **Entire Workspace** shows the cast's gallery. **Open in Soulmancer** opens the conversation or production without starting a performance. A running Soulmancer session takes precedence.
+
 Each new production gets its own gallery workspace, including productions started from a template. The workspace takes
 the production's title when the draft is ready and follows title changes through approval. A number distinguishes
 productions with the same title. Review, playback
@@ -433,7 +435,9 @@ than a face filling the frame. For a jacket or shirt, describe visible details s
 It uses a garment photo as a clothing reference for the speaker. If a change misses, describe what you can see.
 Deepy is prompted to retry the live direction and avoid claiming success from the spoken line alone.
 
-The paperclip button shares an image, a video or a sound with the characters. They can look at it or comment on it. An image
+In a live chat, the **paperclip** can share [text, PDF and Office documents](DEEPY.md#attach-documents-in-deepy-prime) with the characters. Type a question first, then choose the file to send them together. The original stays with that conversation, including when you replay the request.
+
+The paperclip button also shares an image, a video or a sound with the characters. They can look at it or comment on it. An image
 can also supply something inside the scene. Try “Open this box”, “Let this kitten climb onto your shoulder”, “Wear this jacket”
 or “Move to this beach”. For a literal picture, ask the character to hold up the photo. A character can use up to three
 reference images at once.
@@ -523,10 +527,10 @@ Edit any of them, or click **New Avatar** to create your own:
   Open **Record or check a voice sample** below the voice picker to record a sample or check one you uploaded.
   **Check Sample** estimates audible duration, level, possible clipping and background noise in the browser.
   Listen to the sample before saving the character.
-- **Portrait**: one of the built-in portraits, or your own image. A head-and-shoulders picture facing the camera, in portrait
-  orientation, works best. Leave some room above the head and beside the shoulders. Soulmancer widens tall portraits to roughly
-  3:4 at the selected pixel budget. A group shares one video size so characters can take turns without reloading. Wider
-  portraits can still be cropped at the sides.
+- **Portrait** lets you pick a built-in portrait or upload your own. A head-and-shoulders picture facing the camera works best.
+  **Solo** keeps the whole photo and adjusts the video shape to fit it. Soulmancer extends the edge pixels to fill any gaps.
+  This is most visible on photos taller than 1:2 or wider than 2:1. **Groups** share one frame size, so the edges can be
+  cropped. For a group, use photos with similar proportions and leave room above the head and beside the shoulders.
 - Live conversations use the main portrait. If you saved a second view in an earlier version, Soulmancer keeps that image
   and your framing preference with the character. Editing its name, voice or personality leaves both intact.
   Replacing the main portrait unpairs the old full-body upload.
@@ -606,6 +610,22 @@ The gear icon opens **Settings**. Switch tabs to review your choices, then selec
   message and starts the quiet timer again. Brief, faint sounds can extend the pause by up to 240 ms while
   the microphone checks whether you have more to say. Once sent, the message is final. Wait for the microphone to listen
   again or use **Auto + Interrupt** to cut in during a reply. For longer pauses, use **Hold to Talk**.
+- **Speculative Replies** is on by default. In either automatic mode, local Deepy can start drafting from the
+  words already transcribed during a pause. The microphone still waits for **Pause Before Sending**.
+  If you continue speaking, Deepy discards the draft, rewinds to the checkpoint before those words and
+  listens for the rest. It can reuse a draft only if the final transcript and instructions match exactly.
+  When there is time and GPU memory left, Soulmancer also prepares the first spoken line privately.
+  With an idle video avatar and enough room, Vidu can also prepare inputs. It starts the first
+  denoising pass early only when Deepy and Vidu can share VRAM. A change of shot, outfit or scene
+  can skip this step. Playback, recording and tool
+  calls wait for confirmation. If you resume speaking, Soulmancer drops the private audio and video
+  work. Incomplete lines and changes to the text, speaker or voice use normal speech synthesis.
+  This takes extra GPU work during pauses. It requires live transcription and an available local context with room
+  to draft. Typed messages, **Hold to Talk** and interruptions during playback use the usual path.
+  Hover over **Answered in** to see the time spent drafting, preparing speech and video, and
+  rewinding the checkpoint. **Waiting to rewind** shows how long an operation already underway
+  took to stop. Video blocks count completed transformer blocks in the first pass.
+  Work during a pause overlaps listening and counts separately from the reply time.
 - **Interrupt Deepy’s Thinking** applies to **Auto + Interrupt**. **Immediately** asks Deepy to stop as soon
   as your final transcript is ready. You can give the current thought up to 250 ms, 500 ms, 1, 2 or 5 seconds
   to finish. Deepy uses the new message sooner if the thought ends early. Partial words, silence and cancelled
@@ -821,7 +841,7 @@ After the first spoken line of the reply finishes playing, **Playback** shows it
 
 Open **Soulmancer → Settings → Performance → Performance Diagnostics**. Use **Download Report (.txt)** to attach a readable file to a support request or Discord message. **Copy Report** copies the same text. **Download JSON** saves the measurements for comparison. Nothing is sent automatically.
 
-- **Diagnose Next Reply** measures the next message you send in an active session. Close Settings, send the message and let the first speaker finish. Open **View diagnostics** to see how long it took to start playback and where the time went. For a group this covers the first speaking line. If you interrupt, close the page or change speakers, the browser timing may be missing.
+- **Diagnose Next Reply** measures the next message you send in an active session. Close Settings, send the message and let the first speaker finish. Open **View diagnostics** to see how long it took to start playback and where the time went. For a group this covers the first speaking line. Closing the finished report dismisses its badge. You can reopen the report from **Performance Diagnostics**.
 - **Quick Diagnosis** runs separate tests with the saved settings. End the session first and let any export finish. The tests use a temporary Deepy context, preset voice, built-in portrait and fixed audio for video. This separates voice speed from video production. A new stream includes portrait setup, so its first picture usually costs more than a reply in a running conversation.
 - **Full Diagnosis** also varies context length, tests speculation off when available, compares automatic batching with single reads, runs 15 seconds of video, compares the enabled upscaler with no upscaling at the same generation size and changes the portrait. The same audio and seed are used for each paired video test. One comparison can be noisy. Repeat it before changing settings.
 
@@ -837,6 +857,8 @@ The isolated tests can load checkpoints and release tested models afterward. The
 Each chunk represents 500 ms of speech. **Average gap** measures publication speed after the first picture. **Minimum server buffer** is the worst cumulative lateness compared with publishing a chunk every 500 ms. The report shows which chunk set that minimum. For example, chunk 30 is due 14.5 seconds after the first. If it arrives at 27.4 seconds, playback needs at least 12.9 seconds of buffering. A fast average can still require buffering when several chunks arrive together. **Tightest margin** includes browser decoding. A negative margin means at least one frame missed its deadline.
 
 For stuttering, keep the page in front and let the first speaker finish without pausing. Wait for **Browser playback (ms)** before downloading. **Tightest arrival margin** measures when the browser received each JPEG against its original playback deadline. If this stays positive while **Tightest margin** goes negative, check the JPEG queue wait, decode time, draw gaps and **Audio clock lag**. The player decodes up to one second ahead, so a stalled audio clock can also hold up decoding. **Playback overrun** measures how much longer the first to last frame took to display than their timestamps predict, including any pauses.
+
+If the report says **Partial browser playback**, it is still worth sharing. **Browser frames** shows how many pictures arrived, decoded and appeared on screen. **Browser audio packets** shows how many pieces of speech were waiting to play. Some timings need both the opening and closing pictures. Interrupting early or closing the page can leave the report with only server timings.
 
 If playback deteriorates over time, save one live report while it is smooth and another when it stutters. Compare **Before reply** with **Before reply** after similar pauses between turns. **After reply** captures a different stage, when the server finishes publishing the first speaking line. Locked RAM can already be counted in process memory.
 

@@ -8,18 +8,17 @@ from torch import nn
 from mmgp.safetensors2 import load_metadata_state_dict
 from shared.kernels import dispatch, kernel_policy, ops
 from . import asym_w4a8_int8, nvfp4
-from .asym_w4a8_int8 import _quantize_activation, _TRITON_AVAILABLE, tl, tl_libdevice, triton
+from .asym_w4a8_int8 import _TRITON_AVAILABLE, tl, tl_libdevice, triton
 from .int8_convrot import _rotate_activation
 from .nvfp4 import _get_fp4_lut
 from .routed_layout import check_order, live_order as _live_order
 
 _DISABLED = frozenset(os.getenv("WGP_ZONOS_DISABLE", "").split(","))
-_FUSE_A8 = "a8" not in _DISABLED
 
 
 if _TRITON_AVAILABLE:
     from shared.kernels import routed_projections
-    from shared.kernels.bf16_bits import bits_view, reads_bits, round_bf16, to_float, convert, fp64_to_bf16_bits
+    from shared.kernels.bf16_bits import bits_view, reads_bits, to_float, convert, fp64_to_bf16_bits
 
     _FP4_CONVERSION = tuple(map(int, triton.__version__.split(".")[:2])) >= (3, 5)
 
@@ -38,20 +37,6 @@ if _TRITON_AVAILABLE:
         lo = pair.to(tl.uint16).to(tl.float16, bitcast=True)
         hi = (pair >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
         return lo.to(tl.float32), hi.to(tl.float32)
-
-    @triton.jit
-    def _quantize_rows(X, Q, Scale, K: tl.constexpr, BLOCK: tl.constexpr):
-        # _quantize_activation after the rotation. Preserve both BF16 rounding points, including
-        # the quotient before round-to-even. Each selected expert has its own FP32 scale.
-        row = tl.program_id(0)
-        col = tl.arange(0, BLOCK)
-        x = to_float(tl.load(X + row * K + col, col < K, 0.))
-        scale = tl.maximum(tl.max(tl.abs(x), 0) * (1. / 127.), 1.e-30)
-        tl.store(Scale + row, scale)
-        bits: tl.constexpr = X.dtype.element_ty == tl.int16
-        v = round_bf16(tl.div_rn(x, round_bf16(scale, bits)), bits)
-        quant = tl.minimum(127., tl.maximum(-128., tl_libdevice.rint(v))).to(tl.int8)
-        tl.store(Q + row * K + col, quant, col < K)
 
     @triton.jit
     def _partial(X, XScale, W, S, Factor, Levels, source, logical, byte, mask, token, expert, K: tl.constexpr, A8: tl.constexpr, PRECISE: tl.constexpr):
@@ -115,17 +100,6 @@ if _TRITON_AVAILABLE:
             tl.store(Y + token * N + row, fp64_to_bf16_bits(value))
         else:
             tl.store(Y + token * N + row, convert(value, Y))
-
-
-def _row_activation(x):
-    rows, k = x.shape
-    if not (_FUSE_A8 and _TRITON_AVAILABLE and x.is_cuda and not torch.version.hip and x.is_contiguous()
-            and x.dtype == torch.bfloat16 and rows and k <= 2048 and dispatch.device_supported(x.device, x.dtype, capability_floor=(7, 5))):
-        return _quantize_activation(x)
-    scale = x.new_empty(rows, dtype=torch.float32)
-    q = x.new_empty(x.shape, dtype=torch.int8)
-    _quantize_rows[(rows,)](bits_view(x, reads_bits(x.device)), q, scale, k, triton.next_power_of_2(k))
-    return q, scale
 
 
 # Row-packed files have their own format names. Resolve the qtype once at construction,

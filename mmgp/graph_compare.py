@@ -6,7 +6,7 @@ import ctypes as c
 import heapq
 import struct
 
-from . import graph_relocate as gr
+from . import graph_arguments, graph_relocate as gr
 
 
 class Unreadable(Exception):
@@ -69,7 +69,11 @@ class _Addresses:
             addr = struct.unpack_from("<Q", raw, off)[0]
             role = self.lookup(addr)
             if role is not None:
-                if len(raw) > 8 and addr >> 32 < 1 << 24 and (addr & 0xffffffff) < 1 << 24:
+                kind = graph_arguments.classify(name.encode(), index, raw, off, addr)
+                if kind == graph_arguments.SCALAR:
+                    self.refs -= 1
+                    continue
+                if kind == graph_arguments.AMBIGUOUS:
                     if len(self.uncertain) < 12:
                         self.uncertain.setdefault(role[0], f"{name} argument {index} byte {off} overlaps {role[0]} + {role[1]}")
                     continue
@@ -90,11 +94,7 @@ def _kernel(lib, node, addresses, layouts):
     if not func:
         raise Unreadable("kernel function unavailable")
     if func not in layouts:
-        name = "kernel"
-        if hasattr(lib, "cuFuncGetName"):
-            value = c.c_char_p()
-            if not lib.cuFuncGetName(c.byref(value), c.c_void_p(func)) and value.value:
-                name = value.value.decode(errors="replace")[:92]
+        name = gr._kernel_name(lib, func).decode(errors="replace") or "kernel"
         sizes = []
         offset, size = c.c_size_t(), c.c_size_t()
         while True:
@@ -113,7 +113,7 @@ def _kernel(lib, node, addresses, layouts):
             raise Unreadable(f"missing {name} argument {i}")
         args.append(addresses.argument(c.string_at(ptr, size), name, i))
     launch = tuple(getattr(params, field) for field, _ in params._fields_[1:8])
-    return (func, name), launch, tuple(args)
+    return (func, name[:92]), launch, tuple(args)
 
 
 def _snapshot(graph, ranges):

@@ -983,11 +983,13 @@ class DistilledPipeline:
         stage_2_sigmas = torch.Tensor(stage_2_sigma_values).to(self.device)
         if custom_sigmas and len(custom_sigmas) > 1 and custom_sigmas[1] is not None:
             stage_2_sigmas = torch.tensor([*custom_sigmas[1], 0.0], dtype=torch.float32, device=self.device)
-        upscaled_video_latent = upsample_video(
+        # Phase two consumes this tensor once. Let the noising call drop the last
+        # reference before the transformer runs, including across nested calls.
+        upscaled_video_latent_list = [upsample_video(
             latent=video_state.latent[:1],
             video_encoder=video_encoder,
             upsampler=self._get_model("spatial_upsampler"),
-        )
+        )]
 
         torch.cuda.synchronize()
         cleanup_memory(force_gc=False)
@@ -1152,7 +1154,7 @@ class DistilledPipeline:
             device=self.device,
             noise_scale=stage_2_sigmas[0],
             audio_noise_scale=0.0 if freeze_audio_stage2 else stage_2_sigmas[0],
-            initial_video_latent=upscaled_video_latent,
+            initial_video_latent=upscaled_video_latent_list,
             initial_audio_latent=audio_state.latent if audio_state is not None else None,
             mask_context=mask_context,
             freeze_audio=freeze_audio_stage2,

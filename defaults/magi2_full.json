@@ -1,0 +1,21 @@
+{
+    "model": {
+        "name": "MAGI-2 Full 482B Q4",
+        "architecture": "magi2_full",
+        "description": "Generates video with synchronized stereo sound from text or a starting image. The full model renders directly at 540p or 720p. The Q4 preference in Performance selects NVFP4 (272 GB), W4A8 ConvRot (275 GB) or INT4 ConvRot (245 GB, W4A4 preference).",
+        "q4": true,
+        "sharded_checkpoint": true,
+        "nvfp4_two_term": true,
+        "URLs": [
+            "https://huggingface.co/mesmertech/MAGI-2-INT4-ConvRot/resolve/main/model-00001-of-00041.safetensors|MAGI-2-INT4-ConvRot",
+            "https://huggingface.co/mesmertech/MAGI-2-NVFP4/resolve/main/model-00001-of-00041.safetensors|MAGI-2-NVFP4",
+            "https://huggingface.co/mesmertech/MAGI-2-W4A8-ConvRot/resolve/main/model-00001-of-00041.safetensors|MAGI-2-W4A8-ConvRot"
+        ]
+    },
+    "prompt": "A red fox trots through fresh snow in a pine forest. The camera tracks beside it at ground level. The fox stops, turns its head toward the camera and flicks an ear. Snow crunches with each step, then only the wind in the branches remains.",
+    "overrides": "memory_profile=0",
+    "num_inference_steps": 16,
+    "flow_shift": 7.0,
+    "resolution": "896x512",
+    "video_length": 125
+}

@@ -16,9 +16,11 @@ export function ideasHtml(ideas, useTitle) {
 export function bindIdeas(root) {
   root.querySelectorAll('[data-idea]').forEach(card => {
     const id = card.dataset.idea;
-    card.querySelector('[data-idea-use]').onclick = async event => {
-      event.currentTarget.disabled = true;
-      try { await api.useIdea(state.pid, id); } catch (error) { toast(error.message, 'error', 6000); event.currentTarget.disabled = false; }
+    const use = card.querySelector('[data-idea-use]');
+    use.onclick = async () => {
+      use.disabled = true;
+      try { await api.useIdea(state.pid, id); }
+      catch (error) { use.disabled = false; toast(error.message, 'error', 6000); }
     };
     card.querySelector('[data-idea-drop]').onclick = () => actions.ops([{ op: 'drop_idea', idea: id }]);
     card.querySelector('[data-idea-view]')?.addEventListener('click', () => { const idea = state.doc.ideas.find(item => item.id === id); showItem({ path: idea.picture, kind: 'image', name: idea.text }); });

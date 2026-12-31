@@ -42,10 +42,10 @@ class TemporalJump:
     scene: SceneMotion | None = None
 
     @staticmethod
-    def _speed(video):
+    def _speed(video, frames=3):
         # A previous-frame estimate can hold a moving subject in the opening pose.
         # Separate large local movements from a change affecting the whole shot.
-        x = video.view(3, -1, video.shape[-1]).float()
+        x = video.view(frames, -1, video.shape[-1]).float()
         return x.diff(dim=0).square().mean((0, 2)).sqrt()
 
     @staticmethod
@@ -59,14 +59,16 @@ class TemporalJump:
         return cls._contrast(cls._speed(video))
 
     def opening(self, video, grid, threshold, state=None):
-        speed = self._speed(video)
+        height, width = grid
+        # Both flattened tokens and frame grids have channels last.
+        frames = video.numel() // (height * width * video.shape[-1])
+        speed = self._speed(video, frames)
         contrast = self._contrast(speed)
         if self.upper_motion is None:
             return contrast.item() > threshold, False
         # A localized blink can be diluted by the average over the fastest
         # tenth of the frame. Use a coarse upper-center portrait region only
         # when motion there is strong compared with the whole shot.
-        height, width = grid
         top, left = height // 4, width // 3
         region = speed.view(grid)[top:max(top + 1, 2 * height // 5), left:width - left]
         floor, share = self.upper_motion[:2]
@@ -169,10 +171,11 @@ class TemporalJump:
     def fuse(self, noise, previous, velocity, state):
         # The folded head predicts the combined velocity. Calibrate displacement
         # from the prior separately for each of the three latent frames.
-        z, v = (t.view(3, *previous.shape) for t in (noise, velocity))
+        z, v = (t.view(-1, *previous.shape) for t in (noise, velocity))
         if "pdd_correction" not in state:
             state["pdd_correction"] = v.new_tensor(self.correction).view(3, 1, 1)
-        return (v + state["pdd_correction"] * (v + previous - z)).view_as(noise)
+        # A camera update can have just two latent frames, or one at the end.
+        return (v + state["pdd_correction"][:len(v)] * (v + previous - z)).view_as(noise)
 
 
 class Residual(nn.Module):
@@ -186,10 +189,18 @@ class Residual(nn.Module):
 
 
 class VideoDeltas(nn.Module):
-    def mlp(self, mlp, x, scale=1.):
-        gate_value = self.linear_fc1(x, mlp.linear_fc1(x), scale)
-        y = ops.swiglu([gate_value])
-        return self.linear_fc2(y, mlp.linear_fc2(y), scale)
+    def mlp(self, mlp, x, scale=1., *, pose=None):
+        # Both residuals use the same input. Combine them before the nonlinearity.
+        gate_value = mlp.linear_fc1(x)
+        if pose is not None:
+            pose.linear_fc1(x, gate_value)
+        inputs = [self.linear_fc1(x, gate_value, scale)]
+        del gate_value
+        y = ops.swiglu(inputs)
+        out = mlp.linear_fc2(y)
+        if pose is not None:
+            pose.linear_fc2(y, out)
+        return self.linear_fc2(y, out, scale)
 
 
 def prepare(backbone, tensors):

@@ -1,0 +1,17 @@
+{
+    "model": {
+        "name": "Mundus Panorama World",
+        "architecture": "mundus_world_panorama",
+        "description": "Turn a 2:1 panorama into a world you can explore in Worlds. For local evaluation.",
+        "URLs": "mundus_fast_panorama"
+    },
+    "prompt": "[Look_Right 2s]",
+    "num_inference_steps": 1,
+    "guidance_scale": 1,
+    "video_length": 48,
+    "resolution": "1280x720",
+    "image_prompt_type": "T",
+    "video_prompt_type": "I",
+    "multi_prompts_gen_type": "FG",
+    "world_output": "world"
+}

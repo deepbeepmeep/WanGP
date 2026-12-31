@@ -304,7 +304,7 @@ def readable_text(body: str, content_type: str) -> tuple[str, str]:
 PDF_SCAN_PAGES_MAX = 40  # scanned pages whose images are saved for the vision model, per document
 
 
-def pdf_text(data: bytes, scans: Path | None = None, virtualize: Callable[[str], str] = str) -> str:
+def pdf_text(data: bytes, scans: Path | None = None, virtualize: Callable[[str], str] = str, *, max_chars=None) -> str:
     """Text of a PDF (pypdf, BSD): the document title as a heading, then one '## Page N' heading per page. pypdf reads text layers only (no
     OCR): the images of a page without text (a scanned page) are saved into the folder scans, and the page text names them for the visual
     model, which reads a scan better than an OCR pass would."""
@@ -343,13 +343,19 @@ def pdf_text(data: bytes, scans: Path | None = None, virtualize: Callable[[str],
                     pages.append(f"## Page {number}\n[scanned page without text: {', '.join(saved)}; read it with wangp_toolbox view_media, or inspect_media with a question]")
                 elif undecodable:
                     unreadable += 1
-            if size > PAGE_BYTES_MAX:
+            elif scans is not None and max_chars is not None:
+                pages.append(f"## Page {number}\n[Scan limit reached. See the original PDF.]")
+            if max_chars is not None and size > max_chars:
+                raise ValueError("The PDF exceeds the extracted text limit.")
+            if max_chars is None and size > PAGE_BYTES_MAX:
                 break
     except ValueError:
         raise
     except Exception as error:  # a damaged or unusual file
         raise ValueError(f"The PDF could not be read: {error}") from None
     if size == 0 and scanned == 0:
+        if max_chars is not None:
+            raise ValueError("This PDF has no readable text or decodable page images. Try a searchable PDF.")
         raise ValueError("This PDF holds no text layer and its scanned pages use a compression (JBIG2) that cannot be decoded here: look for the same facts on a web page or another copy of the document." if unreadable else "This PDF holds no text layer and no page image could be saved: look for the same facts on a web page.")
     if unreadable:
         pages.append(f"[{unreadable} scanned page(s) use a compression (JBIG2) that cannot be decoded here: they are missing from this text]")

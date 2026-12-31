@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from shared import extra_settings
+from shared import extra_settings, steps_skipping
 
 
 _SLIDING = {
@@ -63,7 +63,7 @@ def clean_metadata_settings(settings: dict[str, Any], model_def: dict[str, Any],
         (model_def.get("sample_solvers") is not None, {"sample_solver"}),
         (model_def.get("self_refiner", False), {"self_refiner_setting", "self_refiner_plan", "self_refiner_f_uncertainty", "self_refiner_certain_percentage"}),
         (model_def.get("audio_guidance", False), {"speakers_locations"}),
-        (any(model_def.get(key, False) for key in ("tea_cache", "mag_cache", "spectrum_cache", "first_block_cache")), {"skip_steps_cache_type", "skip_steps_multiplier", "skip_steps_start_step_perc"}),
+        (bool(steps_skipping.available(model_def)), {"skip_steps_cache_type", "skip_steps_multiplier", "skip_steps_start_step_perc"}),
         (model_def.get("perturbation", False), {"perturbation_switch", "perturbation_layers", "perturbation_start_perc", "perturbation_end_perc"}),
         (model_def.get("cfg_zero", False), {"cfg_zero_step"}),
         (model_def.get("cfg_star", False), {"cfg_star_switch"}),
@@ -123,8 +123,10 @@ def clean_metadata_settings(settings: dict[str, Any], model_def: dict[str, Any],
     if not str(settings.get("postprocess_audio", "") or ""):
         _drop(settings, {"postprocess_audio_prompt", "postprocess_audio_neg_prompt"})
 
-    if len(settings.get("skip_steps_cache_type", "")) == 0 :
+    if not settings.get("skip_steps_cache_type"):
         _drop(settings, {"skip_steps_multiplier", "skip_steps_start_step_perc"})
+    elif not steps_skipping.uses_multiplier(settings["skip_steps_cache_type"]):
+        settings.pop("skip_steps_multiplier", None)
     if _number(settings.get("perturbation_switch"), 0) <= 0:
         _drop(settings, {"perturbation_layers", "perturbation_start_perc", "perturbation_end_perc"})
     if _number(settings.get("self_refiner_setting"), 0) <= 0:

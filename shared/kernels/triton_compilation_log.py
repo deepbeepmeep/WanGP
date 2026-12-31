@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from functools import lru_cache, wraps
 from pathlib import Path
 import inspect
+import os
 import sysconfig
 from time import perf_counter
 
@@ -14,7 +15,7 @@ from time import perf_counter
 _LOGGER_MARKER = "_wangp_triton_compilation_logger"
 _TUNING = ContextVar("wangp_triton_tuning", default=None)
 # First CUDA release whose ptxas targets the GPU architectures that triton-windows' bundled ptxas (CUDA 12.8) cannot
-_PTXAS_MINIMUM = {121: (12, 9)}  # RTX Spark (sm_121)
+_PTXAS_MINIMUM = {88: (13, 0), 103: (12, 9), 110: (13, 0), 121: (12, 9)}
 
 
 class _CompilationGroup:
@@ -102,8 +103,8 @@ def _compile_variant(source: Any) -> str:
 
 
 def _install_ptxas_routing():
-    """Architectures that Triton's ptxas cannot target compile with the CUDA 12.9 ptxas of the nvidia-cuda-nvcc-cu12 wheel (kernel ptxas_cu129
-    of the RTX_50 profile); the others keep Triton's own. The compilation cache keys include the ptxas version."""
+    """Keep Triton's assembler where supported. For newer targets prefer the profile's
+    CUDA wheel, then an explicitly configured CUDA toolkit. Cache keys include the ptxas version."""
     try:
         from triton.backends.nvidia import compiler
     except ImportError:  # Triton builds without the NVIDIA backend (ROCm)
@@ -111,16 +112,31 @@ def _install_ptxas_routing():
     previous = getattr(compiler, "get_ptxas", None)  # Triton 3.2 / 3.3 have none, 3.4 one without arch: none of them targets sm_121
     if previous is None or "arch" not in inspect.signature(previous).parameters or getattr(previous, _LOGGER_MARKER, False):
         return
-    newer = lru_cache(None)(lambda: compiler.knobs.NvidiaTool.from_path(str(Path(compiler.__file__).parents[3] / "nvidia" / "cuda_nvcc" / "bin" /("ptxas" + (sysconfig.get_config_var("EXE") or "")))))
+    @lru_cache(None)
+    def newer(minimum):
+        packages = Path(compiler.__file__).parents[3] / "nvidia"
+        roots = [packages / "cuda_nvcc", packages / "cu13"]
+        roots.extend(Path(os.environ[key]) for key in ("CUDA_HOME", "CUDA_PATH") if os.environ.get(key))
+        name = "ptxas" + (sysconfig.get_config_var("EXE") or "")
+        for root in roots:
+            path = root / "bin" / name
+            if path.is_absolute() and path.is_file():
+                tool = compiler.knobs.NvidiaTool.from_path(str(path))
+                if tool is not None and tuple(map(int, tool.version.split("."))) >= minimum:
+                    return tool
+        return None
 
     def get_ptxas(arch):
         tool = previous(arch)
         minimum = _PTXAS_MINIMUM.get(arch)
         if minimum is None or tuple(map(int, tool.version.split("."))) >= minimum:
             return tool
-        if newer() is None:
-            raise RuntimeError(f"Triton's ptxas (CUDA {tool.version}) cannot compile for sm_{arch}: install the CUDA {'.'.join(map(str, minimum))}+ ptxas of the RTX_50 profile (pip install nvidia-cuda-nvcc-cu12==12.9.86)")
-        return newer()
+        compatible = newer(minimum)
+        if compatible is None:
+            hint = " or install nvidia-cuda-nvcc-cu12==12.9.86 from the RTX_50 profile" if minimum == (12, 9) else ""
+            raise RuntimeError(f"Triton's ptxas (CUDA {tool.version}) cannot compile for sm_{arch}. "
+                               f"Set CUDA_PATH to a CUDA {minimum[0]}.{minimum[1]}+ toolkit{hint}.")
+        return compatible
 
     setattr(get_ptxas, _LOGGER_MARKER, True)
     compiler.get_ptxas = get_ptxas

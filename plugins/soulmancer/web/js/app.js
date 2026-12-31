@@ -331,6 +331,11 @@ function applyState(data) {
   if ('export' in data) state.export = data.export;
   if ('transformer_loaded' in data) state.transformerLoaded = data.transformer_loaded;
   if (data.conversations) state.conversations = data.conversations;
+  // A link from History previews a cast in this page without changing saved settings.
+  if (!data.session?.alive && state.viewing?.selection) {
+    Object.assign(state.config, state.viewing.selection);
+    state.conversations[state.config.mode] = state.viewing.conversations;
+  }
   if (data.group_conversations) state.groupConversations = data.group_conversations;
   if (data.status) state.status = data.status;
   if ('session' in data) state.ready = Boolean(data.session?.alive && data.session.ready);  // (each session's own: a new one loads again)
@@ -428,16 +433,24 @@ function syncViewing() {
   else { state.viewing = { id: null, key, loaded: true, transcript: [], clips: [] }; state.transcript = []; state.clips = []; }
 }
 
-async function viewConversation(id, play = null) {
-  const key = castIds().join();
-  const viewing = state.viewing = { id, key, loaded: false };
+async function viewConversation(id, play = null, opening = false) {
+  const viewing = state.viewing = { id, key: castIds().join(), loaded: false };
   state.transcript = [];
   state.clips = [];
   try {
-    const data = await call('GET', `api/conversations/${encodeURIComponent(id)}`);
+    const data = await call('GET', `api/conversations/${encodeURIComponent(id)}` + (opening ? '?opening=true' : ''));
     if (state.viewing !== viewing || live()) return;
+    if (opening) {
+      play = data.production;
+      state.activity = play ? 'studio' : 'avatar';
+      if (data.selection) {
+        Object.assign(state.config, data.selection);
+        state.conversations[data.selection.mode] = data.conversations;
+        Object.assign(viewing, {key: castIds().join(), selection:data.selection, conversations:data.conversations});
+      }
+    }
     data.transcript.forEach(entry => state.seenLines.add(entry.id));  // (shown at once, without rising in)
-    state.viewing = { id, key, play: play && {...play, actors:data.actors, draft_video:data.draft_video}, loaded: true, transcript: data.transcript, clips: data.clips };
+    state.viewing = { ...viewing, play: play && {...play, actors:data.actors, draft_video:data.draft_video}, loaded: true, transcript: data.transcript, clips: data.clips };
     state.transcript = data.transcript;
     state.clips = data.clips;
     render();
@@ -520,13 +533,13 @@ function render() {
             </select>
           </div>
           <div class="row">
-            <button class="btn icon" id="upload" title="Share an image, a video or a sound" ${live() ? '' : 'disabled'}>${icon('clip')}</button>
+            <button class="btn icon" id="upload" title="Share media, text, PDF or Office documents" ${live() ? '' : 'disabled'}>${icon('clip')}</button>
             <input class="input grow" id="text" value="${esc(draft)}" placeholder="${live() ? 'Type a message…' : 'Start a session to talk'}" ${live() ? '' : 'disabled'} autocomplete="off">
             <button class="btn primary icon" id="send" aria-label="Send" title="Send typed text or finish the live voice message" ${live() ? '' : 'disabled'}>${icon('send')}</button>
           </div>
           <div id="unsent-voice" hidden><button id="insert-voice"></button><button id="discard-voice" aria-label="Discard unsent words">×</button></div>
           <div class="hint">Hold <span class="kbd">Space</span> to speak · <span class="kbd">Enter</span> sends text or live words</div>
-          <input type="file" id="file" class="hidden" accept="image/*,video/*,audio/*">
+          <input type="file" id="file" class="hidden" accept="image/*,video/*,audio/*,${window.deepyDocumentTypes.join(',')}">
         </div>`}
       </aside>
     </div>`;
@@ -552,6 +565,7 @@ function render() {
 const cardAspect = (avatar) => {
   const cast = castIds().map(avatarById).filter(Boolean);
   if (audioOnly()) return cast.length > 1 ? 1 : 1.35;
+  if (cast.length === 1 && avatar.solo_aspect && (avatar.framing !== 'body' || state.session?.framing)) return avatar.solo_aspect;
   const aspect = a => (state.session?.framing && a.close_aspect) || a.aspect || 0.5625;
   return cast.length > 1 ? Math.min(...cast.map(aspect)) : aspect(avatar);
 };
@@ -1159,13 +1173,14 @@ function answerTiming(event) {
 }
 
 async function playbackMargins(event, margins) {
-  const lag = state.lag;
+  // Keep the diagnostic attached to its own line even if a new input cleared the live readout.
+  const lag = event.timing?.diagnostic_id ? event.timing : state.lag;
   if (!lag || event.stream !== lag.avatar_stream || event.from !== lag.from) return;
   // The page can be on a different computer. Estimate the monotonic clock offset
   // using the shortest round trip, after playback so the probes never delay it.
   let best = Infinity;
   try {
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; margins.received != null && i < 3; i++) {
       const before = performance.now() / 1000;
       const server = await call('GET', 'api/clock');
       const after = performance.now() / 1000;
@@ -1175,12 +1190,12 @@ async function playbackMargins(event, margins) {
       margins.delivery = margins.received - (event.published + offset);
     }
   } catch { /* arrival and display times use only the browser clock */ }
-  if (lag !== state.lag) return;
   if (lag.diagnostic_id) {
     const {wait, held, tightest, delivery} = margins;
     call('POST', 'api/diagnostic-playback', {id: lag.diagnostic_id, displayed: lag.displayed, wait, held, tightest, delivery, ...margins.trace,
       audio: lag.audioDelay, silence: lag.silence || undefined, speechDelay: lag.speechDelay}).catch(() => {});
   }
+  if (lag !== state.lag) return;
   lag.margins = margins;
   refreshStatus();
 }
@@ -1192,6 +1207,13 @@ function lagText() {
     avatar: 'Face · first chunk' };
   const row = (label, seconds) => `<span class="lag-row"><span>${esc(label)}</span><b>${Math.round(seconds * 1000).toLocaleString()} ms</b></span>`;
   const breakdown = Object.entries(parts).map(([key, value]) => row(labels[key] || key, value)).join('');
+  const drafts = (state.lag.drafts || []).map(d =>
+    row((d.accepted ? 'Reused draft' : 'Discarded draft') + ' · ' + d.tokens + ' tokens', d.seconds) +
+    (d.audio_seconds == null ? '' : row(d.audio_reused ? 'Reused speech' : 'Unused speech', d.audio_seconds)) +
+    (d.video_seconds == null ? '' : row((d.video_reused ? 'Reused video work' : 'Unused video work') +
+      (d.video_blocks && (!d.video_reused || d.video_pass_reused) ? ' · ' + d.video_blocks + ' blocks' : ''), d.video_seconds)) +
+    (d.cancel_wait >= .001 ? row('Waiting to rewind', d.cancel_wait) : '') +
+    (d.rewind == null ? '' : row('Checkpoint rewind', d.rewind))).join('');
   const phases = { prefill: 'Prompt processing', thought: 'Reasoning', statement: 'Response text', tool: 'Tool calls', other: 'Other overhead' };
   const thinking = Object.entries(state.lag.thinking_parts || {}).filter(([, part]) => part.tokens || part.seconds >= .001).map(([phase, part]) =>
     row((phases[phase] || phase) + (part.tokens ? ` · ${part.tokens.toLocaleString()} tokens` : ''), part.seconds)).join('');
@@ -1213,12 +1235,14 @@ function lagText() {
   const detail = face.map(([key, seconds]) => row(stages[key] || key, seconds)).join('');
   const m = state.lag.margins;
   const playback = m ? `<strong>Playback · ${m.seconds.toFixed(2)} s of speech</strong>
-      ${row('Actual start buffer', m.wait)}
+      ${m.trace?.partial ? `Partial measurement · ${m.trace.drawn} of ${m.trace.frames} frames displayed` : ''}
+      ${m.wait == null ? '' : row('Actual start buffer', m.wait)}
       ${m.adjustment ? row('Adjustment from past replies', m.adjustment) : ''}
       ${m.delivery == null ? '' : row('Last frame delivery (approx.)', Math.max(0, m.delivery))}
-      ${row('Last frame arrival to display', m.held)}
-      ${m.trace ? row('Tightest arrival margin', m.trace.arrival) + row('Playback overrun', Math.max(0, m.trace.overrun)) : ''}
-      ${row('Tightest playback margin', m.tightest)}` : '';
+      ${m.held == null ? '' : row('Last frame arrival to display', m.held)}
+      ${m.trace?.arrival == null ? '' : row('Tightest arrival margin', m.trace.arrival)}
+      ${m.trace?.overrun == null ? '' : row('Playback overrun', Math.max(0, m.trace.overrun))}
+      ${m.tightest == null ? '' : row('Tightest playback margin', m.tightest)}` : '';
   const chunk = (state.lag.first_chunk ?? state.lag.total).toFixed(1);
   const shown = state.lag.displayed;
   const first = state.lag.line_number == null ? 'First video in' : `Line ${state.lag.line_number} · first video in`;
@@ -1236,6 +1260,7 @@ function lagText() {
       ${state.lag.forecast == null ? '' : row('Revised buffer estimate', state.lag.forecast)}
       ${state.lag.wait == null || m ? '' : row('Actual start buffer', state.lag.wait)}
       ${playback}
+      ${drafts ? `<strong>Speculative replies</strong>${drafts}` : ''}
       ${thinking ? `<strong>Thinking breakdown</strong>${thinking}` : ''}
       ${setup ? `<strong>Preparation breakdown</strong>${setup}${reads}` : ''}
       ${detail ? `<strong>Face breakdown</strong>${detail}` : ''}
@@ -1535,7 +1560,12 @@ function listen() {
         lineAudio(event.id, event.seconds);
         break;
       }
-      case 'speech_end': Object.values(players).find(p => p.stream === event.stream)?.speechFinished(event); break;
+      case 'speech_end': {
+        const lag = state.lag;
+        const timing = lag?.avatar_stream === event.stream && lag.from === event.from ? lag : null;
+        Object.values(players).find(p => p.stream === event.stream)?.speechFinished(event, timing);
+        break;
+      }
       case 'playback_cut':
         for (const [id, stream] of Object.entries(event.streams)) discardStream(id, stream);
         for (const id of event.lines) { playback.lines.delete(id); state.revealing.delete(id); }
@@ -2039,6 +2069,7 @@ async function updateConfig(fields, pendingCastMode) {
   try {
     const data = await call('POST', 'api/config', fields);
     if (pendingCastMode) state.pendingCastMode = pendingCastMode;
+    if (state.viewing?.selection && ('solo' in fields || 'group' in fields)) state.viewing = null;
     applyState(data);
     render();
     return true;
@@ -2143,7 +2174,8 @@ const microphone = new Microphone({
   available: () => live() && !theater() && !performing() && state.ready && !changingPause && !state.session.paused && !state.ending && !document.hidden && !state.hostHidden &&
     eventSocket?.readyState === 1 && !['ending', 'idle', 'paused'].includes(state.status.phase),
   gate: microphoneGate, update: refreshMicrophone, interrupt: interruptNow, typing, begin: beginInput, send: sendVoice,
-  reads: () => !!state.session?.live_words, live: rate => new LiveWords(state.session.conversation, rate, showSaying),
+  reads: () => !!state.session?.live_words, live: rate => new LiveWords(state.session.conversation, rate, showSaying,
+    () => options.speculativeReplies && !theater() && microphoneGate() === 'listening' ? delivery() : null),
   recover: recoverVoice,
   releasePlayback: () => {
     for (const player of Object.values(players)) if (player.cut?.pending) player.endCut();
@@ -2496,6 +2528,8 @@ function renderSettings() {
         <div class="field"><label class="label" for="endpoint">Pause Before Sending</label>
           <select class="select" id="endpoint" data-option="endpoint">${Object.entries(endpoints).map(([id, title]) => `<option value="${id}">${title}</option>`).join('')}</select>
           ${hint('Adaptive waits 480 ms to 1 second based on how long you speak and pause. Applies to Auto Listen and Auto + Interrupt.')}</div>
+        ${toggle('speculativeReplies', 'Speculative Replies')}
+          ${hint('With live transcription and local Deepy, prepare the reply, speech and first video chunk during pauses in either automatic mode. Playback waits for confirmation. Speaking again discards the work and uses extra GPU time.')}
         <div class="section-title">Auto + Interrupt</div>
         <div class="field"><label class="label" for="thinking-delay">Interrupt Deepy’s Thinking</label>
           <select class="select" id="thinking-delay" data-option="thinkingDelay">${Object.entries(thinkingDelays).map(([id, title]) => `<option value="${id}">${title}</option>`).join('')}</select>
@@ -2742,6 +2776,7 @@ function renderAvatarForm(root) {
       <div><label class="portrait" for="portrait-file" title="Use an image of your own"><img id="portrait-preview" src="${esc(avatar.portrait_url)}" alt=""><span class="change">${icon('edit')}Change Image</span></label>
         <div class="portrait-picks">${builtins.map(b => `<img src="${esc(b.portrait_url)}" data-source="${esc(b.id)}" class="${avatar.portrait_source === b.id || (avatar.builtin && avatar.id === b.id && !avatar.portrait_source) ? 'on' : ''}" title="${esc(b.name)}'s portrait" alt="">`).join('')}
           <label title="Your own image">${icon('plus')}<input type="file" id="portrait-file" accept="image/*" class="hidden"></label></div>
+        <div class="muted sample-hint">Solo keeps the whole photo. Groups share a frame that may crop the edges.</div>
         <div class="field ${state.distantViews ? '' : 'hidden'}" style="margin-top:14px"><label for="framing" class="label">Framing</label>
           <select class="select" id="framing" aria-describedby="framing-hint"><option value="auto">Auto</option><option value="close">Close-Up</option><option value="body">Full Body</option></select>
           <div class="muted" id="framing-hint" style="font-size:12px;margin-top:8px"></div>
@@ -2789,7 +2824,6 @@ function renderAvatarForm(root) {
     if (!body) framing.value = 'close';
     const wide = framing.value === 'body';
     preview.src = wide ? body : closeURL;
-    preview.style.objectFit = wide ? 'contain' : 'cover';
     preview.closest('label').htmlFor = wide ? 'body-file' : 'portrait-file';
     const bodyPreview = root.querySelector('#body-preview');
     bodyPreview.classList.toggle('hidden', !body || wide);
@@ -3227,6 +3261,12 @@ window.addEventListener('message', (event) => {
 });
 
 (async () => {
-  try { applyState(await call('GET', 'api/state')); render(); listen(); }
+  try {
+    applyState(await call('GET', 'api/state'));
+    const conversation = location.hash.match(/^#\/conversation\/([\w-]+)$/)?.[1];
+    if (conversation && !live()) await viewConversation(conversation, null, true);
+    render();
+    listen();
+  }
   catch (error) { app.innerHTML = `<div class="boot"><div class="boot-text">${esc(error.message)}</div></div>`; }
 })();

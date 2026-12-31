@@ -27,6 +27,7 @@ from models.wan.modules.vae import WanVAE, count_conv3d
 from shared.utils import files_locator as fl
 from shared.utils.phase_progress import check_abort, generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
+from shared.attention_kit import TextKVCache
 from shared.utils.world_exploration import EXPLORE_PROMPT, exploration_for
 from shared.utils.world_instructions import split_instructions
 from . import sampler, world_file
@@ -112,11 +113,12 @@ class model_factory:
 
     def _encode_text(self, prompts):
         contexts = self.text_encoder(prompts, self.device)
-        return [torch.cat([context, context.new_zeros(wan_shared_cfg.text_len - context.shape[0], context.shape[1])]) for context in contexts]
+        return [(torch.cat([c, c.new_zeros(wan_shared_cfg.text_len - len(c), c.size(1))]), len(c)) for c in contexts]
 
     def _context(self, prompt):
         """The UMT5 states of a prompt (1, 512, 4096), zero-padded, cached on the CPU."""
-        return self.text_cache.encode(self._encode_text, [prompt], device=self.device)[0].unsqueeze(0)
+        states, length = self.text_cache.encode(self._encode_text, [prompt], device=self.device)[0]
+        return states.unsqueeze(0), TextKVCache([length], self.device)
 
     def _vae_encode(self, video, generator):
         """Normalized latents (1, 16, T, h, w) of video (1, 3, F, H, W) in [-1, 1]: a posterior sample (mean + std * noise, as the source's
@@ -181,7 +183,7 @@ class model_factory:
         keep = torch.cat([torch.ones(tokens, dtype=torch.bool, device=self.device), visible, torch.ones(tokens, dtype=torch.bool, device=self.device)])
         return latents, keep.nonzero().flatten(), coverage
 
-    def _chunk(self, session, prompt, keys, generator, image=None, on_step=None):
+    def _chunk(self, session, conditioning, keys, generator, image=None, on_step=None):
         """Generates one chunk at the end of the world with keys held: returns its frames (3, 36, H, W) in [-1, 1]; the chunk is added to
         the session (latents, poses, camera) and written to the memory later (session.pending, _write_pending)."""
         self._write_pending(session)
@@ -203,7 +205,7 @@ class model_factory:
         base = 1 + sum(HISTORY_SIZES)
         indices = {"long": list(range(1, 1 + HISTORY_SIZES[0])), "mid": list(range(1 + HISTORY_SIZES[0], base - 1)),
                    "noise": list(range(base, base + CHUNK_LATENTS))}
-        context = self._context(prompt)
+        context, text_kv = conditioning
         noise = torch.randn((1, LATENT_CHANNELS, CHUNK_LATENTS, *latent_hw), generator=generator, device=device)
 
         def predict(latents, stage, timestep):
@@ -211,7 +213,7 @@ class model_factory:
             short_indices = [0, *indices["noise"], base - 1] if stage == 0 else [0, base - 1]
             layout = token_plan({**indices, "short": short_indices}, short.shape[2], latent_hw, latents.shape[-2:], keep if stage == 0 else None, device)
             # int64, as the source passes it: MMGP would round a float32 timestep to BF16 at the root before the FP32 sinusoid
-            return self.transformer(latents, torch.tensor(timestep, dtype=torch.int64, device=device), context, {**tiers, "short": short}, layout)
+            return self.transformer(latents, torch.tensor(timestep, dtype=torch.int64, device=device), context, {**tiers, "short": short}, layout, text_kv=text_kv)
 
         latents = sampler.sample(predict, noise, generator, on_step)
         del short_full, short_plain, view, tiers, context
@@ -288,6 +290,7 @@ class model_factory:
         frames_out, done, image = [], 0, image_start if input_custom is None else None
         for keys, event, count, text in moves:
             prompt = description if not event else f"{description} {event}"
+            conditioning = self._context(prompt)
             first_chunk = session.chunks
             for _ in range(count):
                 set_phase_status(f"Generating Chunk {done + 1}/{total}")
@@ -297,9 +300,10 @@ class model_factory:
                     if callback is not None:
                         callback(done * sampler.STAGES + stage, latents[0], False)
 
-                frames_out.append(self._chunk(session, prompt, keys, generator, image, on_step).cpu())
+                frames_out.append(self._chunk(session, conditioning, keys, generator, image, on_step).cpu())
                 image, done = None, done + 1
                 check_abort()
+            del conditioning
             session.manifest["segments"].append({"latent_start": first_chunk * CHUNK_LATENTS, "latent_frames": count * CHUNK_LATENTS, "video_frames": count * CHUNK_FRAMES,
                                                   "keys": "+".join(sorted(keys)), "event": event, **({"instruction": text} if text else {})})
             session.manifest["world"]["segments"].append({"visual_description_long": description if not session.manifest["world"]["segments"] else "",
@@ -356,8 +360,9 @@ class model_factory:
         description = session.manifest["world"]["description"]
         prompt = description if not text else f"{description} {text}"
         frames = []
+        conditioning = self._context(prompt)
         for _ in range(chunk_count(seconds, bool(text))):
-            frames.append(self._chunk(session, prompt, keys, self._generator(session, session.chunks), on_step=on_step))
+            frames.append(self._chunk(session, conditioning, keys, self._generator(session, session.chunks), on_step=on_step))
             check_abort()
         session.moves += 1
         return torch.cat(frames, dim=1)

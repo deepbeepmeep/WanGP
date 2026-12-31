@@ -4,7 +4,6 @@
 from dataclasses import dataclass, replace
 
 import torch
-from mmgp import offload
 from shared import attention_kit
 
 from ...guidance.perturbations import BatchedPerturbationConfig, PerturbationType
@@ -60,45 +59,16 @@ def _norm_scale_shift(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor,
 
 
 def _norm_scale_shift_source(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float):
-    """_norm_scale_shift(x, scale, shift, eps) as an mmgp RowSource made by ranges of rows of (batch * tokens, dim), for an attention that
-    only projects it: never whole in 16 bits beside its prepared form. The tensor itself for a modulation per token or of another dtype."""
-    batch, tokens, dim = x.shape
+    """Use the ordinary path for per-token or mixed-precision modulation."""
     groups = scale.shape[1]
-    if groups == tokens and groups > 1 or scale.dtype != x.dtype:
+    if (groups == x.shape[1] and groups > 1 or scale.dtype != x.dtype or shift.dtype != x.dtype
+            or scale.shape[0] != x.shape[0] or x.shape[1] % groups):
         return _norm_scale_shift(x, scale, shift, eps)
-    span, rows, norm = tokens // groups, x.view(-1, dim), _WeightlessRMSNorm(eps)
-    shift, scale = shift.reshape(-1, dim), scale.reshape(-1, dim)
-
-    fused = kernels.rms_norm_modulate_supported(rows, shift, scale)
-
-    def fill(start: int, stop: int) -> torch.Tensor:
-        if fused:
-            return kernels.rms_norm_modulate(rows, eps, stop - start, start, shift, scale, span)
-        segments = [(max(index * span, start) - start, min((index + 1) * span, stop) - start, index) for index in range(start // span, (stop - 1) // span + 1)]
-        return kernels.norm_modulate([rows[start:stop]], norm, shift, scale, segments)
-
-    def fill_at(first: int, step: int, count: int):  # fill inside a CUDA graph loop, rows from its counter (the fused kernel reads them)
-        return (lambda counter: kernels.rms_norm_modulate(rows, eps, count, first, shift, scale, span, counter, step)) if fused else None
-    source = offload.RowSource(x.shape, x.dtype, x.device, fill, fill_at)
-    # its INT8 / FP8 forms in one pass from x where the attention makes them by ranges of rows (extreme low VRAM)
-    segments = [(index * span, (index + 1) * span, index) for index in range(batch * groups)]
-    source.fill_prepared, source.fill_prepared_at = kernels.row_fills(rows, None, eps, scale, shift, segments)
-    return source
+    return kernels.rms_norm_rows(x, _WeightlessRMSNorm(eps), shift=shift, scale=scale)
 
 
 def _rms_norm_source(x: torch.Tensor, eps: float):
-    """rms_norm(x, eps) as an mmgp RowSource made by ranges of rows of (batch * tokens, dim): an attention input only its projections read."""
-    rows = x.view(-1, x.shape[-1])
-    fused = kernels.rms_norm_modulate_supported(rows)
-
-    def fill(start: int, stop: int) -> torch.Tensor:
-        return kernels.rms_norm_modulate(rows, eps, stop - start, start) if fused else rms_norm(rows[start:stop], eps=eps)
-
-    def fill_at(first: int, step: int, count: int):  # inside a CUDA graph loop, rows from its counter (the fused kernel reads them)
-        return (lambda counter: kernels.rms_norm_modulate(rows, eps, count, first, counter=counter, step=step)) if fused else None
-    source = offload.RowSource(x.shape, x.dtype, x.device, fill, fill_at)
-    source.fill_prepared, source.fill_prepared_at = kernels.row_fills(rows, None, eps, None, None, None)  # see _norm_scale_shift_source
-    return source
+    return kernels.rms_norm_rows(x, _WeightlessRMSNorm(eps))
 
 
 def _apply_gate(hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -259,11 +229,13 @@ class BasicAVTransformerBlock(torch.nn.Module):
         return (*scale_shift_chunks, *gate_ada_values)
 
     @staticmethod
-    def _gated_ffn(ffn: FeedForward, x_list: list, gate: torch.Tensor, residual: torch.Tensor) -> None:
+    def _gated_ffn(ffn: FeedForward, x_list: list, gate: torch.Tensor, residual: torch.Tensor, frames: int = 1) -> None:
         """residual += gate * ffn(x), x handed off in x_list, through the shared chunked FFN; a gate per token is applied after it."""
         fc1, fc2 = ffn.net[0].proj, ffn.net[2]
-        if gate.shape[1] == residual.shape[1]:
+        if gate.shape[1] == residual.shape[1] or frames == residual.shape[1]:
             residual.add_(kernels.mlp(x_list, fc1, fc2, "gelu").mul_(gate))
+        elif frames > 1:
+            kernels.frame_mlp(x_list, fc1, fc2, "gelu", residual, gate, frames=frames)
         else:
             kernels.mlp(x_list, fc1, fc2, "gelu", residual=residual, segments=kernels.gate_segments(gate, residual.shape[0], residual.shape[1]))
 
@@ -304,19 +276,20 @@ class BasicAVTransformerBlock(torch.nn.Module):
     cuda_graph_replay_outputs = "inputs"
 
     # TensorIterator packs the table addresses with scalar fields. Use shared input slots for the tables.
-    cuda_graph_stage_parameters = ("scale_shift_table", "audio_scale_shift_table", "scale_shift_table_a2v_ca_audio",
-                                   "scale_shift_table_a2v_ca_video", "prompt_scale_shift_table", "audio_prompt_scale_shift_table")
+    _av_tables = ("scale_shift_table", "audio_scale_shift_table", "scale_shift_table_a2v_ca_audio", "scale_shift_table_a2v_ca_video")
+    cuda_graph_stage_parameters = _av_tables + ("prompt_scale_shift_table", "audio_prompt_scale_shift_table")
 
     def cuda_graph_replay_key(self, video=None, audio=None, perturbations=None):
         # Only x changes on each stream. The other fields in the returned TransformerArgs pass through.
-        if (type(self) is not BasicAVTransformerBlock or video is None or audio is None or not video.enabled or not audio.enabled
+        if (type(self) not in (BasicAVTransformerBlock, AVTransformerBlockWithoutPromptAdaLN)
+                or video is None or audio is None or not video.enabled or not audio.enabled
                 or video.ref_context is not None or video.nag is not None or audio.nag is not None or hasattr(self, "ref_attn")
                 or (perturbations is not None and any(p.perturbations for p in perturbations.perturbations))):
             return None
         attention = (self.attn1, self.attn2, self.audio_attn1, self.audio_attn2, self.audio_to_video_attn, self.video_to_audio_attn)
         if any(type(a) is not Attention or not isinstance(a.attention_function, AttentionFunction) for a in attention):
             return None
-        return (self.norm_eps, self.cross_attention_adaln,
+        return (self.norm_eps, self.cross_attention_adaln, video.mlp_frames,
                 tuple((a.heads, a.dim_head, a.rope_type, a.attention_function, a.q_norm.eps, a.k_norm.eps) for a in attention))
 
     def forward(  # noqa: PLR0915
@@ -523,10 +496,9 @@ class BasicAVTransformerBlock(torch.nn.Module):
             vshift_mlp = vshift_mlp.to(vx.dtype)
             vscale_mlp = vscale_mlp.to(vx.dtype)
             vgate_mlp = vgate_mlp.to(vx.dtype)
-            # extreme low VRAM: the FFN's input by ranges of rows, made chunk by chunk as the FFN reads it, never whole beside vx
-            vx_scaled = (_norm_scale_shift_source if attention_kit.extreme_low_vram() else _norm_scale_shift)(vx, vscale_mlp, vshift_mlp, self.norm_eps)
+            vx_scaled = attention_kit.mlp_input(_norm_scale_shift_source(vx, vscale_mlp, vshift_mlp, self.norm_eps), self.ff.net[0].proj)
             vx_list, vx_scaled = [vx_scaled], None
-            self._gated_ffn(self.ff, vx_list, vgate_mlp, vx)
+            self._gated_ffn(self.ff, vx_list, vgate_mlp, vx, video.mlp_frames)
 
             del vshift_mlp, vscale_mlp, vgate_mlp
 
@@ -544,6 +516,11 @@ class BasicAVTransformerBlock(torch.nn.Module):
             del ashift_mlp, ascale_mlp, agate_mlp
 
         return replace(video, x=vx) if video is not None else None, replace(audio, x=ax) if audio is not None else None
+
+
+class AVTransformerBlockWithoutPromptAdaLN(BasicAVTransformerBlock):
+    """LTX-2.0 has only four tables. MMGP stages the class declaration as a complete set."""
+    cuda_graph_stage_parameters = BasicAVTransformerBlock._av_tables
 
 
 def apply_cross_attention_adaln(

@@ -69,7 +69,7 @@ def parse_amd(text):
         elif is_gpu and key == "Board name":
             board = value
         elif is_gpu and key == "Name" and re.fullmatch(r"gfx[0-9a-f]+", value):
-            devices.append({"id": f"amd-probe-{len(devices)}", "stable_id": False, "name": board or value, "vendor": "AMD", "architecture": value, "memory_bytes": None, "memory_kind": "unknown"})
+            devices.append({"id": f"amd-probe-{len(devices)}", "index": len(devices), "stable_id": False, "name": board or value, "vendor": "AMD", "architecture": value, "memory_bytes": None, "memory_kind": "unknown"})
             is_gpu = False
     return devices
 
@@ -91,7 +91,8 @@ def parse_kfd(nodes="/sys/class/kfd/kfd/topology/nodes", drm="/sys/class/drm"):
             memory = None if integrated else int((Path(drm) / f"renderD{properties['drm_render_minor']}" / "device" / "mem_info_vram_total").read_text(encoding="ascii"))
         except (KeyError, OSError, ValueError):
             memory = None
-        devices.append({"id": f"amd-kfd-{node.name}", "stable_id": False, "name": f"AMD GPU ({architecture})", "vendor": "AMD", "architecture": architecture, "memory_bytes": memory, "memory_kind": "dedicated" if memory else "unknown"})
+        # KFD node IDs also count CPUs. HIP_VISIBLE_DEVICES counts the GPUs alone.
+        devices.append({"id": f"amd-kfd-{node.name}", "index": len(devices), "stable_id": False, "name": f"AMD GPU ({architecture})", "vendor": "AMD", "architecture": architecture, "memory_bytes": memory, "memory_kind": "dedicated" if memory else "unknown"})
     return devices
 
 

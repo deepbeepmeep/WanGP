@@ -258,6 +258,14 @@ def restore_towers(model, *names):
     model._mm_restore_towers = tuple(name + "." for name in names)
 
 
+def limit_streaming(model, *, prefetch_window, ram_floor):
+    """Before profiling, cap speculative ordinary block transfers and leave RAM for this model's
+    workspace during streaming. The RAM floor is in bytes and cannot reserve more than half the host."""
+    from . import offload
+    model._mm_prefetch_limit = prefetch_window
+    model._mm_stream_floor = min(ram_floor, offload.physical_memory // 2)
+
+
 def next_block(block, following):
     """The block MMGP loads ahead while `block` runs, when the model's order of blocks is known better than MMGP's guess: `following`, a
     block of the same model, or None for none (the last block of a generation). Without it MMGP takes the next block of `block`'s tower,
@@ -445,11 +453,12 @@ def _running():
     return max(used)[2:] if used else None
 
 
-def pass_weight_bytes(module=None):
+def pass_weight_bytes(module=None, *, planned=False):
     """Bytes a pass over the blocks of a managed model's towers adds, at the least, to the VRAM allocated now for their weights: the slots
     of its streamed blocks not allocated yet (the prefetch window + 1 of its largest block), less its blocks kept in VRAM, which the VRAM
     pressure releases (an automatic or a manual preload): the model as if it streamed every block. Negative when releasing them leaves room.
-    0 for an unmanaged module or a model whose towers are loaded whole. module None: the model running (the one used last)."""
+    0 for an unmanaged module or a model whose towers are loaded whole. module None: the model running (the one used last).
+    planned: include the future prefetch window even before the first block creates the staging ring."""
     owner = _running() if module is None else _owner(module)
     if owner is None:
         return 0
@@ -460,7 +469,10 @@ def pass_weight_bytes(module=None):
         return 0
     allocated = manager.slot_bytes(model_id)
     preloaded = sum(size for name, size in manager.preloaded_blocks_per_model[model_id].items() if (model_id + "/" + name).startswith(towers) and manager.block_in_vram(model_id, name))
-    return (manager.model_prefetch_window(model_id) + 1) * max(sizes) - allocated - preloaded
+    window = manager.model_prefetch_window(model_id)
+    if planned and model_id in manager.planned_windows:
+        window = max(window, manager.pipelined_window(model_id))
+    return (window + 1) * max(sizes) - allocated - preloaded
 
 
 _block_names = weakref.WeakKeyDictionary()  # an offload manager -> (model id, id of a module of the model) -> the names of its blocks
@@ -739,14 +751,46 @@ def resident_experts(module):
     return len(residency.loaded) / len(residency.ranking) if residency.ranking else 1.0
 
 
-def stream_experts(module, banks, tokens, nbytes=0, ring_bytes=None):
-    from . import expert_stream
+def expert_ring(module, bank, tokens, maximum, *, initial=None, signature=()):
+    """Return a GPU ring byte limit and optional timing key for stream_experts.
+    Dense diffusion passes opt in. Keep explicit limits, LM prompt placement
+    and short, sparsely routed calls independent of these samples."""
+    from . import expert_stream, read_ahead, cuda_graphs
+    from .auto_preload import token_model
+    cold = maximum if initial is None else min(maximum, initial)
+    if (tokens < expert_stream.AHEAD_TOKENS or maximum <= 2 * expert_stream.REGION_BYTES
+            or not bank.dense_pass or read_ahead.direct_mode() != "auto" or not expert_stream.ENABLED):
+        return cold, None
+    owner = _owner(module)
+    if owner is None:
+        return cold, None
+    manager, mid = owner
+    residency = manager.expert_residency.get(mid)
+    if (residency is None or residency.elastic or token_model(manager.models[mid], mid)
+            or shared_memory() or cuda_graphs.recording() or torch.cuda.is_current_stream_capturing()):
+        return cold, None
+    count = min(bank.num_experts, expert_stream.batch_experts(bank))
+    size = count * bank.expert_nbytes
+    key = tokens, size, count, read_ahead.cache_first(), signature
+    timing = residency.ring_timing
+    if timing is None or timing.key != key or timing.sample is None:
+        return cold, key
+    regions = timing.sample.regions(size, maximum // expert_stream.REGION_BYTES)
+    return regions * expert_stream.REGION_BYTES, key
+
+
+def stream_experts(module, banks, tokens, nbytes=0, ring_bytes=None, *, ring_key=None):
     """A context for a pass of tokens over banks of experts (in their order of use) of a managed model: those out of VRAM stream ahead of their use through a ring instead of being uploaded by each bank (mmgp.expert_stream). nbytes: the VRAM the pass will allocate
     beside its ring, which a placement following the routing lends if it is not free; ring_bytes: the most VRAM the ring may take; a bank may come several times (the branches of a
-    guidance). A plain context for models without a residency."""
+    guidance). ring_key opts into a sparse measurement for expert_ring. A plain context for models without a residency."""
+    from . import expert_stream
     owner = _owner(module)
     residency = None if owner is None else owner[0].expert_residency.get(owner[1])
-    return nullcontext() if residency is None or not expert_stream.ENABLED else residency.streaming(banks, tokens, nbytes, ring_bytes)
+    if residency is None or not expert_stream.ENABLED:
+        return nullcontext()
+    if ring_key is None:
+        return residency.streaming(banks, tokens, nbytes, ring_bytes)
+    return residency.streaming(banks, tokens, nbytes, ring_bytes, ring_key=ring_key)
 
 
 def placement_generation():

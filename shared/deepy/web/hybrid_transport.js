@@ -76,6 +76,7 @@
     const stopRun = () => control('stop_run');
     window.WanGPStopScheduledRun = stopRun;  // the button beside the Generator's status line
     function catalog(state) {
+      WAC.sessionBrowser?.catalog(state);
       WAC.consumePayload({type: 'session_catalog', sessions: state.sessions, active_session_id: state.active_session_id, multi_session_enabled: state.multi_session});
       const title = document.querySelector('#assistant_chat_html .chat__plugin-session');
       if (state.plugin_session) {
@@ -110,6 +111,7 @@
       if (galleryDirty) requestGallery();
     };
     function generationSnapshot(state) {
+      WAC.sessionBrowser?.busy(state.generation_state?.busy);
       window.WanGPGenerationState.receive(state.generation_state, true);
       window.WanGPAppBar?.publications(state.publications);
       window.WanGPAppBar?.downloadMode(state.download_mode);
@@ -131,7 +133,10 @@
         else if (event.type === 'publications') window.WanGPAppBar?.publications(event.data);
         else if (event.type === 'pending') WAC.showPending(event.data);
         else if (event.type === 'scheduler') window.WanGPAppBar?.scheduler(event.data);
-        else if (event.type === 'generation_state') window.WanGPGenerationState.receive(event.data);
+        else if (event.type === 'generation_state') {
+          WAC.sessionBrowser?.busy(event.data.busy);
+          window.WanGPGenerationState.receive(event.data);
+        }
         else if (event.type === 'error') showError(event.data);
       },
       connection: connected => {if (connected) unauthorized = false; notice(connected ? '' : unauthorized ? 'Sign in to the Web app, then return here.' : 'Connection to server lost. Reconnecting…', true);},
@@ -207,6 +212,7 @@
     window.addEventListener('pagehide', () => transport.close());
     window.addEventListener('pageshow', event => {if (event.persisted) transport.connect();});
     WAC.mountChatUpload((path, body) => transport.request(path, body), notice);
+    window.mountSessionBrowser(transport, catalog, workspaces);
     transport.connect();
   }
   const observer = new MutationObserver(boot);

@@ -14,6 +14,7 @@ from types import MethodType
 import torch
 
 from shared.kernels import kernel_policy, quanto_int8_inject as triton
+from shared.qtypes.columns import COLUMN_ROWS, ColumnOutput
 
 
 def _wgp_installed():
@@ -163,7 +164,7 @@ def _wgp_aligned(x):
 
 
 CHUNK_SCRATCH_BYTES = 64 * 1024 * 1024  # INT8 activations of one launch inside chunked_rows(); 0: the kernels' own 16 MiB (comparison switch)
-_chunked_rows = contextvars.ContextVar("wan2gp_int8_chunked_rows", default=False)
+_chunked_rows = contextvars.ContextVar("wan2gp_int8_chunked_rows", default=None)
 _packed_rows = contextvars.ContextVar("wan2gp_int8_packed_rows", default=None)
 
 
@@ -210,12 +211,12 @@ def _packed_linear(pack, x, weight, scale, bias, group, precise):
 
 
 @contextlib.contextmanager
-def chunked_rows():
+def chunked_rows(frame_rows=0):
     """For a caller that already feeds its INT8 linears chunks of rows it sized itself (ops.mlp): within it, WGPKernels quantizes and
     multiplies up to CHUNK_SCRATCH_BYTES of INT8 activations per launch instead of cutting each chunk again by its 16 MiB: the same
     results (rows are quantized on their own, the products are exact integers) in a third of the kernels, which are nodes of a
-    block's CUDA graph."""
-    token = _chunked_rows.set(True)
+    block's CUDA graph. When batching complete frames, select both projection paths at their original per-frame row count."""
+    token = _chunked_rows.set(frame_rows)
     try:
         yield
     finally:
@@ -232,9 +233,10 @@ def _wgp_linear(x, weight, scale, bias, group, precise, act=None, act_weight=Non
     pack = _packed_rows.get()
     if pack is not None and x.shape[0] == pack[1] and act is None and residual is None and out is None:
         return _packed_linear(pack, x, weight, scale, bias, group, precise)
-    if not (_chunked_rows.get() and CHUNK_SCRATCH_BYTES):
+    frame_rows = _chunked_rows.get()
+    if frame_rows is None or not CHUNK_SCRATCH_BYTES:
         return _wgp.linear(x, weight, scale, bias, group, precise, act=act, act_weight=act_weight, eps=eps, residual=residual, residual_scale=residual_scale, out=out)
-    path = _wgp.choose_path(x, weight, scale, bias, group, precise, act, act_weight, eps)
+    path = _wgp.choose_path(x[:frame_rows] if frame_rows else x, weight, scale, bias, group, precise, act, act_weight, eps)
     (m, k), n = (x.shape[0], weight.shape[1]), weight.shape[0]
     rows = _wgp_gemm_rows(k, path, CHUNK_SCRATCH_BYTES)
     if path in ("lines", "small") or m <= _wgp_gemm_rows(k, path, _wgp.SCRATCH_BYTES):
@@ -322,6 +324,14 @@ def segment_gated_linear_supported(module, x):
             and _wgp_supports(x, module.qweight) and not torch.compiler.is_compiling())
 
 
+def frame_mlp_supported(fc1, fc2, x, act, span):
+    """Only the GEMM paths support row offsets. Small and single-line kernels must keep their own calls."""
+    return (wgp_enabled() and CHUNK_SCRATCH_BYTES > 0 and act == "gelu"
+            and segment_gated_linear_supported(fc1, x) and segment_gated_linear_supported(fc2, x)
+            and span > max(_wgp.SMALL_MAX_ROWS, _wgp.LINE_MAX_ROWS)
+            and can_fuse_linear(fc1, x) and can_fuse_linear(fc2, x, act=act))
+
+
 def _layer_operands(module, dtype, device):
     weight = module.qweight
     return weight._data, _loop_group(module), weight._data.shape[0], weight._data.shape[1], _weight_scale(weight, weight._data.shape[0], device),         None if module.bias is None else module.bias.to(dtype)
@@ -336,26 +346,48 @@ def _zero(device):
     return zero
 
 
-def segment_run_path(module, x, start, stop, offset, span):
-    """The path of segment_gated_linear_ for the run of x's rows [start, stop) (segments of span rows, the first offset rows in): full
-    precision ('exact') where any of its segments' own calls would take it, else the block path."""
+def _segment_paths(module, x, start, stop, offset, span):
+    """Coalesce adjacent gates only while their individual GEMMs use the same path.
+
+    Only the first and last segments can be short. In particular a short final
+    text segment must not request two INT8 passes over a whole video.
+    """
     w, group, _, _, scale, bias = _layer_operands(module, x.dtype, x.device)
-    lengths = {min(stop - start, span - offset), min(span, stop - start), (stop - start - (span - offset)) % span or span}
-    paths = {_wgp.choose_path(x[start:start + length], w, scale, bias, group, False) for length in lengths if 0 < length <= stop - start}
+    first = min(stop, start + span - offset) if offset else start
+    last = stop - (stop - first) % span
+    begin, path = start, None
+    for a, b in ((start, first), (first, last), (last, stop)):
+        if a == b:
+            continue
+        selected = _wgp.choose_path(x[a:min(a + span, b)], w, scale, bias, group, False)
+        # The small and single-row kernels have no gated residual epilogue.
+        selected = selected if selected in ("block", "row") else "exact"
+        if path is not None and path != selected:
+            yield begin, a, path
+            begin = a
+        path = selected
+    if begin < stop:
+        yield begin, stop, path
+
+
+def segment_run_path(module, x, start, stop, offset, span):
+    """A graph loop with a single GEMM path must satisfy every segment in the chunk."""
+    paths = {path for _, _, path in _segment_paths(module, x, start, stop, offset, span)}
     return "exact" if paths - {"block", "row"} else "block" if "block" in paths else "row"
 
 
-def _gated_gemms(module, x, path, rows_like, y_row0, gate_row0, gate_step, span, counter, first, step):
+def _gated_gemms(module, x, path, rows_like, y_row0, gate_row0, gate_step, span, counter, first, step, act=None):
     """x's rows through module, added scaled by their segment's gate into the output rows first + r (+ counter * step) counted from the row
-    y_row0 points to (whose segment's gate row gate_row0 points to, span rows a segment): per 16 MiB of rows, the prepared rows and one GEMM
-    whose residual epilogue reads each row's gate. rows_like: a tensor of the output rows' shape and dtype (the GEMM plans' shapes)."""
+    y_row0 points to (whose segment's gate row gate_row0 points to, span rows a segment). The residual epilogue reads each row's gate.
+    For a frame MLP, fuse the activation into preparation and use the same chunk budget and path as RowLoopLinear."""
     w, group, n, k, scale, bias = _layer_operands(module, x.dtype, x.device)
+    if path is None:
+        path = _wgp.choose_path(x[:span], w, scale, bias, group, False, act)
     lib, stream, sms, dtype = _wgp._lib, _wgp._stream(x.device), _wgp._sm_count(x.device), _wgp._DTYPES[x.dtype]
-    row_bytes = (2 * k if path == "exact" else k) + 4 * (-(-k // 128) if path == "block" else 1)
-    rows = max(128, _wgp.SCRATCH_BYTES // row_bytes // 128 * 128)
+    rows = _wgp_gemm_rows(k, path, CHUNK_SCRATCH_BYTES if act else _wgp.SCRATCH_BYTES)
     for start in range(0, x.shape[0], rows):
         stop = min(x.shape[0], start + rows)
-        prepared = _wgp.prepare(x[start:stop], group, path)
+        prepared = _wgp.prepare(x[start:stop], group, path, act)
         variant, split, slot_bytes, counter_bytes = _wgp._plan(prepared.x, prepared.lo, prepared.scale, w, scale, bias, rows_like[:stop - start], path, True)
         slots = torch.empty(slot_bytes, dtype=torch.uint8, device=x.device) if slot_bytes else None
         counters = _wgp._zeroed_counters(x.device, counter_bytes, stream).data_ptr() if counter_bytes else None
@@ -368,13 +400,13 @@ def _gated_gemms(module, x, path, rows_like, y_row0, gate_row0, gate_step, span,
 def segment_gated_linear_(module, x, residual, gate, runs):
     """residual += gate[row] * module(x) row by row, gate a table of rows (one per segment), for runs (start, stop, row0, offset, span) of
     segments (row_loop_triton.segment_runs: x's row r of a run takes gate row row0 + (offset + r - start) // span): one GEMM per 16 MiB of
-    rows, the GEMM's residual epilogue reading each row's gate (one rounding), instead of one linear per segment (segment_run_path: never
-    a less precise path than theirs; a chunk's GEMM may split K otherwise than one of a segment's rows)."""
+    rows on each path, the GEMM's residual epilogue reading each row's gate (one rounding)."""
     gate, x = gate.to(x.dtype), _wgp_aligned(x)
     for start, stop, row0, offset, span in runs:  # positions from the run's first segment's start: the GEMM adds them to its output rows
         base = residual[start].data_ptr() - offset * residual.shape[1] * residual.element_size()
-        _gated_gemms(module, x[start:stop], segment_run_path(module, x, start, stop, offset, span), residual, base, gate[row0].data_ptr(), gate.stride(0), span,
-                     _zero(x.device), offset, 0)
+        for a, b, path in _segment_paths(module, x, start, stop, offset, span):
+            _gated_gemms(module, x[a:b], path, residual, base, gate[row0].data_ptr(), gate.stride(0), span,
+                         _zero(x.device), offset + a - start, 0)
     torch.autograd.graph.increment_version(residual)
     return residual
 
@@ -387,20 +419,55 @@ def segment_gated_linear_at(module, x, residual, gate, span, path, counter, firs
     return residual
 
 
+def _full_projection_rows(prepared, count):
+    """Keep the final partial GEMM the same size for static and counter-selected input rows."""
+    if prepared.path in ("lines", "small"):
+        return count
+    width = prepared.x.shape[1]
+    rows = _wgp_gemm_rows(width, prepared.path, _wgp.SCRATCH_BYTES)
+    if count > rows and _chunked_rows.get() and CHUNK_SCRATCH_BYTES:
+        rows = _wgp_gemm_rows(width, prepared.path, CHUNK_SCRATCH_BYTES)
+    return rows
+
+
+def _prepared_tiles(prepared, count, rows, n, scale):
+    """Rows already quantized by the input provider need no quantization scratch.
+    Combine complete tiles only when the cached tile plan uses no split-K or workspace.
+    Reuse its kernel explicitly, and leave the partial tile on its original plan.
+    A cache miss takes the ordinary path, including any existing warmup tuning."""
+    k = prepared.x.shape[1]
+    first = 0
+    plans = getattr(_wgp, "_plans", None)
+    if (plans is not None and count >= 2 * rows and prepared.path == "block" and scale.ndim == 1
+            and rows % 128 == 0 and count * max(k, n) < 2**31):
+        plan = plans.get((prepared.path, rows, n, k, prepared.x.device.index))
+        if plan is not None and plan[1:] == (0, 0, 0):
+            first = count // rows * rows
+            yield 0, first, plan
+    for start in range(first, count, rows):
+        yield start, min(start + rows, count), None
+
+
 def prepared_rows_linear_at(module, prepared, count, counter, first, step):
     """offload.linear_rows(module, rows, 0, out_features) of the prepared input's rows first + counter * step (a CUDA graph loop's turn), count
     of them (the GEMM of linear_prepared on those rows, its plan for that row count: the same bits): a new tensor (count, out_features)."""
     w, _, n, k, scale, _ = _layer_operands(module, prepared.dtype, prepared.x.device)
     bias = None if module.bias is None else module.bias.to(prepared.dtype)
-    view = prepared.rows(0, count)
     out = torch.empty((count, n), dtype=prepared.dtype, device=prepared.x.device)
-    variant, split, slot_bytes, counter_bytes = _wgp._plan(view.x, view.lo, view.scale, w, scale, bias, out, prepared.path, False)
-    slots = torch.empty(slot_bytes, dtype=torch.uint8, device=out.device) if slot_bytes else None
+    rows = _full_projection_rows(prepared, count)
     stream = _wgp._stream(out.device)
-    counters = _wgp._zeroed_counters(out.device, counter_bytes, stream).data_ptr() if counter_bytes else None
-    _wgp._check(_wgp._lib.wq8_gemm_at(prepared.x.data_ptr(), _wgp._ptr(prepared.lo), prepared.scale.data_ptr(), w.data_ptr(), scale.data_ptr(), _wgp._ptr(bias), None, None,
-                                      out.data_ptr(), count, n, k, _wgp._DTYPES[prepared.dtype], variant, _wgp._sm_count(out.device), split, _wgp._ptr(slots), counters,
-                                      counter.data_ptr(), 0, 0, 0, 0, first, step, stream))
+    for start, stop, plan in _prepared_tiles(prepared, count, rows, n, scale):
+        tile = out[start:stop]
+        if plan is None:
+            view = prepared.rows(0, len(tile))
+            plan = _wgp._plan(view.x, view.lo, view.scale, w, scale, bias, tile, prepared.path, False)
+        variant, split, slot_bytes, counter_bytes = plan
+        slots = torch.empty(slot_bytes, dtype=torch.uint8, device=out.device) if slot_bytes else None
+        counters = _wgp._zeroed_counters(out.device, counter_bytes, stream).data_ptr() if counter_bytes else None
+        _wgp._check(_wgp._lib.wq8_gemm_at(prepared.x.data_ptr(), _wgp._ptr(prepared.lo), prepared.scale.data_ptr(), w.data_ptr(), scale.data_ptr(), _wgp._ptr(bias), None, None,
+                                          tile.data_ptr(), len(tile), n, k, _wgp._DTYPES[prepared.dtype], variant, _wgp._sm_count(out.device), split, _wgp._ptr(slots), counters,
+                                          counter.data_ptr(), 0, 0, 0, 0, first + start, step, stream))
+        del slots
     return out
 
 
@@ -500,8 +567,7 @@ class RowLoopLinear:
         self.scale = _weight_scale(weight, self.n, x.device)
         self.bias = None if module.bias is None else module.bias.to(x.dtype)
         self.dtype, self.device = x.dtype, x.device
-        self.zero = torch.zeros(1, dtype=torch.int64, device=self.device)  # the counter of fixed operands
-        sample = x[:rows]
+        sample = x[:_chunked_rows.get() or rows]
         self.act = act
         self.path = _wgp.choose_path(sample, self.w, self.scale, self.bias, self.group, False, act)
         if self.path not in ("block", "exact", "row"):
@@ -529,22 +595,23 @@ class RowLoopLinear:
         for (start, stop), (variant, split, _, counter_bytes), slots in zip(self.parts, self.plans, self.slots):
             count = stop - start
             q, lo, sa = self.q.data_ptr(), _wgp._ptr(self.lo), self.sa.data_ptr()
+            # A null counter tells WGPKernels to use the supplied pointer directly.
             if x_at is None:
-                source, first, step, at = x[start:stop].data_ptr(), 0, 0, self.zero
+                source, first, step, at = x[start:stop].data_ptr(), 0, 0, None
             else:
-                source, first, step, at = x.data_ptr(), x_at[0] + start, x_at[1], counter
+                source, first, step, at = x.data_ptr(), x_at[0] + start, x_at[1], counter.data_ptr()
             if self.path == "block":
-                _wgp._check(lib.wq8_quantize_blocks_at(source, q, sa, count, self.k, x.stride(0), dtype, self.group, act, None, 0.0, None, at.data_ptr(), first, step, stream))
+                _wgp._check(lib.wq8_quantize_blocks_at(source, q, sa, count, self.k, x.stride(0), dtype, self.group, act, None, 0.0, None, at, first, step, stream))
             else:
-                _wgp._check(lib.wq8_quantize_at(source, q, lo, sa, count, self.k, x.stride(0), dtype, self.group, act, None, 0.0, at.data_ptr(), first, step, stream))
+                _wgp._check(lib.wq8_quantize_at(source, q, lo, sa, count, self.k, x.stride(0), dtype, self.group, act, None, 0.0, at, first, step, stream))
             if out_at is None:
-                target, first, step, at = out[start:stop].data_ptr(), 0, 0, self.zero
+                target, first, step, at = out[start:stop].data_ptr(), 0, 0, None
             else:
-                target, first, step, at = out.data_ptr(), out_at[0] + start, out_at[1], counter
+                target, first, step, at = out.data_ptr(), out_at[0] + start, out_at[1], counter.data_ptr()
             counters = _wgp._zeroed_counters(self.device, counter_bytes, stream).data_ptr() if counter_bytes else None
             _wgp._check(lib.wq8_gemm_at(q, lo, sa, self.w.data_ptr(), self.scale.data_ptr(), _wgp._ptr(self.bias), None if residual is None else target,
                                         _wgp._ptr(residual_scale), target, count, self.n, self.k, dtype, variant, sms, split, _wgp._ptr(slots), counters,
-                                        at.data_ptr(), first, step, scale_span, self.n if scale_span else 0, 0, 0, stream))
+                                        at, first, step, scale_span, self.n if scale_span else 0, 0, 0, stream))
 
 
 def wgp_group_scales(input, weight):
@@ -565,10 +632,20 @@ def wgp_group_linear(input, weight, scale, bias=None):
     return _wgp_run(x, weight, scale, bias, 0, False).reshape(*input.shape[:-1], weight.shape[0])
 
 
-def linear_fused(input, weight, bias, group, input_act, act_weight, act_eps, residual, residual_scale, out=None):
+def linear_fused(module, input, input_act, act_weight, act_eps, residual, residual_scale, out=None):
     """linear_with_fusion's computation by the active backend (ConvRot layers, see can_fuse_linear)."""
     global _fusion_logged
+    weight, bias, group = module.qweight, module.bias, module._convrot_group_size
     if _backend == "wgpkernels":
+        span = _chunked_rows.get()
+        if span and residual_scale is not None and residual_scale.ndim == 2:
+            # One gate per frame in the output epilogue, with the same fused GELU as a separate frame.
+            x = _wgp_aligned(input)
+            gate = residual_scale.to(x.dtype)
+            _gated_gemms(module, x, None, out, out.data_ptr(), gate.data_ptr(), gate.stride(0), span,
+                         _zero(x.device), 0, 0, act=input_act)
+            torch.autograd.graph.increment_version(out)
+            return out
         if not _fusion_logged:
             print("[INT8] WGPKernels fused normalization/activation and residual linear kernels are being used.")
             _fusion_logged = True
@@ -1186,6 +1263,10 @@ class _WgpRowProjection:
         same values as prepare(); None (x untouched) for another path."""
         _, group, precise, _ = _WgpRowProjection.key(module)
         path = _wgp_path(module, x, group, precise)
+        return _WgpRowProjection.pack_in_place(x, group, path)
+
+    @staticmethod
+    def pack_in_place(x, group, path):
         if path not in ("block", "row") or not x.is_contiguous() or x.element_size() != 2:
             return None
         (m, k), step = x.shape, max(128, _SCRATCH_BYTES // x.shape[1] // 128 * 128)
@@ -1209,10 +1290,14 @@ class _WgpRowProjection:
         every range. Rows are prepared on their own: the same as preparing the whole input."""
         _, group, precise, _ = _WgpRowProjection.key(module)
         part = _wgp.prepare(x, group, _wgp_path(module, x, group, precise) if prepared is None else prepared.path)
+        return _WgpRowProjection.store_part(prepared, part, start, rows)
+
+    @staticmethod
+    def store_part(prepared, part, start, rows):
         if prepared is None:
             whole = lambda t: None if t is None else t.new_empty((rows, *t.shape[1:]))
             prepared = _wgp.Prepared(part.path, whole(part.x), whole(part.lo), whole(part.scale), part.dtype)
-        target = prepared.rows(start, start + x.shape[0])
+        target = prepared.rows(start, start + part.x.shape[0])
         for into, value in ((target.x, part.x), (target.lo, part.lo), (target.scale, part.scale)):
             if into is not None:
                 into.copy_(value)
@@ -1248,8 +1333,12 @@ class _WgpRowProjection:
     def prepare_into_at(module, prepared, x, counter, first, step):
         """prepare_into of rows first + counter * step of the input (a CUDA graph loop's turn, the counter on the device), prepared the
         first range's way: x prepared on its own, then stored at those rows (the copies prepare_into makes)."""
-        from mmgp import offload
         part = _wgp.prepare(x, _WgpRowProjection.key(module)[1], prepared.path)
+        _WgpRowProjection.store_part_at(prepared, part, counter, first, step)
+
+    @staticmethod
+    def store_part_at(prepared, part, counter, first, step):
+        from mmgp import offload
         for into, value in ((prepared.x, part.x), (prepared.lo, part.lo), (prepared.scale, part.scale)):
             if into is not None:
                 offload._row_store_at(into, value, counter, first, step)
@@ -1261,14 +1350,26 @@ class _WgpRowProjection:
         weight = module.qweight
         data = weight._data
         scale = _weight_scale(weight, data.shape[0], data.device)
-        if module.bias is not None or not scale.is_contiguous() or scale.shape[0] != data.shape[0]:
+        bias = module.bias
+        if (not scale.is_contiguous() or scale.shape[0] != data.shape[0]
+                or bias is not None and (bias.shape != (data.shape[0],) or not bias.is_contiguous() or bias.device != data.device)):
             return None
         key = _WgpRowProjection.key(module)
 
         def stage(counter, width):
             part = copy_rows_at(data, counter, 0, width, width)
             scales = copy_rows_at(scale.view(len(data), -1), counter, 0, width, width).view(width, *scale.shape[1:])
-            return lambda prepared, start, stop: _wgp.linear_prepared(prepared.prepared[key], part[start:stop], scales[start:stop], None)
+            # Keep the ordinary rows() epilogue and its bias rounding. The
+            # moving weight, scales and bias all cover the same output rows.
+            biases = None if bias is None else copy_rows_at(bias.view(-1, 1), counter, 0, width, width).view(-1)
+
+            def project(prepared, start, stop, out=None):
+                x = prepared.prepared[key]
+                b = None if biases is None else biases[start:stop].to(x.dtype)
+                return _wgp.linear_prepared(x, part[start:stop], scales[start:stop], b, out=out)
+
+            project.rows_into = True
+            return project
 
         return stage
 
@@ -1279,17 +1380,18 @@ class _WgpRowProjection:
         weight, bias = module.qweight, module.bias
         scale = _weight_scale(weight, weight._data.shape[0], weight._data.device)[start:stop]
         bias = None if bias is None else bias[start:stop].to(prepared.dtype)
-        # A GEMM on the last short tile can round differently. Keep the layer's normal tiling for a full projection.
-        if start == 0 and stop == module.out_features and prepared.path not in ("lines", "small"):
-            count, width = prepared.x.shape
-            rows = _wgp_gemm_rows(width, prepared.path, _wgp.SCRATCH_BYTES)
+        if start == 0 and stop == module.out_features:
+            count = prepared.x.shape[0]
+            rows = _full_projection_rows(prepared, count)
             if count > rows:
-                if _chunked_rows.get() and CHUNK_SCRATCH_BYTES:
-                    rows = _wgp_gemm_rows(width, prepared.path, CHUNK_SCRATCH_BYTES)
                 out = torch.empty((count, stop), device=prepared.x.device, dtype=prepared.dtype) if out is None else out
-                for first in range(0, count, rows):
-                    last = min(first + rows, count)
-                    _wgp.linear_prepared(prepared.rows(first, last), weight._data, scale, bias, out=out[first:last])
+                for first, last, plan in _prepared_tiles(prepared, count, rows, stop, scale):
+                    tile = prepared.rows(first, last)
+                    if plan is None:
+                        _wgp.linear_prepared(tile, weight._data, scale, bias, out=out[first:last])
+                    else:
+                        _wgp.gemm(tile.x, tile.lo, tile.scale, weight._data, scale, bias, tile.dtype,
+                                  split=plan[1], variant=plan[0], out=out[first:last], mode=tile.path)
                 return out
         return _wgp.linear_prepared(prepared, weight._data[start:stop], scale, bias, out=out)
 
@@ -1315,10 +1417,9 @@ def rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows):
     return y, prepared
 COLUMN_INPUT = True  # comparison switch: False keeps the 16-bit input of a linear fed by ranges of columns
 COLUMN_QUANTIZE_IN_PLACE = True  # comparison switch: False quantizes each range with WGPKernels, then copies it into the kept input
-COLUMN_ROWS = 16384  # rows per GEMM of a kept input: the kernels' top tuning bucket (one tile configuration from there on) and a bounded scratch output while they tune
 
 
-class ColumnInput:
+class ColumnInput(ColumnOutput):
     """The input of an INT8 linear received by ranges of columns (an attention output computed by groups of heads) and kept as its
     kernels quantize it, one byte per element instead of the 16-bit input: the WGPKernels block path, or the Triton backend's
     ConvRot kernels. Rotation groups and activation scales cover at most `unit` columns, so every range is quantized as the whole
@@ -1329,9 +1430,12 @@ class ColumnInput:
     ConvRot layers are quantized by the Triton kernel in both cases, straight into the kept input (for WGPKernels with its 128-column
     scales: one kernel per range instead of a quantization and two copies; it divides by the scale where WGPKernels multiply by its
     inverse, another rounding of the same precision)."""
-    def __init__(self, module, rows, dtype, segments, loras, fused):
+    def __init__(self, module, rows, dtype, segments, loras, fused, *, group=None, operands=None, separate_parts=False):
         self.module, self.rows, self.dtype, self.loras, self.fused = module, rows, dtype, loras, fused
-        self.group, self.triton = getattr(module, "_convrot_group_size", 0), _backend == "triton"
+        self.operands = operands
+        self.separate_parts = separate_parts
+        self.group = group if group is not None else getattr(module, "_convrot_group_size", 0)
+        self.triton = _backend == "triton"
         self.block = _rotated_triton.SCALE_BLOCK if self.triton else 128  # columns per activation scale
         self.quantizer = _rotated_triton if self.triton else _column_triton if COLUMN_QUANTIZE_IN_PLACE and self.group in (16, 64, 256) else None
         self.unit, self.done, self.carry, self.q, self.scale = max(self.block, self.group), 0, None, None, None
@@ -1355,6 +1459,8 @@ class ColumnInput:
             self.q = head
         else:
             self.parts = [(0, fit, head), (fit, self.rows, None)]  # the tail's tensor is made with the scales, at the first range
+            if self.separate_parts:
+                self.split_row = fit
         return True
 
     def _q_rows(self, first, last):
@@ -1369,7 +1475,20 @@ class ColumnInput:
         """Columns writable with a CUDA graph loop counter, in multiples of unit."""
         return self if self.quantizer is not None and self.loras is None and self.parts is None else None
 
+    def preload_loop(self, device, group_width):
+        """Load the counter variants before timing the first head group. A carry can add at most one unit to the completed columns."""
+        with torch.cuda.device(device):
+            k = self.module.in_features
+            self.quantizer.preload_loop_columns(self.dtype, device, self.rows, k, self.group, self.block)
+            if self.wide:
+                from .row_loop_triton import preload_column_store
+                first = max(self.unit, group_width // self.unit * self.unit)
+                for width in range(first, group_width + self.unit, self.unit):
+                    for start, stop in self.wide:
+                        preload_column_store(self.dtype, stop - start, width, k)
+
     def allocate(self, device, dtype):
+        self.device = device
         if self.parts is not None:
             first, stop, _ = self.parts[1]
             self.parts[1] = (first, stop, torch.empty((stop - first, self.module.in_features), dtype=torch.int8, device=device))
@@ -1410,13 +1529,6 @@ class ColumnInput:
         if ready < x.shape[1]:
             self.carry = x[:, ready:].clone()
 
-    def _spans(self, start, stop):
-        """[start, stop) by equal parts of at most COLUMN_ROWS rows; the rows of a short segment together."""
-        if (start, stop) in self.wide:
-            return [(start, stop)]
-        rows = -(-(stop - start) // -(-(stop - start) // COLUMN_ROWS) // 128) * 128
-        return [(first, min(first + rows, stop)) for first in range(start, stop, rows)]
-
     def _rows(self, first, last, out=None, residual_scale=None, fused=False):
         """The layer's output for the rows [first, last) of one span, LoRAs included, written into out when given. fused (no LoRA): out
         holds the residual and becomes residual + residual_scale * output, rounded once."""
@@ -1427,7 +1539,11 @@ class ColumnInput:
                 return linear_with_fusion(module, wide, residual=out, residual_scale=residual_scale, out=out)
             return module(wide) if out is None else out.copy_(module(wide))
         weight = module.qweight
-        scale = _weight_scale(weight, weight._data.shape[0], self.scale.device)
+        if self.operands is not None:
+            data, scale = self.operands(weight)
+        else:
+            data = weight._data
+            scale = _weight_scale(weight, data.shape[0], self.scale.device)
         if out is None:
             out = torch.empty((last - first, module.out_features), dtype=self.dtype, device=self.scale.device)
         q = self._q_rows(first, last)
@@ -1435,61 +1551,29 @@ class ColumnInput:
             _rotated_triton.prepared_linear(q, self.scale[first:last], weight._data, scale, module.bias, out)
         else:
             bias = None if module.bias is None else module.bias.to(self.dtype)
-            _wgp.linear_prepared(_wgp.Prepared("block", q, None, self.scale[first:last], self.dtype), weight._data, scale, bias,
+            _wgp.linear_prepared(_wgp.Prepared("block", q, None, self.scale[first:last], self.dtype), data, scale, bias,
                                  out if fused else None, residual_scale if fused else None, out)
         del q
         if self.loras is not None:
             self.loras.add_to(out, first, last)
         return out
 
-    def linear(self, start=0, stop=None):
-        """The layer's output for the rows [start, stop) (all by default), (stop - start, out_features)."""
-        stop = self.rows if stop is None else stop
-        out = torch.empty((stop - start, self.module.out_features), dtype=self.dtype, device=self.scale.device)
-        for first, last in self._spans(start, stop):
-            self._rows(first, last, out[first - start:last - start])
-        return out
-
-    def _add(self, start, stop, residual, scale):
-        """residual[start:stop] += scale * output (None for 1, a number, or one value per channel in the residual's dtype), a part of
-        rows at a time: off the fused path (a LoRA) each part's output is added as soon as it is computed, never the whole output
-        beside the residual."""
-        for first, last in self._spans(start, stop):
-            target = residual[first:last]
-            if self.fused:
-                self._rows(first, last, target, scale, True)
-            elif scale is None:
-                target.add_(self._rows(first, last))
-            elif isinstance(scale, (int, float)):
-                target.add_(self._rows(first, last), alpha=scale)
-            else:
-                target.addcmul_(self._rows(first, last), scale)
-
-    def linear_residual(self, residual, scale=None):
-        """residual += scale * layer(input) (scale: None for 1, a number, or one value per output channel), as ops.linear_residual_."""
-        rows = residual.view(-1, residual.shape[-1])
-        if isinstance(scale, (int, float)) and self.fused:
-            scale = torch.full((self.module.out_features,), scale, dtype=rows.dtype, device=rows.device)
-        self._add(0, self.rows, rows, scale if scale is None or isinstance(scale, (int, float)) else scale.reshape(-1).to(rows.dtype))
-        if self.fused:
-            torch.autograd.graph.increment_version(residual)  # written in place: MMGP CUDA graphs copy a mutated block argument back
-        return residual
-
-    def gated_linear(self, residual, gate, segments):
-        """residual[start:stop] += gate[row] * layer(input[start:stop]) for each segment (start, stop, row), as ops.gated_linear."""
-        rows = residual.view(-1, residual.shape[-1])
-        for start, stop, row in segments:
-            if stop > start:
-                self._add(start, stop, rows, gate[row].reshape(-1).to(rows.dtype))
-        if self.fused:
-            torch.autograd.graph.increment_version(residual)  # written in place: MMGP CUDA graphs copy a mutated block argument back
-        return residual
-
 
 def _column_short_rows():
     """Rows up to which the layer may take another path than the one a ColumnInput keeps its input for: the full precision paths of
     WGPKernels (tuned per shape), the few-row paths of the Triton backend's ConvRot layers (rotated_triton_supported)."""
     return 32 if _backend == "triton" else _wgp.DECIDE_MAX_ROWS
+
+
+def column_loras(module, lora_rows):
+    """Return False for a merge or other adapter that needs the full activation."""
+    from mmgp import offload
+    ranged = lora_rows is not None and lora_rows.stop > lora_rows.start and lora_rows.data(module) is not None
+    if not (offload.lora_active(module) or ranged):
+        return None
+    if not offload.linear_columns_supported(module):
+        return False
+    return offload.LoraColumns(module, lora_rows) if ranged else offload.LoraColumns(module)
 
 
 def column_input(module, rows, dtype, device, segments=None, residual=None, lora_rows=None):
@@ -1513,12 +1597,9 @@ def column_input(module, rows, dtype, device, segments=None, residual=None, lora
     if (not data.is_cuda or data.dtype != torch.int8
             or 4 * sum(stop - start for start, stop, _ in segments or () if stop - start <= _column_short_rows()) > rows):
         return None  # mostly short segments (one per frame): little to keep in INT8
-    loras = None
-    ranged = lora_rows is not None and lora_rows.stop > lora_rows.start and lora_rows.data(module) is not None
-    if offload.lora_active(module) or ranged:
-        if not offload.linear_columns_supported(module):
-            return None
-        loras = offload.LoraColumns(module, lora_rows) if ranged else offload.LoraColumns(module)
+    loras = column_loras(module, lora_rows)
+    if loras is False:
+        return None
     # the fused residual linear where the layer's own call would use it: otherwise its output, then the residual update
     fused = residual is not None and loras is None and can_fuse_linear(module, residual) and residual.dtype == dtype and residual.is_contiguous()
     return ColumnInput(module, rows, dtype, segments, loras, fused)

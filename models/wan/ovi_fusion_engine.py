@@ -2,6 +2,7 @@ import os
 
 import torch
 from shared.utils.phase_progress import generation_progress
+from shared.attention_kit import TextKVCache
 import logging
 from textwrap import indent
 import torch.nn as nn
@@ -241,8 +242,12 @@ class OviFusionEngine:
         _patch_size_h, _patch_size_w = self.model.video_model.patch_size[1], self.model.video_model.patch_size[2]
         max_seq_len_video = video_noise.shape[1] * video_noise.shape[2] * video_noise.shape[3] // (_patch_size_h*_patch_size_w) # f * h * w from [1, c, f, h, w]
 
-        update_loras_slists(self.model.video_model, loras_slists, len(timesteps_video))
+        multipliers = update_loras_slists(self.model.video_model, loras_slists, len(timesteps_video))
+        # Video/audio in CFG order. Negative prompts can have different lengths.
+        text_kv = TextKVCache([len(t) for t in (text_embeddings_video_pos, text_embeddings_audio_pos,
+                                                text_embeddings_video_neg, text_embeddings_audio_neg)], self.device)
         kwargs = {
+                    'text_kv': text_kv,
                     'vid_seq_len': max_seq_len_video,
                     'audio_seq_len': max_seq_len_audio,
                     'first_frame_is_clean': is_i2v,
@@ -262,6 +267,7 @@ class OviFusionEngine:
                     "t": timestep_input,
                 })
                 offload.set_step_no_for_lora(self.model.video_model, i)
+                text_kv.select_weights(i, multipliers)
                 if is_i2v:
                     video_noise[:, :1] = latents_images
                 computed_perturbation_layers = perturbation_layers if int(perturbation_start * sampling_steps) <= i < int(perturbation_end * sampling_steps) else None
@@ -319,6 +325,7 @@ class OviFusionEngine:
                     callback(i, latents_preview, False )
                     latents_preview = None
             ret()
+            del kwargs, text_kv
 
             if is_i2v:
                 video_noise[:, :1] = latents_images

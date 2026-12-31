@@ -84,9 +84,10 @@ def nvenc_available(ffmpeg_exe: str, encoder: str, size: tuple[int, int] = (256,
     key = (ffmpeg_exe, encoder, *size)
     if key not in _nvenc_probes:
         import subprocess
+        from shared import media_process
         try:
-            result = subprocess.run([ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", f"color=s={size[0]}x{size[1]}:r=24", "-frames:v", "2", "-c:v", encoder, "-f", "null", "-"],
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            result = media_process.run([ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", f"color=s={size[0]}x{size[1]}:r=24", "-frames:v", "2", "-c:v", encoder, "-f", "null", "-"],
+                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             _nvenc_probes[key] = result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             _nvenc_probes[key] = False

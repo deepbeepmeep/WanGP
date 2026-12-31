@@ -387,7 +387,7 @@ def model_factory(model_filename, text_encoder_filename, qkv_splitting, dtype=to
                                     single_frame=bool(image_model), image_decoder=h3_image)
         audio_vae = None if image_model else _load_audio_vae(audio_vae_filename)
         # H3-Image samples one phase on its fixed grid: no latent upscaler
-        latent_upscaler = _load_latent_upscaler(latent_upscaler_filename) if fixed_prompt_filename is None and remake_mode is None and not h3_image else None
+        latent_upscaler = _load_latent_upscaler(latent_upscaler_filename) if latent_upscaler_filename is not None and fixed_prompt_filename is None and remake_mode is None and not h3_image else None
     else:
         text_encoder = shared_h3_pipeline.text_encoder
         video_vae = shared_h3_pipeline.vae

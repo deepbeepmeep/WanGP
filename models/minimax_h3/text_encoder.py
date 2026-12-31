@@ -166,7 +166,53 @@ class MiniMaxH3TextEncoder(nn.Module):
     def _conditioning(self, output, dtype):
         return output.last_hidden_state.to(dtype)
 
-    def encode(self, prompt, items, device, dtype, picture_label=None):
+    def _captions(self, captions, prefix, visual, device, dtype):
+        """One image shared by independent causal caption sequences. Retain the common prefix only once."""
+        ids = [self._token_ids(caption) for caption in captions]
+        start, end = visual["index"], visual["index"] + visual["size"]
+        tags = torch.ones(len(prefix), dtype=torch.long, device="cpu")
+        tags[start - 1:end + 1] = 0
+        self.language_model._interrupt = self._interrupt
+        # The Qwen loop advances independent sequences one layer at a time. Never pad between captions.
+        # Share the visual features, positions and mask. Every sequence consumes its own input and list.
+        longest = len(prefix) + max(map(len, ids))
+        positions = _mrope_positions([visual], longest, device)
+        mask = torch.zeros((1, longest), dtype=torch.bool, device=device)
+        mask[:, start:end] = True
+        result = []
+        # Bound simultaneous hidden states for long clips with a full-size reference. The distilled connector
+        # needs four extra states per caption. Typical 480p jobs make just one pass over the weights.
+        states = 1 + len(self.mid_result_layers or ())
+        width = self.config.text_config.hidden_size
+        batch = max(1, (768 << 20) // (longest * width * states * dtype.itemsize))
+        for i in range(0, len(ids), batch):
+            calls = []
+            for row in ids[i:i+batch]:
+                if self._interrupt:
+                    raise GenerationInterrupted
+                tokens = torch.tensor([prefix + row], dtype=torch.long, device=device)
+                embeds = self.language_model.embed_tokens(tokens)
+                embeds[0, start:end] = visual["merged"].to(embeds.dtype)
+                length = embeds.shape[1]
+                calls.append(dict(inputs_embeds=[embeds], position_ids=positions[:, :, :length],
+                                  visual_pos_masks=mask[:, :length], deepstack_visual_embeds=list(visual["deepstack"]),
+                                  use_cache=False, return_mid_results_layers=self.mid_result_layers))
+                del embeds
+            with text_encoding_progress(self.language_model.layers, prompt_count=len(calls), calls=len(calls)):
+                outputs = self.language_model(prompts=calls)
+            calls.clear()
+            for output in outputs:
+                if self._interrupt or output.last_hidden_state is None:
+                    raise GenerationInterrupted
+                hidden = self._conditioning(output, dtype)
+                if not result:
+                    image = hidden[0, :len(prefix)].cpu()
+                result.append(hidden[0, len(prefix):].cpu())
+                output.last_hidden_state = None
+                del hidden
+        return image, tags, result
+
+    def encode(self, prompt, items, device, dtype, picture_label=None, *, captions=None):
         entries = self._presentation(prompt, items, picture_label)
         token_ids = []
         visual_specs = []
@@ -205,6 +251,8 @@ class MiniMaxH3TextEncoder(nn.Module):
             visual["size"] = size
             visuals.append(visual)
 
+        if captions is not None:
+            return self._captions(captions, expanded_ids, visuals[0], device, dtype)
         input_ids = torch.tensor(expanded_ids, dtype=torch.long, device=device).unsqueeze(0)
         embeds = self.language_model.embed_tokens(input_ids)
         visual_mask = torch.zeros((1, embeds.shape[1]), dtype=torch.bool, device=device)

@@ -240,13 +240,13 @@ def segment_table(phases):
     return Segment(phases, phases.cos.float()[0].index_select(0, column).contiguous(), phases.sin.float()[0].index_select(0, column).mul_(sign).contiguous())
 
 
-def segment_(x, segment, out=None):
+def segment_(x, segment, out=None, *, low_precision=True):
     """The segment rotation of source and reference tokens x (the released channel order's halves, rounded as released) written into out
     (a new tensor when None, or x itself): one Triton pass where it runs, bit-identical to the PyTorch path."""
     out = torch.empty_like(x) if out is None else out
     if rotary_triton is not None and x.is_cuda and x.shape[-1] == 128:
-        return rotary_triton.segment_rope(x, out, segment.cos, segment.sin, _layout(segment.phases.widths, x.device, ROPE_ORDER)[0])
-    return out.copy_(apply_rotary(x, segment.phases, low_precision=True, order=ROPE_ORDER))
+        return rotary_triton.segment_rope(x, out, segment.cos, segment.sin, _layout(segment.phases.widths, x.device, ROPE_ORDER)[0], low_precision)
+    return out.copy_(apply_rotary(x, segment.phases, low_precision=low_precision, order=ROPE_ORDER))
 
 
 class EditingAttention(nn.Module):

@@ -21,7 +21,7 @@ from . import production as model
 DOCUMENT = "production.json"
 HISTORY_LIMIT = 200  # revisions kept for undo
 SESSION = "session"  # the showrunner's conversation with Deepy, and Deepy's own working files
-FOLDERS = ("media", "cache", "exports", "history", SESSION, "versions")
+FOLDERS = ("media", "cache", "exports", "history", SESSION, "versions", "documents")
 
 
 def _slug(text: str) -> str:
@@ -333,8 +333,9 @@ class ProductionStore:
         with source.lock:
             doc = _replace_strings(doc, copies) if doc is not None else source.snapshot()
         copy_ = self.create(title or f"{doc['title']} (copy)", doc["brief"]["kind"])
-        for name in ("media", "cache"):  # cache: the posters and filmstrips of the takes
-            shutil.copytree(source.folder / name, copy_.folder / name, dirs_exist_ok=True)
+        for name in ("media", "cache", "documents"):  # cache: the posters and filmstrips of the takes
+            if (source.folder / name).is_dir():
+                shutil.copytree(source.folder / name, copy_.folder / name, dirs_exist_ok=True)
         for item in doc["deliverables"]:  # the saved states of its versions (older ones from the undo history); the revision goes on from the copied one
             saved = source.folder / (item.get("snapshot") or f"history/{int(item.get('revision') or -1):06d}.json")
             if saved.is_file():
@@ -360,7 +361,7 @@ class ProductionStore:
                     item["snapshot"] = f"versions/{saved.name}"
                     archive.write(saved, item["snapshot"], zipfile.ZIP_DEFLATED)
             archive.writestr(DOCUMENT, json.dumps({**doc, "director": {"state": "idle"}}, indent=1, ensure_ascii=False), zipfile.ZIP_DEFLATED)
-            for name in ("media", "cache", "versions", "exports"):
+            for name in ("media", "cache", "versions", "exports", "documents"):
                 for path in sorted((source.folder / name).rglob("*")):
                     if path.is_file():  # media are compressed already: stored as they are
                         archive.write(path, path.relative_to(source.folder).as_posix(), zipfile.ZIP_DEFLATED if path.suffix.lower() in (".json", ".srt", ".vtt", ".txt", ".svg") else zipfile.ZIP_STORED)
@@ -380,7 +381,7 @@ class ProductionStore:
             try:
                 for entry in archive.infolist():
                     top, target = entry.filename.split("/", 1)[0], (folder / entry.filename).resolve()
-                    if entry.is_dir() or top not in ("media", "cache", "versions", "exports") or not target.is_relative_to(folder / top):
+                    if entry.is_dir() or top not in ("media", "cache", "versions", "exports", "documents") or not target.is_relative_to(folder / top):
                         continue
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(entry) as source, open(target, "wb") as out:

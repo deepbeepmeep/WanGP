@@ -96,7 +96,7 @@ class EvokeBlock(nn.Module):
         self.ffn = nn.Sequential(nn.Linear(DIM, FFN_DIM), nn.GELU(approximate="tanh"), nn.Linear(FFN_DIM, DIM))
         self.modulation = nn.Parameter(torch.empty(1, 6, DIM))
 
-    def forward(self, x, context, e0, spans, history, rope):
+    def forward(self, x, context, e0, spans, history, rope, text_layer=None):
         """x (1, tokens, DIM) updated in place; e0 (2, 6, DIM): the timestep projections of the history (row 0, t = 0) and of the noise
         (row 1); spans [(start, stop, row)] of the token rows."""
         shift, scale, gate, c_shift, c_scale, c_gate = (self.modulation.float() + e0.float()).unbind(1)
@@ -108,7 +108,7 @@ class EvokeBlock(nn.Module):
                                     out_proj=attention.o, residual=rows, gate=gate, segments=spans)  # rows += gate * o(attention)
         del y
         noise = x[:, history:]  # the history skips the cross-attention (guidance_cross_attn)
-        noise += self.cross_attn([self.norm3(noise)], context, None)
+        noise += self.cross_attn([self.norm3(noise)], context, None, text_layer=text_layer)
         y = ops.norm_modulate([rows], self.norm2, c_shift, c_scale, spans)
         ops.mlp([y], self.ffn[0], self.ffn[2], "gelu", residual=rows, segments=[(start, stop, c_gate[row]) for start, stop, row in spans])
         return x
@@ -158,7 +158,7 @@ class EvokeTransformer(nn.Module):
                 latents = F.pad(latents, (0, pad[2], 0, pad[1], 0, pad[0]), mode="replicate")
         return conv(latents.to(self.compute_dtype)).flatten(2).transpose(1, 2)
 
-    def forward(self, noise, timestep, context, tiers, plan):
+    def forward(self, noise, timestep, context, tiers, plan, text_kv=None):
         """noise (1, 16, frames, h, w) at the stage's size -> the predicted velocity (FP32, same shape). timestep: the stage's model timestep;
         context: the UMT5 states (1, 512, 4096) zero-padded; tiers: {"long", "mid", "short"} history latents (1, 16, T, H, W) at the full
         latent size; plan: token_plan's layout."""
@@ -174,8 +174,9 @@ class EvokeTransformer(nn.Module):
         e = e.to(self.compute_dtype)  # the source casts the embedder's output to the transformer dtype
         e0 = self.time_projection(e).unflatten(1, (6, DIM))
         spans = [(0, plan.history, 0), (plan.history, plan.history + plan.noise, 1)]
-        for block in self.blocks:
-            block(x, context, e0, spans, plan.history, plan.rope)
+        for index, block in enumerate(self.blocks):
+            layer, = attention_kit.text_kv_layers(text_kv, index, 0, context)
+            block(x, context, e0, spans, plan.history, plan.rope, layer)
             check_abort()
         out = self.head(x[0, plan.history:], e[1])
         del x

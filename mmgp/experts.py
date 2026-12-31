@@ -25,6 +25,7 @@ from tqdm import tqdm
 
 from . import allocator, cuda_graphs, memory_pressure, pinned, runtime
 from . import expert_stream, read_ahead
+from .checkpoint_rows import FileRows
 from .expert_stream import ExpertStream, REGION_BYTES
 from .read_ahead import cold_ranges, drop_behind, prefetch_ranges, ram_short
 
@@ -100,7 +101,7 @@ class ExpertBank(nn.Module):
 
     @property
     def expert_nbytes(self):
-        return sum(getattr(self, name)[0].numel() * getattr(self, name).element_size() for name in self.expert_tensor_names)
+        return sum(t.numel() * t.element_size() // self.num_experts for t in (getattr(self, name) for name in self.expert_tensor_names))
 
     def resident_tensors(self):
         """Expert id to checkpoint-name -> GPU tensor; callers must not mutate it."""
@@ -653,7 +654,16 @@ class Residency:
         self.manager = weakref.ref(manager)
         self.model_id = model_id
         self.banks = list(expert_banks.values())
+        self.bank_blocks = {}
+        blocks = getattr(manager, "blocks_of_modules_sizes", {})
+        for name, bank in expert_banks.items():
+            while name and model_id + "/" + name not in blocks:
+                name = name.rpartition(".")[0]
+            if name:
+                self.bank_blocks[bank] = name
         self.sizes = {bank: bank.expert_nbytes for bank in self.banks}
+        self.row_banks = {bank for bank in self.banks if any(isinstance(getattr(bank, name), FileRows) for name in bank.expert_tensor_names)}
+        self.row_cache = None
         self.budget = budget
         self.dynamic = dynamic
         self.thread = None
@@ -669,14 +679,22 @@ class Residency:
         self.hot, self.hot_buffers = {}, []  # (bank, expert) -> [(offset in its slot, address, bytes)] of its locked copy (pin_hot()); the buffers holding them
         self.stream_pinned = {}  # bank -> [(experts, locked copy in the stream's batch layout)]: the experts it streams, sent whole from locked RAM (pin_stream())
         self.upload_staging = [pinned.Buffer("experts") for _ in range(2)]  # the two locked buffers of _upload, kept until close()
-        self.stream, self.stream_staging = None, [pinned.Buffer("experts") for _ in range(2)]  # the pass being read through an ExpertStream, its two locked buffers
+        self.stream, self.stream_staging = None, [pinned.Buffer("experts") for _ in range(expert_stream.STAGING_SLOTS)]
+        self.ring_timing = None
+        backlog = expert_stream.READ_BACKLOG if (read_ahead._stream_reads or self.row_banks) and read_ahead.direct_mode() == "auto" else 0
+        self.read_staging = [pinned.Buffer("experts") for _ in range(expert_stream.READ_AHEAD_SLOTS + backlog)]
+        self.extra_read_staging = []
+        self.cache_scratch = pinned.Buffer("experts")
         self.pool_parts, self.pool_names, self.pool_seen = {}, 0, {}  # bank -> [(entry name in the pinned pool, experts, future of its entry)]: the batches it streamed that stay locked; entry name -> (the share of it read by a short pass, the tokens of that pass)
         self.pages_released, self.pages_checked, self.pages_thread = set(), 0.0, None  # release_copied_pages: the experts done, when RAM was last checked, the thread at work
         self.parked_copies = {}  # shared-memory GPU, a parked model: (bank, expert) -> (locked copy of its slab, slot offset in it) of the experts its slabs gave back, restored from there (restore)
-        self.cache_plan, self.cache_report = None, None  # _file_banks: bank -> [passes that read it, a span of it to look for in RAM] for the banks the file cache keeps, since the model's load
+        self.cache_plan, self.cache_report = None, None  # _file_banks: bank -> passes that read it through the mapping since the model's load
+        self.previous_cache = None  # last dense stream's choices, even if ordinary block placement invalidates the plan
         self.adapt_calls, self.adapt_due, self.adapt_counted, self.swapped = 0, False, 0, 0
         self.rank_of = None
         self.elastic = ELASTIC and all(bank.reports_usage for bank in self.banks) and getattr(manager.models[model_id], "_lm_engine_adaptive_experts", False)
+        if self.elastic and self.row_banks:
+            raise ValueError("Adaptive CPU expert placement needs addressable tensors. Load this model without expert_rows.")
         # Every prefix spreads individual experts across layers; no whole-bank minimum. With priorities, the most used experts of all
         # layers come first (equal priorities keep this order).
         self.ranking = [(bank, expert) for expert in range(max(bank.num_experts for bank in self.banks)) for bank in self.banks if expert < bank.num_experts]
@@ -737,7 +755,7 @@ class Residency:
             for _, buffer in parts:
                 pinned.retire(buffer)
         self.stream_pinned = {}
-        for buffer in self.upload_staging + self.stream_staging:
+        for buffer in self.upload_staging + self.stream_staging + self.read_staging + [self.cache_scratch]:
             buffer.release()
         memory_pressure.unregister(self)
         if self.elastic:
@@ -953,6 +971,8 @@ class Residency:
         """Its banks pinned whole, in place, as far as the reserved RAM allows (pin_module(module, name) moves a module's tensors into locked
         RAM): every reader of their checkpoint tensors (the CPU backend, the uploads, the streams) then reads locked RAM, which no RAM need
         of another model takes back. Called at profile time, before any compute job holds their addresses."""
+        if self.row_banks:
+            return  # the following pin() and pin_stream() passes fill locked copies by row
         holder = nn.Module()
         for index, bank in enumerate(self.banks):
             holder.add_module(str(index), bank)  # (a second parent: the banks stay in their model)
@@ -965,6 +985,8 @@ class Residency:
         """Locked copies of its most used experts, in ranking order, up to budget bytes (0: those it could place in VRAM, placeable()) and the
         reserved RAM left (cap): placing them in VRAM again after other models took it copies them from locked RAM, never from the drive. The
         banks keep their mapped tensors, which the CPU backend reads."""
+        if self.row_banks:
+            return  # pin() handles stacked rows without doing address arithmetic on them
         experts = self.placeable() if budget <= 0 else self.ranking[:bisect.bisect_right(self.cumulative, budget)]
         layout = {}
         for bank in self.banks:  # (offset in its slot, address of the bank's tensor, bytes of one expert) of each part: the slot layout of the placement
@@ -1016,27 +1038,43 @@ class Residency:
         """Locked copies of the experts this residency streams (those it cannot place), by batches in the stream's layout, as far as the
         reserved RAM (cap) allows once everything pinned before has its share: the models' blocks and the experts it places are pinned
         first, these last. A pass then sends such a batch whole from locked RAM, one transfer without a CPU copy (the pageable checkpoint
-        goes through the CPU copies into the staging buffers at about 16 GB/s). Not for the models of the pinned pool, whose streamed
-        experts enter it (_pool_enter). The checkpoint pages of a batch leave the working set once copied, when RAM is short."""
+        goes through the CPU copies into the staging buffers at about 16 GB/s). Spread whole banks over the pass, then use any remaining
+        room for individual batches. The checkpoint pages of a batch leave the working set once copied, when RAM is short."""
+        from . import offload
         placeable = set(self.placeable())
-        batches = []
-        for bank in [bank for bank in self.banks if bank not in self.locked]:  # (pinned whole already)
+        batches, sizes, streamed = {}, {}, 0
+        def locked_size(batch):
+            return -(-batch.nbytes // pinned.PAGE) * pinned.PAGE
+        for bank in self.banks:
+            if bank in self.locked:  # pinned whole already
+                continue
             experts, count = np.array([expert for expert in range(bank.num_experts) if (bank, expert) not in placeable], dtype=np.int64), expert_stream.batch_experts(bank)
-            batches += [(bank, experts[start:start + count]) for start in range(0, len(experts), count)]
-        for number, (bank, members) in enumerate(batches):
-            batch = expert_stream._Batch(bank, members, 0)
+            if len(experts):
+                streamed += len(experts)
+                batches[bank] = [expert_stream._Batch(bank, experts[start:start + count], 0) for start in range(0, len(experts), count)]
+                sizes[bank] = sum(map(locked_size, batches[bank]))
+        room = pinned.room(cap) if cap > 0 else sum(sizes.values())
+        whole = set(offload._spread_share(list(batches), sizes, room))
+        selected = []
+        for bank in sorted(batches, key=lambda bank: bank not in whole):
+            for batch in batches[bank]:
+                size = locked_size(batch)
+                if size <= room:  # a shorter last batch can still fit
+                    selected.append(batch)
+                    room -= size
+        for number, batch in enumerate(selected):
             buffer = pinned.empty(batch.nbytes, "experts", cap)
             if buffer is None:
                 break
             expert_stream._copy_batch(buffer, batch, file=expert_stream.file_reads())
             drop_behind([(source, nbytes) for source, nbytes, _ in batch.runs])
-            self.stream_pinned.setdefault(bank, []).append((members, buffer))
+            self.stream_pinned.setdefault(batch.bank, []).append((batch.experts, buffer))
             if loading_callback is not None:
-                loading_callback.report("Pinning", number + 1, len(batches), f"{self.model_id} experts")
+                loading_callback.report("Pinning", number + 1, len(selected), f"{self.model_id} experts")
                 loading_callback.check_abort()
         held = sum(len(members) for parts in self.stream_pinned.values() for members, _ in parts)
         if batches:
-            tqdm.write(f"Expert Residency - {self.model_id}: {held}/{sum(len(members) for _, members in batches)} Streamed Experts Pinned to Reserved RAM")
+            tqdm.write(f"Expert Residency - {self.model_id}: {held}/{streamed} Streamed Experts Pinned to Reserved RAM")
 
     def _pinned_batches(self, bank, experts):
         """For a stream: its batches pinned by pin_stream() that it sends whole (two thirds of their experts wanted at least) and the experts left."""
@@ -1049,12 +1087,135 @@ class Residency:
                 wanted[members] = False
         return whole, np.flatnonzero(wanted)
 
+    def _read_slot(self, buffer):
+        from . import offload
+        cap = self.manager().max_reservable_memory
+        if buffer.tensor is None:
+            pending = offload._pool.reserved()
+            if not pinned.fits(REGION_BYTES + pending, cap) or offload.psutil.virtual_memory().available < offload._stream_floor(self.manager(), self.model_id) + pending + REGION_BYTES:
+                return None
+        return buffer.get(REGION_BYTES, cap)
+
+    def _grow_read_slots(self, limit=expert_stream.MAX_EXTRA_SLOTS):
+        """Only after repeated stalls. Recheck both budgets for each new destination."""
+        slots = []
+        with torch.inference_mode(False):
+            for _ in range(min(expert_stream.READ_GROWTH, limit - len(self.extra_read_staging))):
+                buffer = pinned.Buffer("experts")
+                slot = self._read_slot(buffer)
+                if slot is None:
+                    break
+                self.extra_read_staging.append(buffer)
+                slots.append(slot)
+        return slots
+
+    def _retire_read_slots(self):
+        for buffer in self.extra_read_staging:
+            buffer.release()
+        self.extra_read_staging.clear()
+
+    def _charge_read_slots(self, file_banks, need):
+        """An enlarged queue can outlive the pass that sized the file cache.
+        Give back its share of mapped pages once, keeping the other groups warm."""
+        from . import offload
+        credit = len(self.extra_read_staging) * REGION_BYTES - self.read_cache_charge
+        if credit <= 0 or self.elastic or self.stream_pinned or not self.cache_plan:
+            return
+        sizes = {bank: int(np.count_nonzero(bank._flags == 0)) * self.sizes[bank]
+                 for bank in self.cache_plan if bank.dense_pass}
+        sizes = {bank: size for bank, size in sizes.items() if 0 < size <= credit}
+        if not sizes:
+            return
+        # Round the smaller of the shortage and the new slots up to whole banks.
+        # Charge actual bytes so repeated pressure cannot erode the cache each pass.
+        budget = min(need, credit) + max(sizes.values()) - 1
+        give = offload._spread_share(list(sizes), sizes, budget)
+        leaves = [(start, end - start) for bank in give for start, end in self._stream_spans(bank, None)[0]]
+        pages = offload._mapped_pages(leaves)
+        if not pages:
+            return
+        offload._drop_mapped_pages(pages)
+        for bank in give:
+            del self.cache_plan[bank]
+            file_banks.add(bank)
+            self.read_cache_charge += sizes[bank]
+
+    def _trim_read_slots(self, file_banks):
+        """Between passes, let the GPU copies shed their backing pages first.
+        Give back only the extra slots needed to restore the RAM floor."""
+        if not self.extra_read_staging or os.name != "nt":
+            return
+        from . import offload
+        floor = offload._stream_floor(self.manager(), self.model_id)
+        if offload.psutil.virtual_memory().available >= floor:
+            return
+        self.release_copied_pages(wait=True)
+        need = floor - offload.psutil.virtual_memory().available
+        if need > 0:
+            self._charge_read_slots(file_banks, need)
+            need = floor - offload.psutil.virtual_memory().available
+        if need > 0:
+            for _ in range(min(len(self.extra_read_staging), (need + REGION_BYTES - 1) // REGION_BYTES)):
+                self.extra_read_staging.pop().release()
+            pinned.collect()
+
+    def _read_slots(self, banks):
+        """Optional slots for a long pass with checkpoint reads. Leave room for promised weights, pool entries and the RAM floor.
+        Reuse already locked slots even when the pass has filled the file cache since their allocation."""
+        # A bank absent from the file cache can already be entirely in VRAM or reserved RAM.
+        if not any(np.count_nonzero(bank._flags == 0) > sum(len(ids) for ids, _ in self.stream_pinned.get(bank, ())) for bank in banks):
+            return []
+        slots = []
+        with torch.inference_mode(False):
+            for buffer in self.read_staging:
+                slot = self._read_slot(buffer)
+                if slot is None:
+                    break
+                slots.append(slot)
+        return slots
+
+    def _stream_spans(self, bank, kept):
+        """Only checkpoint rows needed by the stream. VRAM and locked batches can leave holes anywhere in a bank."""
+        rows = np.flatnonzero(bank._flags == 0)
+        whole = ()
+        if kept is not None:
+            whole, rows = kept(bank, rows)
+        if not len(rows):
+            return [], bool(whole)
+        breaks = np.flatnonzero(np.diff(rows) != 1) + 1
+        runs = [(int(part[0]), int(part[-1]) + 1) for part in np.split(rows, breaks)]
+        spans = []
+        for name in bank.expert_tensor_names:
+            tensor = getattr(bank, name)
+            base = tensor.data_ptr()
+            if read_ahead.in_view(base):
+                stride = tensor.numel() // bank.num_experts * tensor.element_size()
+                spans.extend((base + start * stride, base + stop * stride) for start, stop in runs)
+        return spans, bool(whole)
+
+    @staticmethod
+    def _prefer_warm_neighbors(entries, sizes, selected, resident):
+        """A small change in room can shift every other bank in the spread. Move a
+        cold choice at most one place to reuse a warm bank at the same byte cost."""
+        chosen = set(selected)
+        for i, bank in enumerate(entries):
+            if bank not in chosen or 2 * resident[bank] >= sizes[bank]:
+                continue
+            for other in entries[max(0, i - 1):i + 2]:
+                # Require at least half a bank gained. A few shared pages or
+                # scales already touched on load should not decide placement.
+                if other not in chosen and sizes[other] == sizes[bank] and 2 * (resident[other] - resident[bank]) >= sizes[bank]:
+                    chosen.remove(bank)
+                    chosen.add(other)
+                    break
+        return [bank for bank in entries if bank in chosen]
+
     def _file_banks(self, banks, tokens):
         """Direct reads in auto mode, a pass of many tokens (the blocks have offload._plan_cached): the banks whose experts out of VRAM
         the file cache keeps until their next pass keep their mapping, the fastest source of experts read again at every pass; those the
         RAM cannot hold beside them are read from their checkpoint at each pass and never stay in the working set, so that a pass larger
-        than the RAM left no longer pushes every expert out before its next read. As many banks as fit, in their order of use, in the RAM
-        available above POOL_RAM_FLOOR: their own pages in the working set count as available (they are that cache), the pages the
+        than the RAM left no longer pushes every expert out before its next read. Spread the banks that fit over the pass together with
+        those already pinned. Above POOL_RAM_FLOOR their own pages in the working set count as available (they are that cache), the pages the
         model's cached blocks have yet to bring do not. Planned at the first such pass after the model's load; a bank of the cache that a
         later pass finds out of RAM (other programs took it) is read from its checkpoint from then on. Returns the banks to read from
         their checkpoint, None where the mode decides for all of them (expert_stream.file_reads)."""
@@ -1062,38 +1223,225 @@ class Residency:
                 or runtime.shared_memory()):
             return None
         from . import offload
+        manager = self.manager()
+        kept = self._pool_batches if self.elastic and self.model_id in manager.pool_models else self._pinned_batches if self.stream_pinned else None
+        rows = getattr(self, "row_banks", ())
+        if rows and self.row_cache is not None:
+            self.row_cache.trim()
         if self.cache_plan is None:
-            manager, order = self.manager(), list(dict.fromkeys([*banks, *self.banks]))
-            spans = {bank: [(tensor.data_ptr(), tensor.data_ptr() + tensor.numel() * tensor.element_size()) for name in bank.expert_tensor_names for tensor in (getattr(bank, name),)
-                            if read_ahead.in_view(tensor.data_ptr())] for bank in order}  # those read from a checkpoint file
-            locked = {bank: sum(len(members) for members, _ in self.stream_pinned.get(bank, ())) for bank in order}
-            sizes = {bank: max(0, int(np.count_nonzero(bank._flags == 0)) - locked[bank]) * self.sizes[bank] if spans[bank] else 0 for bank in order}  # what a pass streams of it from its checkpoint
-            blocks = [span for entry in manager.cached_blocks.get(self.model_id) or () for span in manager._view_pages(entry)]
-            room = (offload.psutil.virtual_memory().available + read_ahead.resident_bytes([span for bank in order for span in spans[bank]]) - offload.POOL_RAM_FLOOR
-                    - (sum(end - start for start, end in blocks) - read_ahead.resident_bytes(blocks)))
-            self.cache_plan = {}
+            self.read_cache_charge = len(getattr(self, "extra_read_staging", ())) * REGION_BYTES
+            order = list(dict.fromkeys([*banks, *self.banks]))
+            spans, sizes, fixed = [], {}, set()
+            by_bank = None
+            if (os.name == "nt" and tokens >= expert_stream.AHEAD_TOKENS and not rows and not self.elastic
+                    and all(getattr(bank, "dense_pass", False) for bank in order)):
+                by_bank = {}
             for bank in order:
-                if 0 < sizes[bank] <= room:
-                    start, end = max(spans[bank], key=lambda span: span[1] - span[0])
-                    self.cache_plan[bank] = [0, (start, min(end, start + 4 * read_ahead.COLD_SEGMENT))]
-                    room -= sizes[bank]
+                if bank in rows:
+                    members = np.flatnonzero(bank._flags == 0)
+                    whole, members = kept(bank, members) if kept is not None else ((), members)
+                    # The cache owns only streamed rows. Allow for each batch's sector padding.
+                    sizes[bank] = len(members) * self.sizes[bank] + ((len(members) + expert_stream.batch_experts(bank) - 1) // expert_stream.batch_experts(bank)) * 65536
+                    if whole and not len(members):
+                        fixed.add(bank)
+                    continue
+                ranges, locked = self._stream_spans(bank, kept)
+                if by_bank is None:
+                    spans.extend(ranges)
+                else:
+                    by_bank[bank] = ranges
+                sizes[bank] = sum(end - start for start, end in ranges)
+                if locked and not ranges:
+                    fixed.add(bank)
+            cached = manager.cached_blocks.get(self.model_id, {})
+            pages = {entry: manager._view_pages(entry) for entry in cached}
+            blocks = [span for ranges in pages.values() for span in ranges]
+            # A warm pass already has some of its streamed rows in the working set. Count them before deciding
+            # whether the checkpoint pages behind the GPU copies have to give way.
+            ram_floor = offload._stream_floor(manager, self.model_id)
+            reserved = ram_floor + sum(end - start for start, end in blocks) - read_ahead.resident_bytes(blocks)
+            room = offload.psutil.virtual_memory().available - reserved
+            needed = sum(sizes.values())
+            bank_resident = None
+            if needed and room < needed:
+                if by_bank is None:
+                    resident = read_ahead.resident_bytes(spans, segment=1 << 20)
+                else:
+                    bank_resident = {bank: read_ahead.resident_bytes(ranges, segment=1 << 20) for bank, ranges in by_bank.items()}
+                    resident = sum(bank_resident.values())
+                room += resident
+                if room < needed and os.name == "nt" and self.loaded:
+                    self.release_copied_pages(wait=True, force=True)
+                    room = offload.psutil.virtual_memory().available + resident - reserved
+            # The ordinary plan predates expert placement. Under pressure, streamed banks come before the
+            # checkpoint copies of the base and blocks already in VRAM. Keep every copy if everything fits.
+            entries = [bank for bank in order if sizes[bank] or bank in fixed]
+            preload = manager._preload_cache(self.model_id, pages) if pages and needed and room < needed else {}
+            extra = sum(preload.values())
+            if extra and os.name == "nt" and needed > room + extra:
+                # Windows charges mapped pages as the pass progresses. Leave some of this secondary cache
+                # available to absorb staging and working-set growth during a pass larger than RAM.
+                extra -= min(extra // 3, ram_floor // 5)
+            if rows:
+                from . import checkpoint_rows
+                floor = ram_floor + offload._pool.reserved() + pinned.promised()
+                pending_slots = sum(buffer.tensor is None for buffer in self.read_staging)
+                room -= floor - ram_floor + pending_slots * REGION_BYTES
+            plan_room = max(0, room + extra)
+            selected = offload._spread_share(entries, sizes, plan_room, fixed)
+            used = sum(sizes[bank] for bank in selected)
+            if preload and used > max(0, room):
+                # Surrender only what the selected whole banks use. Buffered pages can stay on standby.
+                # Mapped pages in the working set need an explicit release before counting their space.
+                released = []
+                for entry, size in preload.items():
+                    if room >= used:
+                        break
+                    del cached[entry]
+                    released.extend(pages.pop(entry))
+                    room += size
+                if read_ahead.resident_bytes(released):
+                    offload._drop_mapped_pages(released)
+                    remaining = [span for ranges in pages.values() for span in ranges]
+                    pending = sum(end - start for start, end in remaining) - read_ahead.resident_bytes(remaining)
+                    room = offload.psutil.virtual_memory().available + resident - ram_floor - pending
+                    if room < used:
+                        plan_room = max(0, room)
+                        selected = offload._spread_share(entries, sizes, plan_room, fixed)
+            if rows:
+                private = checkpoint_rows.private_room(floor)
+                if not fixed and all(bank in rows for bank in entries):
+                    plan_room = min(plan_room, max(room, used))
+                    def spread_native(budget, commit):
+                        chosen = offload._spread_share(entries, sizes, budget)
+                        return checkpoint_rows.cluster_buffered(entries, sizes, chosen, budget, commit, offload._spread_share)
+                    selected = spread_native(plan_room, private)
+                    cap = manager.max_reservable_memory
+                    headroom = pinned.room(cap) - offload._pool.reserved() if cap else private
+                    headroom = min(headroom, private) - pending_slots * REGION_BYTES
+                    slots = checkpoint_rows.extra_slots(entries, sizes, selected, len(self.read_staging), REGION_BYTES, headroom)
+                    if slots:
+                        self.read_staging.extend(pinned.Buffer("experts") for _ in range(slots))
+                        private -= slots * REGION_BYTES
+                        selected = spread_native(plan_room - slots * REGION_BYTES, private)
+            previous = getattr(self, "previous_cache", None)
+            if by_bank is not None and previous and 0 < len(selected) < len(entries):
+                # Buffered fills can be on standby, invisible to resident_bytes.
+                # Prefer the last selection without crediting its bytes as free RAM.
+                # Reuse the same spread when the ordinary preload changes the budget.
+                if not fixed and len({sizes[b] for b in entries}) == 1:
+                    old = [b for b in entries if b in previous]
+                    size = sizes[entries[0]]
+                    if len(old) >= len(selected):
+                        selected = offload._spread_share(old, sizes, len(selected) * size)
+                    else:
+                        add = offload._spread_share(entries, sizes, (len(selected) - len(old)) * size, set(old))
+                        chosen = set(old).union(add)
+                        selected = [b for b in entries if b in chosen]
+                else:
+                    warm = {b: sizes[b] if b in previous else 0 for b in entries}
+                    selected = self._prefer_warm_neighbors(entries, sizes, selected, warm)
+            elif bank_resident and len(selected) < len(entries):
+                selected = self._prefer_warm_neighbors(entries, sizes, selected, bank_resident)
+            self.cache_plan = dict.fromkeys(selected, 0)
+            # Keep the dictionary by reference so later evictions and slot charges
+            # are reflected in the next selection. A selection is never a cache hit.
+            self.previous_cache = self.cache_plan if by_bank is not None else None
+            if rows:
+                self.row_cache = checkpoint_rows.RowCache([b for b in selected if b in rows], sizes, floor, private)
             left = [bank for bank in order if sizes[bank] and bank not in self.cache_plan]
             report = (len(self.cache_plan), len(left))
-            if left and manager.verboseLevel >= 1 and self.cache_report != report:
+            if rows and manager.verboseLevel >= 1 and self.cache_report != report:
+                cached_rows = rows.intersection(self.cache_plan)
+                buffered = len(self.row_cache.buffered)
+                tqdm.write(f"Expert Residency - {self.model_id}: {len(cached_rows) - buffered} groups in private RAM, "
+                           f"{buffered} through the Windows file cache, {len(rows.intersection(left))} read directly each pass")
+            elif left and manager.verboseLevel >= 1 and self.cache_report != report:
                 tqdm.write(f"RAM is short to keep the experts of '{self.model_id}' in the file cache: {report[0]} of its {sum(report)} groups of experts stay there "
                            f"({sum(sizes[bank] for bank in self.cache_plan) / 2**20:0.0f} MB), the {report[1]} others are read from the checkpoint at each pass")
             self.cache_report = report
         for bank in dict.fromkeys(banks):
-            record = self.cache_plan.get(bank)
-            if record is not None:
-                if record[0] and read_ahead.disk_runs(record[1][0], record[1][1] - record[1][0]):
-                    del self.cache_plan[bank]  # the file cache does not keep it
-                else:
-                    record[0] += 1
+            passes = self.cache_plan.get(bank)
+            if passes is None:
+                continue
+            if passes and bank not in rows:
+                # The placement may have changed since the plan. Probe the current streamed rows, never the GPU prefix.
+                ranges, _ = self._stream_spans(bank, kept)
+                if ranges:
+                    start, end = max(ranges, key=lambda span: span[1] - span[0])
+                    if read_ahead.disk_runs(start, min(end - start, 4 * read_ahead.COLD_SEGMENT)):
+                        del self.cache_plan[bank]
+                        continue
+            self.cache_plan[bank] = passes + 1
         return {bank for bank in banks if bank not in self.cache_plan}
 
+    def _stream_placement(self, file_banks):
+        """Keep dense experts from the ring on their first trip to the GPU. Avoid disk
+        reads first, then save host transfers with the room those banks leave."""
+        manager = self.manager()
+        auto = manager.auto_preload
+        if (not self.dynamic or file_banks is None or self.elastic or self.row_banks or self.stream_pinned
+                or allocator.active != "vmm" or auto is None or not auto.planning(self.model_id)
+                or self.model_id in manager.cuda_graphs or manager.cotenants_map.get(self.model_id)
+                or not all(b.dense_pass and b.expert_priority is None for b in self.banks)):
+            return None
+        direct = {bank: int(np.count_nonzero(bank._flags == 0)) * self.sizes[bank] for bank in file_banks}
+        cached = set(self.banks).difference(direct)
+        reserved = sum(direct.values())
+        allowance = [0, 0]  # unused share for each source, in bytes
+        current = None
+        disk = False
+
+        def retain(batch):
+            nonlocal current, disk, reserved
+            bank = batch.bank
+            if self.pressure_ceiling is not None or not len(batch.experts):
+                return
+            if bank in direct or bank in cached:
+                # Carry unused bytes to the next bank, keeping only whole leading
+                # batches. Splitting a batch changes the order of floating point sums.
+                room = auto.streamed_expert_room(self.model_id)
+                disk = bank in direct
+                if disk:
+                    count = len(direct)
+                    reserved -= direct.pop(bank)
+                else:
+                    # A small number of disk banks can fit with room to spare. Protect
+                    # their entire remaining payload even when they arrive last.
+                    room = max(0, room - reserved)
+                    count = len(cached)
+                    cached.remove(bank)
+                carry = min(allowance[disk], room)
+                allowance[disk] = carry + (room - carry) // count
+                current = bank
+            if bank is not current:
+                return
+            # Only the tensors persist. Padding between sections belongs to the ring.
+            needed = len(batch.experts) * self.sizes[bank]
+            if needed > allowance[disk] or bank._flags[batch.experts].any():
+                current = None
+                return
+            allowance[disk] -= needed
+            # release() records the ring reuse event after these copies. Each expert
+            # owns its storage so the pressure callback can release it individually.
+            stream = batch.stream
+            start = batch.index % stream.regions * stream.region_bytes
+            fields = [(name, getattr(bank, name), offset, stride)
+                      for name, (offset, stride) in zip(bank.expert_tensor_names, batch.sections)]
+            with allocator.weight_allocations():
+                for i, expert in enumerate(batch.experts.tolist()):
+                    tensors = {}
+                    for name, source, offset, stride in fields:
+                        pos = start + offset + i * stride
+                        tensors[name] = stream.ring[pos:pos + stride].view(source.dtype).view(source.shape[1:]).clone()
+                    bank._place(expert, tensors)
+                    self.loaded[bank, expert] = None
+                    self.nbytes += self.sizes[bank]
+            self.applied = None
+        return retain
+
     @contextlib.contextmanager
-    def streaming(self, banks, tokens, nbytes=0, ring_bytes=None):
+    def streaming(self, banks, tokens, nbytes=0, ring_bytes=None, *, ring_key=None):
         """A pass of many tokens over banks, in their order of use (a bank may come several times: the branches of a guidance), whose experts out of VRAM stream through a ring
         (mmgp.expert_stream). ring_bytes: the most VRAM the ring may take (by default up to RING_REGIONS regions, at least MIN_RING_REGIONS or ring_bytes when smaller)."""
         device = torch.device("cuda", torch.cuda.current_device())
@@ -1123,6 +1471,15 @@ class Residency:
             self._give_back(REGION_BYTES * least - free)
             self._room(trim=True)  # what the experts left goes back to the driver: the ring is one allocation
             free = self._ring_room() - nbytes
+        elif (free < REGION_BYTES * least and not self.elastic and allocator.active == "vmm"
+              and tokens >= expert_stream.AHEAD_TOKENS and read_ahead.direct_mode() == "auto"
+              and all(bank.dense_pass for bank in banks) and not cuda_graphs.recording() and not torch.cuda.is_current_stream_capturing()):
+            # Even with fixed placement the previous ring and activations can still be in the allocator's cache.
+            # _ring_room excludes them. Return unused memory and measure again before
+            # abandoning read-ahead for synchronous uploads of individual experts.
+            self._room(trim=True)
+            free = self._ring_room() - nbytes
+            least = min(least, expert_stream.MIN_ALLOCATED_REGIONS)
         if free < REGION_BYTES * least:  # no room for the ring: as above
             yield None
             return
@@ -1130,19 +1487,66 @@ class Residency:
         regions, kept, share = min(most, free // REGION_BYTES), self._pool_batches if pool else self._pinned_batches if self.stream_pinned else None, expert_stream.CPU_SHARE if tokens < expert_stream.AHEAD_TOKENS and all(bank.format.pass_shares() for bank in banks) else 0.0
         sent = self._pool_ahead(banks, tokens) if pool and tokens < expert_stream.AHEAD_TOKENS else None
         note = (lambda bank, routed, routing: self._pool_note(bank, routed, tokens)) if pool and tokens < expert_stream.AHEAD_TOKENS else None
-        self.stream = expert_stream._Lanes(device, banks, tokens, staging, regions, kept, share, sent, note) if sent else ExpertStream(device, banks, tokens, staging, regions, kept, share)
+        file_banks = self._file_banks(banks, tokens)
+        adaptive = False
+        if tokens >= expert_stream.AHEAD_TOKENS:
+            readers = banks if expert_stream.file_reads() is True else file_banks
+            if readers:
+                slots = self._read_slots(readers)
+                staging.extend(slots)
+                # Private row caches size their queue separately against commit.
+                adaptive = (bool(file_banks) and not self.row_banks and read_ahead._stream_reads
+                            and len(slots) == len(self.read_staging) and not cuda_graphs.recording()
+                            and not torch.cuda.is_current_stream_capturing())
+                if adaptive:
+                    self._trim_read_slots(file_banks)
+                    staging.extend(buffer.tensor for buffer in self.extra_read_staging)
+        events = None
+        if ring_key is not None and tokens == ring_key[0] and all(bank.dense_pass for bank in banks):
+            from .expert_plan import RingTiming
+            if self.ring_timing is None:
+                self.ring_timing = RingTiming()
+            events = self.ring_timing.begin(ring_key)
+        self.stream = expert_stream._Lanes(device, banks, tokens, staging, regions, kept, share, sent, note, file_banks) if sent else ExpertStream(
+            device, banks, tokens, staging, regions, kept, share, file_banks=file_banks, timing=events)
         self.stream.note = note
-        (self.stream.second if sent else self.stream).file_banks = self._file_banks(banks, tokens)
         try:
+            if adaptive and self.stream.independent:
+                from . import stream_plan
+                self.stream.policy = stream_plan.create(self, self.stream, tokens)
+                window, limit = self.stream.read_window(self.bank_blocks)
+                if len(self.extra_read_staging) < limit:
+                    self.stream.grow_slots = functools.partial(self._grow_read_slots, limit)
+                if (self.stream.buffered_fill and window > expert_stream.STAGING_SLOTS
+                        and any(b.pinned is None and b.bank not in file_banks for b in self.stream.batches)):
+                    with torch.inference_mode(False):
+                        scratch = self._read_slot(self.cache_scratch)
+                    if scratch is not None:
+                        self.stream.warm_cache(window, scratch)
+            if self.stream.ahead:
+                self.stream.retain = self._stream_placement(file_banks)
             yield self.stream
             if pool and tokens >= expert_stream.POOL_TOKENS:
                 self._pool_enter(banks)
         finally:
             stream, self.stream = self.stream, None
             stream.close()
+            if events and stream.sample_bytes and stream.released_count == stream.planned_count:
+                self.ring_timing.finish(stream.sample_bytes)
+            policy = getattr(stream, "policy", None)
+            if policy is not None:
+                policy.finish()
+                stream.policy = None
+            if stream.ahead and stream.retain is not None:
+                stream.retain = None
+                self.loaded = {item: None for item in self.ranking if item in self.loaded}
+                self._placement_changed()
             flush_device_usage(banks)
+            if stream.ahead and self.manager().verboseLevel >= 2 and stream.released_count == stream.planned_count:
+                from . import plan_report
+                plan_report.experts(self, stream, tokens, policy)
 
-    def release_copied_pages(self, wait=False):
+    def release_copied_pages(self, wait=False, force=False):
         """RAM short: the checkpoint pages of the experts having a GPU copy leave the working set, first of all (nothing reads them while the copy lives), so that the RAM goes to the experts the CPU reads and to the pinned pool. The pages of the experts out of VRAM stay:
         the CPU reads them, and read again they fault at about 1 GB/s. Once per expert, by groups of at least PAGES_RELEASED experts (those a round brings drop their pages as they copy them), on a thread of its own (about 75 ms per GiB), RAM checked at most once per second;
         wait: at once, on this thread. On the standby list they count as available and come back without the drive if the expert returns before the system reuses them."""
@@ -1151,10 +1555,10 @@ class Residency:
             return
         self.pages_checked = now
         if self.pages_thread is not None and self.pages_thread.is_alive():
-            if wait:
-                self.pages_thread.join()
-            return
-        if not ram_short():
+            if not wait:
+                return
+            self.pages_thread.join()
+        if not force and not ram_short():
             return
         loaded = set(self.loaded)
         items = loaded - self.pages_released
@@ -1175,6 +1579,9 @@ class Residency:
 
     def _drop_copied_pages(self, items):
         from . import offload
+        items = [(bank, expert) for bank, expert in items if bank not in getattr(self, "row_banks", ())]
+        if not items:
+            return
         sources = {bank: [(getattr(bank, name).data_ptr(), getattr(bank, name)[0].numel() * getattr(bank, name).element_size()) for name in bank.expert_tensor_names] for bank in {bank for bank, _ in items}}
         before = offload.psutil.virtual_memory().available
         offload._drop_mapped_pages(offload._mapped_pages([(address + expert * nbytes, nbytes) for bank, expert in items for address, nbytes in sources[bank]]))
@@ -1257,6 +1664,10 @@ class Residency:
             if model_id not in manager.active_models_ids:
                 return False
             preloaded = manager.preloaded_blocks_per_model[model_id]
+            if self.stream is not None and self.stream.ahead and self.stream.retain is not None:
+                # The automatic stream budgets transient blocks separately. They never
+                # join the preload, even after every recurrent block has arrived.
+                preloaded = set(preloaded).union(getattr(manager.models[model_id], "_offload_separate_blocks", ()))
             if any(name.split("/", 1)[1] not in preloaded for name, size in manager.blocks_of_modules_sizes.items() if name.startswith(model_id + "/") and size):
                 return False
         return True
@@ -1280,6 +1691,10 @@ class Residency:
             if self.elastic and self.placed_once and self.model_id in self.manager().active_models_ids:
                 return  # ordinary blocks released under pressure: the rounds make their room, the experts stay
             self.unload(reset=False)
+            return
+        if self.stream is not None and self.stream.ahead and self.stream.retain is not None:
+            # The batches have already been scheduled from the current placement.
+            # A separate preload now would read the very same rows twice.
             return
         if self.dynamic and not self.started and not grow_only:
             # First call measures/allocates KV, recurrence and other working storage.
@@ -2084,6 +2499,8 @@ class Residency:
 
         def sources(index):
             bank, expert = additions[index]
+            if bank in self.row_banks:
+                return []
             return [(tensor.data_ptr(), tensor.numel() * tensor.element_size()) for name in bank.expert_tensor_names
                     if name not in self.pinned.get((bank, expert), {}) for tensor in (getattr(bank, name)[expert],)]
 
@@ -2207,6 +2624,12 @@ class Residency:
             self.changing = False
 
     def unload(self, reset=True):
+        if reset:
+            self.previous_cache = None
+        if reset and getattr(self, "extra_read_staging", None):
+            self._retire_read_slots()
+        if getattr(self, "row_cache", None) is not None:
+            self.row_cache = self.cache_plan = None
         self.pages_released = set()
         self._release_parked_copies()
         if self.elastic:

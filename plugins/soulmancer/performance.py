@@ -1,7 +1,6 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Explicit performances. Only a requested voice script uses speech recognition."""
 import re
-import subprocess
 import threading
 import time
 from concurrent.futures import Future
@@ -11,13 +10,15 @@ from tqdm import tqdm
 
 from .tts import AVATAR_RATE, voice_cues
 
+from shared import media_process
+
 
 def read_audio(source, rate=AVATAR_RATE):
     from shared.utils.video_decode import resolve_media_binary
     # Bound decoded recordings as well as uploads. Lip sync uses the 48 kHz session clock.
-    result = subprocess.run([resolve_media_binary("ffmpeg"), "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
-                             "-i", "pipe:0", "-vn", "-t", "60.1", "-ac", "1", "-ar", str(rate),
-                             "-f", "f32le", "pipe:1"], stdin=source, capture_output=True, timeout=60)
+    result = media_process.run([resolve_media_binary("ffmpeg"), "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+                                "-i", "pipe:0", "-vn", "-t", "60.1", "-ac", "1", "-ar", str(rate),
+                                "-f", "f32le", "pipe:1"], stdin=source, capture_output=True, timeout=60)
     if result.returncode:
         raise ValueError("Could not read the audio recording.")
     samples = np.frombuffer(result.stdout, dtype="<f4")

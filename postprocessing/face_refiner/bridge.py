@@ -212,20 +212,19 @@ class FaceRefinerBridge(SimpleScaleSuffixMixin):
             return f"Invalid {self.NAME} selection"
         return ""
 
-    def _download_extras(self, wgp):
-        pass
+    def _download_files(self, wgp, process_files, spatial_upsampling, generation_model_type, loaded_model_context):
+        for download_def in self.query_download_defs():
+            process_files(**download_def)
 
-    def download(self, process_files: Callable[..., Any], send_cmd=None, status_text: str | None = None, spatial_upsampling=None) -> bool:
-        """query_download_defs, then what a refiner finds another way."""
+    def download(self, process_files: Callable[..., Any], send_cmd=None, status_text: str | None = None, spatial_upsampling=None, *,
+                 generation_model_type=None, loaded_model_context=None) -> bool:
         wgp = sys.modules.get("wgp")
         if wgp is None:
             return False
         from shared.utils.download import send_download_status
 
         send_download_status(send_cmd, status_text)
-        for download_def in self.query_download_defs():
-            process_files(**download_def)
-        self._download_extras(wgp)
+        self._download_files(wgp, process_files, spatial_upsampling, generation_model_type, loaded_model_context)
         return True
 
     def load_upsampler(self, spatial_upsampling, *, process_files: Callable[..., Any], profile, **kwargs):

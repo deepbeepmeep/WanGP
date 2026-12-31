@@ -73,17 +73,37 @@
         const action = event.target.closest('[data-workspace-action]')?.dataset.workspaceAction;
         if (action) this.open(action);
       });
-      this.dialog = document.createElement('dialog'); this.dialog.className = 'wangp-workspace-dialog';
-      this.dialog.innerHTML = '<form><h2></h2><div class="wangp-workspace-body"><p></p><label>Workspace name<input maxlength="120" autocomplete="off" required></label><div class="wangp-workspace-error" role="alert" hidden></div><div class="wangp-workspace-actions"><button type="button" data-cancel>Cancel</button><button type="submit">Save</button></div></div></form>';
-      document.body.append(this.dialog);
-      this.dialog.querySelector('[data-cancel]').onclick = () => this.dialog.close();
+      this.dialog = WorkspacePicker.createDialog('Workspace name');
       this.dialog.querySelector('form').onsubmit = async event => {
         event.preventDefault();
         const payload = {...this.target, name: this.dialog.querySelector('input').value};
         if (await this.commit(this.dialog.dataset.action, payload)) this.dialog.close();
       };
     }
-    static setOptions(select, items, images = {}) {
+    static createDialog(label) {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'wangp-workspace-dialog';
+      dialog.innerHTML = '<form><h2></h2><div class="wangp-workspace-body"><p></p><label><input maxlength="120" autocomplete="off" required></label><div class="wangp-workspace-error" role="alert" hidden></div><div class="wangp-workspace-actions"><button type="button" data-cancel>Cancel</button><button type="submit">Save</button></div></div></form>';
+      dialog.querySelector('label').prepend(label);
+      dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+      document.body.append(dialog);
+      return dialog;
+    }
+    static get deepyIcon() { return '🤖'; }
+    static iconElement(icon, src, badge = '', live = false) {
+      const glyph = document.createElement('span');
+      glyph.className = 'wangp-workspace-icon' + (live ? ' is-live' : '');
+      glyph.setAttribute('aria-hidden', 'true');
+      if (src) {
+        const image = document.createElement('img');
+        image.src = src;
+        image.alt = icon;
+        glyph.append(image);
+      } else glyph.textContent = icon;
+      if (badge) glyph.dataset.storageIcon = badge;
+      return glyph;
+    }
+    static setOptions(select, items, images = {}, {showStorage = true} = {}) {
       // Native selects without rich option support still get the emoji and the Live label.
       const rich = window.HTMLSelectedContentElement && CSS.supports('appearance', 'base-select') && CSS.supports('selector(::picker(select))');
       // Replacing selectedcontent on a refresh leaves Chromium's closed picker blank.
@@ -99,26 +119,18 @@
         const live = item.live_deepy || item.live_mcp;
         const dedicated = item.storage_mode === 'dedicated';
         const storageIcon = dedicated ? '📁' : '🔗';
-        const icon = item.icon || (item.mcp_agent_id || item.live_mcp ? '🔌' : live || item.deepy_session_id || item.workspace_provider ? '🤖' : storageIcon);
+        const icon = item.icon || (item.mcp_agent_id || item.live_mcp ? '🔌' : live || item.deepy_session_id || item.workspace_provider ? WorkspacePicker.deepyIcon : storageIcon);
         // App galleries always have a dedicated folder. A new chat has no workspace yet.
-        const badge = item.id && !item.workspace_provider && icon !== storageIcon ? storageIcon : '';
+        const badge = showStorage && item.id && !item.workspace_provider && icon !== storageIcon ? storageIcon : '';
         const label = item.name + (!rich && live ? ' · Live' : '');
         const option = new Option(rich ? '' : icon + badge + ' ' + label, item.id);
         option.hidden = !!item.hidden;
-        option.title = item.name + (item.id ? dedicated ? ' · Dedicated folder' : ' · Shared output folders' : '');
+        option.disabled = !!item.disabled;
+        option.title = item.name + (showStorage && item.id ? dedicated ? ' · Dedicated folder' : ' · Shared output folders' : '');
         const activity = item.live_deepy ? ' · Active Deepy workspace' : item.live_mcp ? ' · Active MCP workspace' : '';
         option.setAttribute('aria-label', option.title + activity);
         if (!rich) return option;
-        const glyph = document.createElement('span');
-        glyph.className = 'wangp-workspace-icon' + (live ? ' is-live' : '');
-        const src = images[item.picker_icon];
-        if (src) {
-          const image = document.createElement('img');
-          image.src = src;
-          image.alt = icon;
-          glyph.append(image);
-        } else glyph.textContent = icon;
-        if (badge) glyph.dataset.storageIcon = badge;
+        const glyph = WorkspacePicker.iconElement(icon, images[item.picker_icon], badge, live);
         const name = document.createElement('span');
         name.textContent = label;
         option.append(glyph, ' ', name);
@@ -147,7 +159,7 @@
       const items = main ? state.items.filter(item => main.has(item.id)) : [...state.items];
       // The manager can open a historical workspace. Keep its closed label without listing extra history.
       if (main && selected && !main.has(selected)) items.push({...state.items.find(item => item.id === selected), hidden:true});
-      if (selected === null) items.unshift({id:'', icon:'🤖', name:'New Deepy session'});
+      if (selected === null) items.unshift({id:'', icon:WorkspacePicker.deepyIcon, name:'New Deepy session'});
       const choices = JSON.stringify(items);
       if (choices !== this.choices) {
         WorkspacePicker.setOptions(this.select, items, state.picker_icons);

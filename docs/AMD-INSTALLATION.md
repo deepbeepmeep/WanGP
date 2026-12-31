@@ -42,7 +42,7 @@ clinfo | findstr gfx
 
 `scripts\install.bat` detects AMD GPUs through `clinfo` and installs a Python 3.12 environment with ROCm PyTorch for the detected target(s), Triton and SageAttention 1. See the Installation section of the main [README](../README.md) for how to use the scripts.
 
-For RDNA4 (`gfx1200`, `gfx1201`), it also installs the experimental WGPKernels INT8 wheel for PyTorch 2.13.0 / ROCm 10.0. See [WGPKernels Installation](INSTALLATION.md#wgpkernels-installation) for manual commands and validation limitations. Other AMD targets keep their existing supported INT8 backends.
+For RDNA4 (`gfx1200`, `gfx1201`), it also installs the experimental WGPKernels 1.10.0 wheel with INT8 and FP8 linear kernels for PyTorch 2.13.0 / ROCm 10.0. See [WGPKernels Installation](INSTALLATION.md#wgpkernels-installation) for manual commands and validation limitations. Other AMD targets keep their existing supported INT8 backends.
 
 For RDNA3 (`gfx1100` to `gfx1103`) and RDNA4, it installs the experimental GGUF kernels for the same stack. Without them, GGUF models such as the Deepy and Prompt Enhancer Qwen checkpoints run every layer through a slow, memory-hungry fallback: a 27B model may not fit a 24 GB card. See [GGUF llama.cpp CUDA Kernels](INSTALLATION.md#gguf-llamacpp-cuda-kernels) for manual commands.
 

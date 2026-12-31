@@ -528,6 +528,34 @@ class WorkspaceStore:
             if record.get('deepy_session_id'):
                 del self.session_workspaces[record['deepy_session_id']]
 
+    def archived_session_workspace(self, session_id, *, restore_title=None):
+        """Only a workspace owned by this session follows it out of the archive."""
+        with self.lock:
+            for path in (self.root / 'archives').glob('*.json'):
+                record = read_config(path)
+                if record.get('deepy_session_id') != session_id:
+                    continue
+                identity = record['id']
+                if record.get('storage_mode') == 'dedicated':
+                    directory = self._directory(record)
+                    resolved = directory.resolve()
+                    record = self._map_paths(record, lambda value: str(owned_path(directory, value, resolved)))
+                if restore_title is None:
+                    from shared.deepy.session_store import SessionReferences
+                    return self._map_paths(record, SessionReferences().path)
+                if identity in self.records or session_id in self.session_workspaces:
+                    raise ValueError('This session already has a workspace.')
+                record.update(name=restore_title, last_activity=time.time())
+                self._write(record)
+                try:
+                    path.unlink()
+                except OSError:
+                    self._paths.pop(identity).unlink()
+                    del self.records[identity]
+                    raise
+                self.session_workspaces[session_id] = identity
+                return record
+
 
 def capture_gallery(gen):
     gallery = {key: gen[key] for key in ('current_gallery_source', 'selected_video_time')}

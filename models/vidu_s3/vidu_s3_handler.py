@@ -2,9 +2,9 @@
 import torch
 
 from models.help_shared import merge_help
-from shared.config_groups import is_legacy_selection
+from shared.config_groups import CONFIG_KEYS, is_legacy_selection, selected_model_configs
 from shared.utils.hf import build_hf_url
-from shared.utils.live_edit import (DBM_LIGHT_DECODER, edit_co_tenants, editing_options, kv_cache_setting, prepare_fps,
+from shared.utils.live_edit import (DBM_LIGHT_DECODER, edit_co_tenants, editing_options, kv_cache_setting, live_stats_setting, prepare_fps,
                                     restore_control_fps, vae_files, video_decoder_configs, with_tiny_vae_graphs)
 from .enhancer import VIDU_S3_AVATAR_ENHANCER_PROMPT, VIDU_S3_AVATAR_VISION_PROMPT, VIDU_S3_ENHANCER_PROMPT, VIDU_S3_VISION_PROMPT
 from .infos import VIDU_S3_AVATAR_HELP, VIDU_S3_EDITING_HELP, VIDU_S3_TEXT_ENCODER_INFOS
@@ -192,7 +192,36 @@ class family_handler:
             "light_decoder_file": DBM_LIGHT_DECODER,
         }
         extra_model_def.update(model_def)
-        return merge_help(extra_model_def, VIDU_S3_AVATAR_HELP)
+        if (model_def.get("avatar_options") or {}).get("pose_adapter"):
+            from .infos import VTUBER_HELP
+            extra_model_def.update({
+                "image_ref_choices": {"choices": [("Start Image Only", ""), ("Add Outfit, Prop or Background References", "I")],
+                                      "letters_filter": "I", "default": "", "label": "Extra References (Optional)"},
+                "guide_custom_choices": {"choices": [("Extract Pose from Performance", "PV"), ("Use Rendered Pose Map", "UV")],
+                                         "default": "PV", "letters_filter": "PUV", "label": "Motion Source"},
+                "custom_video_selection": {"label": "Pose Alignment to Start Image", "trigger": "P", "letters_filter": "12",
+                                           "choices": [("Auto Alignment", ""), ("Face Alignment", "1"), ("Off", "2")], "default": ""},
+                "video_guide_label": "Performance, Webcam or Pose Video", "keep_frames_video_guide_not_supported": True,
+                "camera_guide": True, "skip_video_guide_preprocess": True, "streaming_pose": True,
+                "custom_settings": [*extra_model_def["custom_settings"], live_stats_setting(),
+                                    {"id": "camera_update", "name": "Camera Update", "label": "Webcam With Live Microphone",
+                                     "type": "dropdown", "default": "8", "video_prompt_type": "P",
+                                     "choices": [("Lower Latency (8 Frames, Experimental)", "8"), ("Original (12 Frames)", "12")]},
+                                    {"id": "obs_output", "name": "OBS Output", "label": "OBS Browser Source · Local Only · /gradio_api/wangp_obs",
+                                     "type": "dropdown", "default": "off", "video_prompt_type": "P",
+                                     "choices": [("Off", "off"), ("On · Video and Microphone", "on")]}],
+                "cuda_graphs": [*extra_model_def["cuda_graphs"], "vae"],
+                "audio_prompt_choices": True,
+                "audio_prompt_type_sources": {"selection": ["K", "A"], "labels": {"K": "Video Soundtrack or Camera Microphone", "A": "Separate Driving Audio"},
+                                              "letters_filter": "AK", "label": "Lip Sync", "show_label": True, "default": "K"},
+            })
+            return merge_help(extra_model_def, VTUBER_HELP)
+        definition = merge_help(extra_model_def, VIDU_S3_AVATAR_HELP)
+        if (model_def.get("avatar_options") or {}).get("pdd"):
+            note = "PDD keeps the three original passes for the opening half-second and uses two passes for each later chunk."
+            for key in ("infos", "deepy_infos"):
+                definition[key] += "\n\n" + note
+        return definition
 
     @staticmethod
     def resolve_runtime_model_def(model_def, server_config):
@@ -203,10 +232,11 @@ class family_handler:
     def query_model_files(computeList, base_model_type, model_def=None):
         model_def = model_def or {}
         avatar = base_model_type == AVATAR_MINI
-        step_adapter = (model_def.get("avatar_options") or {}).get("step_adapter") if avatar else None
+        options = (model_def.get("avatar_options") or {}) if avatar else {}
+        step_adapter, pose_adapter = options.get("step_adapter"), options.get("pose_adapter")
         return [
             *([{"repoId": VIDU_S3_REPO, "sourceFolderList": [""], "fileList": [[step_adapter]]}] if step_adapter else []),
-            *([{"repoId": VIDU_S3_REPO, "sourceFolderList": ["vidu_s3"], "fileList": [["vidu_s3_dac_encoder_fp32.safetensors"]]},
+            *([{"repoId": VIDU_S3_REPO, "sourceFolderList": ["vidu_s3"], "fileList": [["vidu_s3_dac_encoder_fp32.safetensors", *([pose_adapter] if pose_adapter else [])]]},
                {"repoId": "DeepBeepMeep/Wan2.1", "sourceFolderList": ["wav2vec"], "fileList": [["config.json", "feature_extractor_config.json", "model.safetensors",
                 "preprocessor_config.json", "special_tokens_map.json", "tokenizer_config.json", "vocab.json"]]}] if avatar else []),
             {"repoId": VIDU_S3_REPO, "sourceFolderList": [TEXT_ENCODER_FOLDER],
@@ -242,7 +272,12 @@ class family_handler:
         else:
             co_tenants = edit_co_tenants(pipe, not model.full_decoder, kwargs.get("profile"), kwargs.get("vram_preload"))
         model.vae.stream_graphs = "vae" in co_tenants
-        return model, {"pipe": pipe, "coTenantsMap": co_tenants}
+        placement = {"pipe": pipe, "coTenantsMap": co_tenants}
+        if (model_def.get("avatar_options") or {}).get("pose_adapter"):
+            # The short encoder needs a registered tower for the repeated pose encode.
+            pipe["vae"]._cuda_graph_towers = ("encoder.downsamples",)
+            placement["prefetchWindow"] = 2
+        return model, placement
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
@@ -254,8 +289,9 @@ class family_handler:
             if video == "full" and not decoder:
                 video, decoder = "", video
             ui_defaults["config"] = ",".join((text, video, decoder, user)).rstrip(",")
-        if base_model_type == EDITING_MINI:
+        if base_model_type == EDITING_MINI or (model_def.get("avatar_options") or {}).get("pose_adapter"):
             restore_control_fps(ui_defaults)
+        if base_model_type == EDITING_MINI:
             settings = ui_defaults.get("custom_settings") or {}
             if "frame_skipping" in settings:
                 ui_defaults["custom_settings"] = {key: value for key, value in settings.items() if key != "frame_skipping"}
@@ -264,13 +300,41 @@ class family_handler:
     def validate_generative_settings(base_model_type, model_def, inputs):
         if base_model_type == EDITING_MINI:
             prepare_fps(inputs)
-        inputs.update({"guidance_scale": 1.0, "num_inference_steps": 3 if base_model_type == AVATAR_MINI else 2})
+        if (model_def.get("avatar_options") or {}).get("pose_adapter"):
+            from shared.utils import live_stream
+            mode = inputs.get("video_prompt_type") or ""
+            if inputs.get("video_guide") is None or "V" not in mode or ("P" in mode) == ("U" in mode):
+                return "Live VTuber needs a performance video, a live camera or a rendered pose map."
+            if inputs.get("image_start") is None:
+                return "Live VTuber requires a portrait as the Start Image."
+            camera = live_stream.camera_address(inputs["video_guide"])
+            if camera and "P" not in mode:
+                return "Choose Extract Pose from Performance for a live camera."
+            audio = inputs.get("audio_prompt_type") or "K"
+            if (camera and "K" in audio) or live_stream.microphone_address(inputs.get("audio_guide")):
+                # Vocal separation is a whole-file operation and would replace a microphone placeholder.
+                inputs["audio_prompt_type"] = audio.replace("V", "")
+            inputs.setdefault("force_fps", "control")
+            prepare_fps(inputs)
+            # Validation sees the base definition, before the loader applies Configs.
+            groups = [model_def.get(key) or {} for key in CONFIG_KEYS]
+            options = model_def["avatar_options"]
+            for _, _, choice in selected_model_configs(groups, inputs.get("config")):
+                options = choice.get("avatar_options", options)
+            inputs.update(guidance_scale=1.0, num_inference_steps=2 if options.get("pdd") else 3)
+            return
+        pdd = (model_def.get("avatar_options") or {}).get("pdd")
+        inputs.update({"guidance_scale": 1.0, "num_inference_steps": 3 if base_model_type == AVATAR_MINI and not pdd else 2})
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
         if base_model_type == AVATAR_MINI:
             ui_defaults.update({"image_prompt_type": "S", "audio_prompt_type": "A", "video_prompt_type": "", "multi_prompts_gen_type": "FG", "guidance_scale": 1.0,
-                                "num_inference_steps": 3, "video_length": 361, "resolution": "1088x1920", "custom_settings": {"live_audio": "off", "kv_cache": "bf16"}})
+                                "num_inference_steps": 2 if (model_def.get("avatar_options") or {}).get("pdd") else 3,
+                                "video_length": 361, "resolution": "1088x1920", "custom_settings": {"live_audio": "off", "kv_cache": "bf16"}})
+            if (model_def.get("avatar_options") or {}).get("pose_adapter"):
+                ui_defaults.update(video_prompt_type="PV", audio_prompt_type="K", video_length=241, force_fps="control")
+                ui_defaults["custom_settings"].update(camera_update="8", obs_output="off", live_stats="off")
             return
         ui_defaults.update({
             "video_prompt_type": "UV",

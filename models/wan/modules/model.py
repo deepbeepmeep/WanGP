@@ -299,7 +299,7 @@ class WanSelfAttention(nn.Module):
         self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
 
 
-    def text_cross_attention(self, xlist, context, return_q = False):
+    def text_cross_attention(self, xlist, context, return_q=False, text_layer=None):
         x = xlist[0]
         xlist.clear()
         b, n, d = x.size(0), self.num_heads, self.head_dim
@@ -308,7 +308,10 @@ class WanSelfAttention(nn.Module):
         q = self.q(x)
         del x
         self.norm_q(q)
-        q= q.view(b, -1, n, d)
+        q = q.view(b, -1, n, d)
+        if text_layer is not None:
+            x = attention_kit.text_cross_attention(q, context, self.k, self.v, self.norm_k, text_layer, recycle_q=not return_q)
+            return x.flatten(2, 3), q if return_q else None
         k = self.k(context)
         self.norm_k(k)
         k = k.view(context.shape[0], -1, n, d)
@@ -373,7 +376,8 @@ class WanSelfAttention(nn.Module):
 
     def _norm_rope_(self, query, key, group, freqs):
         """attention_kit callback: norm_q/norm_k (over all heads) and RoPE of q and/or k in place (the tokens of group.rows when given)."""
-        if group.rows is not None:
+        token_start = group.rows.start if group.rows is not None else 0
+        if group.rows is not None and len(freqs) == 2:
             freqs = (freqs[0][group.rows.start:group.rows.stop], freqs[1][group.rows.start:group.rows.stop])
         for tensor, norm, heads, index in ((query, self.norm_q, group.q, 0), (key, self.norm_k, group.kv, 1)):
             if tensor is None:
@@ -383,7 +387,7 @@ class WanSelfAttention(nn.Module):
                 norm(rows)
             else:
                 kernels.mean_square_scale_(rows, group.mean_squares[index], norm.eps, norm.weight[heads.start * self.head_dim:heads.stop * self.head_dim])
-            apply_rotary_emb_single([tensor], freqs, head_first=False)
+            apply_rotary_emb_single([tensor], freqs, head_first=False, token_start=token_start)
 
     def forward(self, xlist, grid_sizes, freqs, block_mask = None, ref_target_masks = None, ref_images_count = 0, standin_phase =-1, lynx_ref_buffer = None, lynx_ref_scale = 0, sub_x_no=0, residual=None, gate=None):
         r"""
@@ -482,7 +486,7 @@ class WanT2VCrossAttention(WanSelfAttention):
 
     QUERY_CHUNK_BYTES = 64 << 20  # 16-bit queries of all heads per chunk of tokens (add_by_chunks_)
 
-    def add_by_chunks_(self, x, norm, context, attention_dtype, *, fixed_layer=None):
+    def add_by_chunks_(self, x, norm, context, attention_dtype, *, fixed_layer=None, text_lengths=None):
         """x += cross_attn(norm(x)) by chunks of tokens: each chunk normed, projected, attended against the whole context, projected
         by o and added into its rows, so that neither norm(x) nor q nor the output of all tokens exists. Every step is row-wise: a
         chunk reads its own rows only, before its output is added to them."""
@@ -505,7 +509,8 @@ class WanT2VCrossAttention(WanSelfAttention):
                 if fixed_layer is None:
                     qkv_list = [q.view(1, -1, n, d), item_k, item_v]
                     q = None
-                    attention = pay_attention(qkv_list, recycle_q=True).flatten(2, 3)
+                    attention = pay_attention(qkv_list, recycle_q=True, valid_lengths=text_lengths,
+                                              padding_mode="repeated" if text_lengths is not None else None).flatten(2, 3)
                 else:
                     attention = attention_kit.fixed_attention(q.view(1, -1, n, d), item_k, item_v).flatten(2, 3)
                     q = None
@@ -519,7 +524,7 @@ class WanT2VCrossAttention(WanSelfAttention):
             x(Tensor): Shape [B, L1, C]
             context(Tensor): Shape [B, L2, C]
         """
-        x, q = self.text_cross_attention( xlist, context, return_q=lynx_ip_embeds is not None)
+        x, q = self.text_cross_attention(xlist, context, return_q=lynx_ip_embeds is not None, text_layer=kwargs.get("text_layer"))
         if lynx_ip_embeds is not None and self.to_k_ip is not None:
             if self.registers is not None:
                 from ..lynx.navit_utils import vector_to_list, merge_token_lists, list_to_vector
@@ -723,6 +728,7 @@ class WanAttentionBlock(nn.Module):
         animate2_generation = None,
         animate2_cached = False,
         taomate_audio = None,
+        text_lengths = None,
     ):
         r"""
         Args:
@@ -784,7 +790,7 @@ class WanAttentionBlock(nn.Module):
         del y
 
         if context is not None and CROSS_BY_CHUNKS and type(self.cross_attn) is WanT2VCrossAttention and lynx_ip_embeds is None and (offload.shared_state.get("_nag_scale", 0) <= 1 or len(context) == 1):
-            self.cross_attn.add_by_chunks_(x, self.norm3, context, attention_dtype)  # no norm3(x), q or output of all tokens
+            self.cross_attn.add_by_chunks_(x, self.norm3, context, attention_dtype, text_lengths=text_lengths)  # no norm3(x), q or output of all tokens
         elif context is not None:
             y = self.norm3(x)
             y = y.to(attention_dtype)
@@ -1722,6 +1728,7 @@ class WanModel(ModelMixin, ConfigMixin):
         uni3c_condition = None,
         taomate_reference = None,  # per branch: the reference canvas, one tensor shared by the branches using it, or None for the all-zero canvas
         taomate_audio = None,  # per branch: project_audio's tokens
+        context_lengths = None,
     ):
         # patch_dtype =  self.patch_embedding.weight.dtype
         modulation_dtype = self.time_projection[1].weight.dtype
@@ -2055,6 +2062,8 @@ class WanModel(ModelMixin, ConfigMixin):
         if not (self.any_kiwi_source or self.any_kiwi_ref or self.taomate):
             context = [self.text_embedding(u) for u in context]
 
+        if context_lengths is None or clip_fea is not None or self.any_kiwi_source or self.any_kiwi_ref or self.taomate:
+            context_lengths = [None] * len(context)
         if clip_fea is not None:
             context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
             if steadydancer_clip_fea_c is not None:
@@ -2234,7 +2243,7 @@ class WanModel(ModelMixin, ConfigMixin):
                     elif perturbation_layers is not None and block_idx in perturbation_layers:
                         if x_id != 0 or not x_should_calc[0]:
                             continue
-                        x_list[0] = block(x_list[0], context = context_list[0], audio_scale= audio_scale_list[0], e= e0, **kwargs)
+                        x_list[0] = block(x_list[0], context = context_list[0], text_lengths=context_lengths[0], audio_scale= audio_scale_list[0], e= e0, **kwargs)
                     else:
                         for i, (x, context, hints, audio_scale, multitalk_audio, multitalk_masks, should_calc, motion_vec, lynx_ip_embeds,lynx_ref_buffer) in enumerate(zip(x_list, context_list, hints_list, audio_scale_list, multitalk_audio_list, multitalk_masks_list, x_should_calc,motion_vec_list, lynx_ip_embeds_list,lynx_ref_buffer_list)):
                             if should_calc:
@@ -2245,7 +2254,7 @@ class WanModel(ModelMixin, ConfigMixin):
                                 elif taomate_audio is not None:
                                     block_kwargs = dict(kwargs, taomate_audio=taomate_audio[i])
                                 # Only the Lynx feature cache uses the branch index. Equal-shaped CFG branches share a graph.
-                                x_list[i] = block(x, context = context, hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer,
+                                x_list[i] = block(x, context = context, text_lengths=context_lengths[i], hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer,
                                                  sub_x_no=i if lynx_feature_extractor else 0, **block_kwargs)
                                 del x
                         context = hints = None

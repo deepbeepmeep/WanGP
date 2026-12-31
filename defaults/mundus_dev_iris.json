@@ -1,0 +1,18 @@
+{
+    "model": {
+        "name": "Mundus Dev – Complete Scene",
+        "architecture": "mundus_dev_iris",
+        "description": "Create a Gaussian scene from an Iris-360 Dev panorama or your own 360° image. Enable Recover Hidden Surfaces to fill areas behind objects before export. Local evaluation only.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/iris_360_dev_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/iris_360_dev_int8_convrot.safetensors"
+        ],
+        "URLs2": "mundus_fast"
+    },
+    "prompt": "A sunlit courtyard with terracotta tiles, climbing vines and a stone fountain",
+    "video_prompt_type": "",
+    "model_mode": "empty",
+    "num_inference_steps": 50,
+    "batch_size": 1
+}

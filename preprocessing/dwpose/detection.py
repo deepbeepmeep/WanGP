@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) Alibaba, Inc. and its affiliates.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+from functools import lru_cache
+
 import cv2
 import numpy as np
 
@@ -56,7 +59,8 @@ def multiclass_nms(boxes, scores, nms_thr, score_thr):
         return None
     return np.concatenate(final_dets, 0)
 
-def demo_postprocess(outputs, img_size, p6=False):
+@lru_cache(maxsize=8)
+def _grid(img_size, p6=False):
     grids = []
     expanded_strides = []
     strides = [8, 16, 32] if not p6 else [8, 16, 32, 64]
@@ -73,53 +77,48 @@ def demo_postprocess(outputs, img_size, p6=False):
 
     grids = np.concatenate(grids, 1)
     expanded_strides = np.concatenate(expanded_strides, 1)
+    return grids, expanded_strides
+
+
+def demo_postprocess(outputs, img_size, p6=False):
+    grids, expanded_strides = _grid(tuple(img_size), p6)
     outputs[..., :2] = (outputs[..., :2] + grids) * expanded_strides
     outputs[..., 2:4] = np.exp(outputs[..., 2:4]) * expanded_strides
 
     return outputs
 
-def preprocess(img, input_size, swap=(2, 0, 1)):
-    if len(img.shape) == 3:
-        padded_img = np.ones((input_size[0], input_size[1], 3), dtype=np.uint8) * 114
+def preprocess(img, input_size, swap=(2, 0, 1), dtype=np.float32):
+    shape = (*input_size, 3) if img.ndim == 3 else input_size
+    padded = np.full(shape, 114, dtype=np.uint8)
+    ratio = min(input_size[0] / img.shape[0], input_size[1] / img.shape[1])
+    width, height = int(img.shape[1] * ratio), int(img.shape[0] * ratio)
+    if img.dtype == np.uint8:
+        cv2.resize(img, (width, height), dst=padded[:height, :width], interpolation=cv2.INTER_LINEAR)
     else:
-        padded_img = np.ones(input_size, dtype=np.uint8) * 114
+        padded[:height, :width] = cv2.resize(img, (width, height), interpolation=cv2.INTER_LINEAR)
+    return np.ascontiguousarray(padded.transpose(swap), dtype=dtype), ratio
 
-    r = min(input_size[0] / img.shape[0], input_size[1] / img.shape[1])
-    resized_img = cv2.resize(
-        img,
-        (int(img.shape[1] * r), int(img.shape[0] * r)),
-        interpolation=cv2.INTER_LINEAR,
-    ).astype(np.uint8)
-    padded_img[: int(img.shape[0] * r), : int(img.shape[1] * r)] = resized_img
-
-    padded_img = padded_img.transpose(swap)
-    padded_img = np.ascontiguousarray(padded_img, dtype=np.float32)
-    return padded_img, r
 
 def inference_detector(models, oriImg):
-    input_shape = (640,640)
-    img, ratio = preprocess(oriImg, input_shape)
-
-    output = models.detect(img[None, :, :, :])
-    predictions = demo_postprocess(output, input_shape)[0]
-
-    boxes = predictions[:, :4]
-    scores = predictions[:, 4:5] * predictions[:, 5:]
-
-    boxes_xyxy = np.ones_like(boxes)
-    boxes_xyxy[:, 0] = boxes[:, 0] - boxes[:, 2]/2.
-    boxes_xyxy[:, 1] = boxes[:, 1] - boxes[:, 3]/2.
-    boxes_xyxy[:, 2] = boxes[:, 0] + boxes[:, 2]/2.
-    boxes_xyxy[:, 3] = boxes[:, 1] + boxes[:, 3]/2.
-    boxes_xyxy /= ratio
-    dets = multiclass_nms(boxes_xyxy, scores, nms_thr=0.45, score_thr=0.1)
-    if dets is not None:
-        final_boxes, final_scores, final_cls_inds = dets[:, :4], dets[:, 4], dets[:, 5]
-        isscore = final_scores>0.3
-        iscat = final_cls_inds == 0
-        isbbox = [ i and j for (i, j) in zip(isscore, iscat)]
-        final_boxes = final_boxes[isbbox]
-    else:
-        final_boxes = np.array([])
-
-    return final_boxes
+    input_shape = (640, 640)
+    compact = hasattr(models, "detect_people")
+    img, ratio = preprocess(oriImg, input_shape, dtype=np.uint8 if compact else np.float32)
+    raw = models.detect_people(img[None]) if compact else models.detect(img[None])
+    # COCO class zero is the only one read by whole-body pose. Keep the
+    # original 0.1 threshold before NMS to preserve ordering on tied scores.
+    scores = raw[0, :, 4] * raw[0, :, 5]
+    valid = scores > 0.1
+    if not valid.any():
+        return np.empty((0, 4), dtype=np.float64)
+    grids, strides = _grid(input_shape)
+    boxes = raw[0, valid, :4]
+    stride = strides[0, valid]
+    boxes[:, :2] = (boxes[:, :2] + grids[0, valid]) * stride
+    boxes[:, 2:] = np.exp(boxes[:, 2:]) * stride
+    half = boxes[:, 2:] / 2
+    boxes[:, 2:] = boxes[:, :2] + half
+    boxes[:, :2] -= half
+    boxes /= ratio
+    scores = scores[valid]
+    keep = nms(boxes, scores, 0.45)
+    return boxes[keep][scores[keep].astype(np.float64) > 0.3].astype(np.float64)

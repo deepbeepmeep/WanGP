@@ -9,6 +9,7 @@ The native scale and FP8 layouts follow SageAttention's CUDA kernels (https://gi
 import math
 
 import torch
+from torch.utils import _pytree
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -223,7 +224,42 @@ class IndexedWindows:
             torch.autograd.graph.increment_version(global_out)
 
 
-def make_plans(steps, heads, dim, dtype, device, global_rows, max_global_keys, group_bytes, operator):
+class _WindowPlan:
+    """Only indices cross the graph boundary. Allocate and bind scratch inside the recorded layer."""
+
+    def __init__(self, tensors, geometry):
+        self.tensors, self.geometry = tuple(tensors), geometry
+
+    @classmethod
+    def prepare(cls, plan, dtype, operator):
+        tensors, shapes = [], []
+        for batch in plan.batches:
+            tensors.extend((*batch.indices, batch.meta))
+            shapes.append((batch.heads, batch.dim, batch.windows, batch.tiles, batch.out_tiles, tuple(batch.layouts), batch.sizes))
+        return cls(tensors, (tuple(shapes), plan.global_rows, plan.max_global_keys, dtype, operator))
+
+    @staticmethod
+    def bind_all(plans):
+        batches, bound = [], []
+        for plan in plans:
+            shapes, global_rows, max_global_keys, dtype, operator = plan.geometry
+            step = []
+            for i, shape in enumerate(shapes):
+                batch = _WindowBatch.__new__(_WindowBatch)
+                batch.heads, batch.dim, batch.windows, batch.tiles, batch.out_tiles, batch.layouts, batch.sizes = shape
+                batch.indices = plan.tensors[i * 4:i * 4 + 3]
+                batch.meta = plan.tensors[i * 4 + 3]
+                step.append(batch)
+            bound.append(IndexedWindows(step, global_rows, max_global_keys))
+            batches.extend(step)
+        _bind(batches, dtype, batches[0].meta.device, global_rows, max_global_keys, operator)
+        return bound
+
+
+_pytree.register_pytree_node(_WindowPlan, lambda plan: (list(plan.tensors), plan.geometry), _WindowPlan)
+
+
+def make_plans(steps, heads, dim, dtype, device, global_rows, max_global_keys, group_bytes, operator, *, deferred=False):
     """A plan per step, used serially on one stream with a decode-local workspace. Each group holds query, key and output row-index matrices.
     Rows within a group have the same lengths. Output windows are disjoint, and each query window is no longer than its keys.
     """
@@ -242,6 +278,14 @@ def make_plans(steps, heads, dim, dtype, device, global_rows, max_global_keys, g
             step_batches.append(_WindowBatch(pending, heads, dim, device))
         plans.append(IndexedWindows(step_batches, global_rows, max_global_keys))
         batches.extend(step_batches)
+    if deferred:
+        return [_WindowPlan.prepare(plan, dtype, operator) for plan in plans]
+    _bind(batches, dtype, device, global_rows, max_global_keys, operator)
+    return plans
+
+
+def _bind(batches, dtype, device, global_rows, max_global_keys, operator):
+    heads, dim = batches[0].heads, batches[0].dim
     types = (torch.int8, torch.int8, torch.float8_e4m3fn, dtype, torch.float32, torch.float32, torch.float32, torch.float32)
     sizes = map(max, zip(*(batch.sizes for batch in batches)))
     workspace = [torch.empty(n, dtype=t, device=device) for n, t in zip(sizes, types)]
@@ -249,4 +293,3 @@ def make_plans(steps, heads, dim, dtype, device, global_rows, max_global_keys, g
     partials = torch.empty((triton.cdiv(max_global_keys, 256), heads, global_rows, dim + 2), dtype=torch.float32, device=device)
     for batch in batches:
         batch.bind(workspace, peaks, partials, operator, global_rows)
-    return plans

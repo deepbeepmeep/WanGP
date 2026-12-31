@@ -1,0 +1,53 @@
+Mundus Fast, Mundus Dev and progressive completion components used for local evaluation in WanGP
+
+Mundus Fast, Dev and Orb are adapted from Sperid Labs' implementations.
+The WanGP changes replace the depth backend, adapt spherical fusion and
+splats to WanGP's memory and export conventions, and add local inference.
+https://github.com/speridlabs/mundus-dev/tree/362d9308504e5ca032cf6632296aaa4991a10598
+https://github.com/speridlabs/orb/tree/7202a2c46f8e310ea5c1b1ae79d804e1f7904028
+See LICENSE_Mundus.md and LICENSE_Orb.md.
+
+The offline Dev pipeline adapts the walk, mask, training and completion
+stages from the same Mundus revision. WanGP uses native PyTorch and Triton
+for Gaussian projection, rasterization, training, and the DiFix networks.
+DiFix and DiFix-Ref by NVIDIA are supplied as separate checkpoints.
+https://huggingface.co/nvidia/difix
+https://huggingface.co/nvidia/difix_ref
+See LICENSE-DiFix.txt. The accompanying model notice reads
+This Stability AI Model is licensed under the Stability AI Community License, Copyright © Stability AI Ltd. All Rights Reserved
+
+MoGe-3 ViT-L by Microsoft uses weights from
+https://huggingface.co/microsoft/moge-3-vitl
+under CC BY-NC-SA 4.0
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+The local copies come from the identical checkpoint in
+https://huggingface.co/speridlabs/mundus-dev/tree/8198a1735ba31d3a8c12bdaf97c16f699cd8f68f/moge-3-vitl
+The WanGP versions omit the unused mask token, split attention projections,
+store weights in BF16 and optionally quantize the DINOv2 linear layers with
+INT8 ConvRot. The same CC BY-NC-SA 4.0 terms apply to these adapted weights.
+See LICENSE_MoGe for the separate Microsoft and DINOv2 code notices.
+
+Iris-360 Fast and Dev by Sperid Labs are modifications of FLUX.2 [klein] 9B by
+Black Forest Labs Inc. WanGP uses a native sampler and repacked BF16
+or INT8 ConvRot weights in the WanGP FLUX.2 layout.
+https://huggingface.co/speridlabs/iris-360/tree/062d32569f5299e904003916be7141e9cce19244
+See LICENSE_Iris.md and LICENSE-FLUX.md. The FLUX attribution follows.
+
+This FLUX Model is licensed by Black Forest Labs Inc. under the FLUX Non-Commercial License. Copyright Black Forest Labs Inc. IN NO EVENT SHALL BLACK FOREST LABS INC. BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH USE OF THIS MODEL.
+
+The progressive fill sampler in fill.py adapts guidance from Sperid Labs'
+mundus/dev/generate/vendor/flux_fill_cfg.py and ByteDance OneReward
+(src/pipeline_flux_fill_with_cfg.py), https://github.com/bytedance/OneReward.
+Copyright (c) 2025 Bytedance Ltd. and/or its affiliates.
+Code under the Apache License 2.0, see LICENSE-APACHE.txt.
+WanGP changes include batched guidance, prompt caching, native FLUX layers
+and a single directional view with incremental Gaussian reprojection.
+
+The included Dev pipeline uses the separately downloaded OneRewardDynamic
+transformer by ByteDance Research, https://huggingface.co/bytedance-research/OneReward
+repacked for WanGP in BF16 and INT8 ConvRot. The CC BY-NC 4.0 terms apply
+to these weights. https://creativecommons.org/licenses/by-nc/4.0/
+See https://huggingface.co/speridlabs/mundus-dev/tree/8198a1735ba31d3a8c12bdaf97c16f699cd8f68f
+for the original components. See LICENSE-FLUX-Fill.md for FLUX.1 Fill terms.
+The FLUX.1 [dev] Model is licensed by Black Forest Labs Inc. under the FLUX.1 [dev] Non-Commercial License. Copyright Black Forest Labs Inc.
+IN NO EVENT SHALL BLACK FOREST LABS INC. BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH USE OF THIS MODEL.

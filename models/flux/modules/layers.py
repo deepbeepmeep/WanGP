@@ -309,12 +309,16 @@ class DoubleStreamBlock(nn.Module):
     cuda_graph_stage_ring = True
 
     def cuda_graph_replay_key(self, *args, **kwargs):
-        # Flux2 receives the same shared modulations in every block. Both residuals are updated in place.
-        if (type(self) is not DoubleStreamBlock or not self.shared_modulation or self.mlp_activation != "swiglu"
+        # Flux2 receives shared modulations. Fill computes each block's local
+        # modulations from the same input vector, with weights bound by MMGP.
+        local = (getattr(self, "replay_local_modulation", False) and not self.shared_modulation
+                 and self.mlp_activation == "gelu" and kwargs.get("cache_layer") is None)
+        if (type(self) is not DoubleStreamBlock or not (local or self.shared_modulation and self.mlp_activation == "swiglu")
                 or args or kwargs.get("NAG") is not None or kwargs.get("reference") is not None):
             return None
-        return (self.num_heads, self.hidden_size, self.img_norm1.eps, self.img_norm2.eps, self.txt_norm1.eps, self.txt_norm2.eps,
-                self.img_attn.norm.query_norm.eps, self.img_attn.norm.key_norm.eps, self.txt_attn.norm.query_norm.eps, self.txt_attn.norm.key_norm.eps)
+        key = (self.num_heads, self.hidden_size, self.img_norm1.eps, self.img_norm2.eps, self.txt_norm1.eps, self.txt_norm2.eps,
+               self.img_attn.norm.query_norm.eps, self.img_attn.norm.key_norm.eps, self.txt_attn.norm.query_norm.eps, self.txt_attn.norm.key_norm.eps)
+        return ("local_modulation", *key) if local else key
 
     def forward(self, img: Tensor, txt: Tensor, vec: Tensor, pe: Tensor, *, NAG: dict | None = None,
                 reference=None, reference_pe=None, reference_vec=None, cache_layer=None):
@@ -467,11 +471,14 @@ class SingleStreamBlock(nn.Module):
     cuda_graph_stage_ring = True
 
     def cuda_graph_replay_key(self, *args, **kwargs):
-        if (type(self) is not SingleStreamBlock or not self.shared_modulation or not self.use_silu
+        local = (getattr(self, "replay_local_modulation", False) and not self.shared_modulation
+                 and not self.use_silu and self.modulation is not None and kwargs.get("cache_layer") is None)
+        if (type(self) is not SingleStreamBlock or not (local or self.shared_modulation and self.use_silu)
                 or args or kwargs.get("NAG") is not None or kwargs.get("reference") is not None):
             return None
-        return (self.num_heads, self.hidden_size, self.mlp_hidden_dim, self.scale, self.pre_norm.eps,
-                self.norm.query_norm.eps, self.norm.key_norm.eps)
+        key = (self.num_heads, self.hidden_size, self.mlp_hidden_dim, self.scale, self.pre_norm.eps,
+               self.norm.query_norm.eps, self.norm.key_norm.eps)
+        return ("local_modulation", *key) if local else key
 
     def forward(self, x: Tensor, vec: Tensor, pe: Tensor, *, txt_len: int | None = None, NAG: dict | None = None,
                 reference=None, reference_pe=None, reference_vec=None, cache_layer=None):

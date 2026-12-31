@@ -5,7 +5,7 @@ from typing import Any, Sequence
 
 from .images import temporary_image_paths
 from .registry import create_backend
-from shared.prompt_enhancer.templates import render_system_prompt
+from shared.prompt_enhancer.templates import render_system_prompt, world_descriptions
 from shared.utils.cancellation import check_cancelled
 
 
@@ -14,6 +14,10 @@ IMAGE_ROLES = "\n\nThe labeled images belong only to this generation window. Res
 
 def enhance_prompt(engine: str, server_config: dict[str, Any], prompts: Sequence[str], images: Sequence[Any], *, instructions: str, max_output_tokens: int, image_contexts=None, prompt_durations=None, enhancement_progress=None, template_context=None, inject_duration=True, duration_instructions="") -> list[str]:
     """image_contexts (one per prompt) give each prompt its own images and their labels, named in the request in attachment order; without them every prompt receives images."""
+    has_images = bool(images or image_contexts)
+    instructions, prompts, restore = world_descriptions(instructions, prompts, has_images)
+    if restore and not has_images and not any(prompts):
+        return restore(prompts)
     results = []
     for index, prompt in enumerate(prompts):
         if enhancement_progress is not None:
@@ -40,4 +44,4 @@ def enhance_prompt(engine: str, server_config: dict[str, Any], prompts: Sequence
             check_cancelled()
         finally:
             backend.close()
-    return results
+    return restore(results) if restore else results

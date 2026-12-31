@@ -641,7 +641,7 @@ def _dwd_config(name, prefix, modules=(), **schedule):
     """Keep the host's ControlNet or Veda predictor alongside the retrained blocks and pixel head."""
     head = [build_hf_url(REPO_ID, f"{prefix}_{precision}.safetensors") for precision in ("bf16", "int8_convrot")]
     return {"name": name, "modules": [*modules, head], "preload_URLs": [build_hf_url(REPO_ID, "loras", f"{prefix}_lora_bf16.safetensors") + "|%lora_dir"],
-            "video_vae_file": VIDEO_VAE_INT8_FILE, "cuda_graphs": [], **schedule}
+            "video_vae_file": VIDEO_VAE_INT8_FILE, **schedule}
 
 
 def _pi_h3_config(steps, release, modules=()):
@@ -671,7 +671,7 @@ def _add_dwd_choices(result, base_model_type, model_def):
         for steps in (2, 3):
             choices[f"ultraframe_{steps}"] = _dwd_config(
                 f"DWD UltraFrame · {steps}+1", "minimax_h3_ref2va_ultraframe_dwd", modules, dwd_two_phase=True, ultraframe_steps=steps,
-                self_refiner=False, latent_upscaler_file="minimax_h3_latent_upscaler_lms_v0.1_bf16.safetensors")
+                cuda_graphs=[], self_refiner=False, latent_upscaler_file="minimax_h3_latent_upscaler_lms_v0.1_bf16.safetensors")
         choices["_infos"] += """
 **DWD UltraFrame** was trained on Ref2VA Pruned for 1080p and 2K. Choose 2+1 Fast or 3+1 Cinema. Leave **One Phase** selected. UltraFrame adds its own second phase with one step at your selected resolution.
 """
@@ -919,8 +919,16 @@ class family_handler:
             raise ValueError(f"MiniMax H3 does not support step-skipping type {cache_type!r}")
 
     @staticmethod
+    def reference_mode(base_model_type):
+        return base_model_type in (REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE, TTS_REF2VA_PRUNED_ARCHITECTURE, VIGGLE_ARCHITECTURE,
+                                   VIGGLE_REMAKE_ARCHITECTURE, P_H3_IMAGE_ARCHITECTURE, *H3_IMAGE_ARCHITECTURES)
+
+    @staticmethod
     def query_model_def(base_model_type, model_def):
         result = family_handler._base_model_def(base_model_type, model_def)
+        if model_def.get("yimu"):
+            from .yimu_prompt import model_definition
+            return model_definition(result)
         _add_dwd_choices(result, base_model_type, model_def)
         return result
 
@@ -1092,8 +1100,8 @@ class family_handler:
         result = {
             "dtype": "bf16",
             "device_explicit": True,
-            # pi-H3 (dwd): 2 to 4 steps, and each prompt of another length records the block graphs again (+1.6 s) against nothing saved per pass (5090, 832x480)
-            "cuda_graphs": [] if veda or fasth3 or dwd or dwd_two_phase else ["transformer"],
+            # pi-H3 DWD uses the host transformer's graphs, including when selected as a Video VAE.
+            "cuda_graphs": [] if veda or fasth3 or dwd_two_phase else ["transformer"],
             "uint8_guides": _uint8_guides,
             "tiny_vae_architecture": REF2VA_ARCHITECTURE,
             "size": "lighter" if pruned else "large",
@@ -1516,6 +1524,9 @@ class family_handler:
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        if model_def.get("yimu"):
+            from .yimu_prompt import validate
+            return validate(inputs)
         # Model loading applies the selected config later. Validate the same schedule now, without changing the shared definition.
         if inputs.get("config"):
             groups = [model_def.get(key) or {} for key in SYSTEM_CONFIG_KEYS]
@@ -1989,7 +2000,7 @@ class family_handler:
             if not distilled_text_encoder:
                 source_folders.append(TEXT_ENCODER_FOLDER)
                 file_lists.append(["config.json", "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "vocab.json"])
-            if base_model_type != VIGGLE_REMAKE_ARCHITECTURE:
+            if base_model_type != VIGGLE_REMAKE_ARCHITECTURE and not model_def.get("yimu"):
                 source_folders.append(LATENT_UPSCALER_FOLDER)
                 file_lists.append([model_def.get("latent_upscaler_file", LATENT_UPSCALER_FILE)])
         downloads = [{
@@ -2031,8 +2042,7 @@ class family_handler:
             process_files_def_if_needed(query_x2_vae_files(video_vae_file), status_text="Downloading MiniMax H3 X2 VAE")
         upscaler_file = REFVSR_UPSAMPLER if refvsr_postprocessing else model_def.get("latent_upscaler_file", LATENT_UPSCALER_FILE)
         pipeline = model_factory(model_filename, text_encoder_filename, dtype=dtype,
-                                 reference_mode=base_model_type in (REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE, TTS_REF2VA_PRUNED_ARCHITECTURE, VIGGLE_ARCHITECTURE, VIGGLE_REMAKE_ARCHITECTURE,
-                                                                    P_H3_IMAGE_ARCHITECTURE, *H3_IMAGE_ARCHITECTURES),
+                                 reference_mode=family_handler.reference_mode(base_model_type),
                                  save_quantized=save_quantized, model_type=model_type,
                                  qkv_splitting=model_def["qkv_splitting"],
                                  qkv_layout=model_def["qkv_layout"],
@@ -2043,7 +2053,8 @@ class family_handler:
                                  audio_only=base_model_type == TTS_REF2VA_PRUNED_ARCHITECTURE,
                                  fixed_prompt_filename=os.path.join(VIGGLE_ASSET_FOLDER, VIGGLE_PROMPT_FILE) if viggle else None,
                                  image_model=image_model, distilled_text_encoder=distilled_text_encoder, remake_mode=remake_mode,
-                                 latent_upscaler_filename=os.path.join(LATENT_UPSCALER_FOLDER, upscaler_file))
+                                 latent_upscaler_filename=None if model_def.get("yimu") else os.path.join(LATENT_UPSCALER_FOLDER, upscaler_file))
+        pipeline.yimu = model_def.get("yimu", False)
         pipeline.ptd = model_def.get("ptd", False)
         if model_def.get("dwd", 0) or model_def.get("dwd_two_phase", False):
             pipeline.dwd_lora = model_def["preload_URLs"][0].split("|", 1)[0]
@@ -2071,7 +2082,7 @@ class family_handler:
             })
             if not viggle:
                 pipe.update({"text_encoder": pipeline.text_encoder.language_model, "vision_encoder": pipeline.text_encoder.visual,
-                             **({} if remake_mode else {"latent_upscaler": pipeline.latent_upscaler})})
+                             **({} if pipeline.latent_upscaler is None else {"latent_upscaler": pipeline.latent_upscaler})})
                 if distilled_text_encoder:
                     pipe["text_connector"] = pipeline.text_encoder.text_connector
         else:
@@ -2079,6 +2090,8 @@ class family_handler:
                 pass
 
             borrowed_names = ("text_encoder", "vision_encoder", "vae", "video_encoder", "audio_vae", "latent_upscaler")
+            if pipeline.yimu:
+                borrowed_names = borrowed_names[:-1]
             if "text_connector" in shared_h3_offloadobj.models:
                 borrowed_names += ("text_connector",)
             pipe = BorrowingPipe(pipe)
@@ -2098,6 +2111,8 @@ class family_handler:
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if model_def.get("yimu"):
+            return
         ui_defaults.pop("input_video_strength", None)
         if model_def.get("veda", False):
             ui_defaults["overrides"] = set_override(ui_defaults.get("overrides", ""), "attention_mode", "veda")
@@ -2157,6 +2172,11 @@ class family_handler:
 
     @staticmethod
     def update_default_settings(base_model_type, model_def, ui_defaults):
+        if model_def.get("yimu"):
+            ui_defaults.update({"num_inference_steps": 4, "flow_shift": 12, "sample_solver": "yimu", "guidance_scale": 1.0,
+                                "guidance_phases": 1, "resolution": "832x480", "video_length": 102, "video_prompt_type": "I",
+                                "audio_prompt_type": "A", "remove_background_images_ref": 0, "prompt_enhancer": ""})
+            return
         ui_defaults.pop("input_video_strength", None)
         if base_model_type in H3_IMAGE_ARCHITECTURES:
             ui_defaults.update({"image_mode": 1, "resolution": "4096x4096", "num_inference_steps": H3_IMAGE_STEPS, "guidance_phases": 1, "guidance_scale": 1.0,

@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 from .model import WanLayerNorm, WanModel, WanRMSNorm, rope_apply
 from ...modules.model import gated_frames_, modulate_frames
+from shared import attention_kit
 from shared.attention import pay_attention
 from shared.kernels import ops as kernels
 
@@ -84,32 +85,12 @@ class FusionModel(nn.Module):
                                             target_grid_sizes,
                                             target_freqs,
                                             context,
-                                            context_lens
+                                            text_layer
                                             ):
                                             
         b, n, d = src_seq.size(0), cross_attn_block.num_heads, cross_attn_block.head_dim
-        if hasattr(cross_attn_block, "k_img"):
-            ## means is i2v block
-            q, k, v, k_img, v_img = cross_attn_block.qkv_fn(src_seq, context)
-        else:
-            ## means is t2v block
-            q, k, v = cross_attn_block.qkv_fn(src_seq, context)
-            k_img = v_img = None
+        q, x = cross_attn_block(src_seq, context, text_layer)
 
-                    
-        qkv_list =[q, k, v]
-        del k, v
-        x = pay_attention(qkv_list)
-
-        if k_img is not None:
-            qkv_list =[q, k_img, v_img]
-            del k_img, v_img
-            img_x = pay_attention(qkv_list)
-
-            # img_x = flash_attention(q, k_img, v_img, k_lens=None)
-            x += img_x
-
-        is_vid = src_grid_sizes.shape[1] > 1
         # compute target attention
         target_seq = cross_attn_block.pre_attn_norm_fusion(target_seq)
         k_target = cross_attn_block.norm_k_fusion(cross_attn_block.k_fusion(target_seq)).view(b, -1, n, d)
@@ -141,7 +122,7 @@ class FusionModel(nn.Module):
                                             target_grid_sizes,
                                             target_freqs,
                                             context,
-                                            context_lens,
+                                            text_layer,
                                             src_e):
         
         src_seq += self.single_fusion_cross_attention_forward(attn_block.cross_attn,
@@ -153,7 +134,7 @@ class FusionModel(nn.Module):
                                                                        target_grid_sizes=target_grid_sizes,
                                                                        target_freqs=target_freqs,
                                                                        context=context,
-                                                                       context_lens=context_lens
+                                                                       text_layer=text_layer
                                                                        )
 
         y_list = [modulate_frames(src_seq, attn_block.norm2, src_e[3], src_e[4], torch.bfloat16)]
@@ -177,6 +158,7 @@ class FusionModel(nn.Module):
                                     audio_freqs,
                                     audio_context,
                                     audio_context_lens,
+                                    text_layers=(None, None),
                                     ):
         ## audio modulation
         audio_e = _frame_modulation(audio_block, audio_e)
@@ -209,7 +191,7 @@ class FusionModel(nn.Module):
             vid_grid_sizes,
             vid_freqs,
             audio_context,
-            audio_context_lens,
+            text_layers[1],
             audio_e,
         )
         if audio is None:
@@ -229,7 +211,7 @@ class FusionModel(nn.Module):
             audio_grid_sizes,
             audio_freqs,
             vid_context,
-            vid_context_lens,
+            text_layers[0],
             vid_e,
         )
         if vid is None:
@@ -256,6 +238,7 @@ class FusionModel(nn.Module):
         x_id_list = 0,
         video_freqs = None,
         audio_freqs = None,
+        text_kv=None,
     ):  
         vid_list = []
         vid_e_list = []
@@ -291,7 +274,10 @@ class FusionModel(nn.Module):
                     return None, None
                 if x_id == 1 and computed_perturbation_layers is not None and i in computed_perturbation_layers:
                     continue
-                # one_vid[...], one_audio[...] = self.single_fusion_block_forward(
+                # Only request slots after the perturbation skip. Image keys are separate.
+                one_kwargs["text_layers"] = attention_kit.text_kv_layers(
+                    text_kv, i, x_id, one_kwargs["vid_context"][:, -self.video_model.text_len:],
+                    one_kwargs["audio_context"][:, -self.audio_model.text_len:])
                 a, b = self.single_fusion_block_forward(
                         vid_block=vid_block,
                         audio_block=audio_block,

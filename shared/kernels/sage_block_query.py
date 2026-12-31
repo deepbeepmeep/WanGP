@@ -6,6 +6,8 @@ import triton.language as tl
 
 from .bf16_bits import bf16_bits_to_fp32
 
+MAX_QUERY_BYTES = 2**31 - 1  # signed byte offsets in the packed query
+
 
 def recyclable_query(x):
     """A vector-aligned NHD or head-major view with disjoint rows and 32-bit byte offsets."""
@@ -14,7 +16,7 @@ def recyclable_query(x):
     span = (n - 1) * st + (h - 1) * sh + d
     return (x.dtype in (torch.bfloat16, torch.float16) and sc == 1 and x.data_ptr() % 16 == 0
             and st % 8 == 0 and sh % 8 == 0 and (b == 1 or (sb % 8 == 0 and sb >= span))
-            and 2 * max(sb, st, sh, (b - 1) * sb + span) < 2**31
+            and 2 * max(sb, st, sh, (b - 1) * sb + span) <= MAX_QUERY_BYTES
             and ((sh >= d and st >= (h - 1) * sh + d) or (st >= d and sh >= (n - 1) * st + d)))
 
 

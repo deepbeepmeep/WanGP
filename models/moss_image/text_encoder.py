@@ -64,8 +64,11 @@ class TextEncoder(nn.Module):
     def _encode(self, input_ids, skip_layers):
         hidden = self.embed_tokens(input_ids)
         positions = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
+        return self._layers(hidden, positions, skip_layers)
+
+    def _layers(self, hidden, positions, skip_layers):
         embeddings = self.rotary_emb(hidden, positions)
-        mask = torch.ones((1, input_ids.shape[1], 1, input_ids.shape[1]), device=hidden.device, dtype=torch.bool).transpose(1, 2).tril().transpose(1, 2)
+        mask = torch.ones((1, hidden.shape[1], 1, hidden.shape[1]), device=hidden.device, dtype=torch.bool).transpose(1, 2).tril().transpose(1, 2)
         for layer in self.layers[:len(self.layers) - skip_layers]:
             yield
             hidden = layer(hidden, position_embeddings=embeddings, attention_mask=mask if layer.layer_type == 'full_attention' else None)

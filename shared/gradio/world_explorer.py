@@ -20,6 +20,14 @@ hidden request/response textboxes. Queued moves use separate pairs so encoders c
   it now would replace the viewer);
 - {"action": "stats", "path"}: the whole GPU's VRAM use and load and the RAM ({"action": "stats", "stats"}), requested when statistics open
   and when the world becomes ready. Move responses also include updated statistics.
+- With menus "viewer": "splat", ready carries a scene URL and camera. Camera samples use a separate unqueued channel and receive
+  the nearby region URLs. A zero-step choice walks existing geometry without starting a model.
+  An optional "navigation" dictionary enables shared walk controls. Supply an "origin" in viewer coordinates, a "radius" for
+  local exploration and optionally "paths" as pairs of endpoints with a common "path_radius". Set "ground" to True to
+  include connected, well-sampled ground near the original floor level and walk horizontally regardless of pitch.
+  For splat collisions supply
+  "head" and "body" radii and a vertical "drop" as fractions of camera "height" above the ground (estimated when omitted).
+  Each rule is independent. Omit the radius or the body dimensions to offer only one control.
 An exploration ends with {"action": "ended"} when its task stops (aborted from the queue); a request that fails answers
 {"action": "error", "message"}.
 The explorer is the same for every world model; what differs comes from the world's model handler, whose query_world_explorer(base model
@@ -227,14 +235,35 @@ def handle_request(state, request, outputs_folder, explore_now=None):
         exploration = open_exploration(path, request.get("viewer"), task.get("custom_settings"))
         if previous is not None:
             _remove_clips(path, previous)
+        if menus.get("viewer") == "splat":
+            from .splat_stream import SplatStream
+            try:
+                steps = int(request.get("steps", menus["defaults"]["steps"]))
+                if steps not in [value for value, _ in menus["steps"]]:
+                    raise ValueError("Invalid exploration quality")
+                exploration.scene = SplatStream(path, Path(outputs_folder) / CLIP_FOLDER, manifest, steps, menus.get("navigation"))
+                exploration.scene.expire_when_idle(exploration)
+                if not steps:
+                    return json.dumps({"action": "ready", "path": path, "scene": exploration.scene.initial})
+            except Exception:
+                exploration.leave()
+                raise
         settings = {"model_type": manifest["model_type"], "prompt": EXPLORE_PROMPT, "custom_guide": path, "resolution": f"{manifest['width']}x{manifest['height']}",
                     "guidance_scale": 1.0, "seed": 0, "multi_prompts_gen_type": "FG", **task}
         state["gen"]["last_gallery_source"] = WORLD.id  # the task records no output: the Worlds gallery stays shown when it ends
         from shared.utils.process_locks import main_generation_running
-        if explore_now is not None and main_generation_running(state):  # not behind the running generation: it pauses meanwhile
-            threading.Thread(target=_explore_now, args=(explore_now, state, manifest["model_type"], exploration), daemon=True).start()
-        else:
-            _jobs[path] = _submit(state, settings)
+        try:
+            if explore_now is not None and main_generation_running(state):  # not behind the running generation: it pauses meanwhile
+                # A world's exploration task can use a different model from the one that built its initial scene.
+                threading.Thread(target=_explore_now, args=(explore_now, state, settings["model_type"], exploration), daemon=True).start()
+            else:
+                _jobs[path] = _submit(state, settings)
+        except Exception:
+            exploration.leave()
+            raise
+        if exploration.scene is not None:
+            # The spatial directory is usable while the model is queued or loading. The camera channel carries readiness.
+            return json.dumps({"action": "ready", "path": path, "scene": exploration.scene.initial})
         event = _wait(exploration, ("ready", "ended"), _START_TIMEOUT, _jobs.get(path))
         if event is not None and event["type"] == "error":
             exploration.leave()
@@ -253,10 +282,11 @@ def handle_request(state, request, outputs_folder, explore_now=None):
             _remove_clips(path, exploration)
         _jobs.pop(path, None)
         return json.dumps({"action": "left", "path": path})
-    if exploration is None:
+    if exploration is None or (exploration.scene is not None and not exploration.scene.steps):
         return json.dumps({"action": "ended", "path": path})
+    sample = request.get("sample") if exploration.scene is not None else None
     if action == "render":
-        exploration.render(bool(request.get("record")))
+        exploration.render(bool(request.get("record")), sample)
         event = _wait(exploration, ("rendered", "ended"), _MOVE_TIMEOUT)
         if event is None or event["type"] == "ended":
             return json.dumps({"action": "ended", "path": path})
@@ -268,7 +298,7 @@ def handle_request(state, request, outputs_folder, explore_now=None):
         url = _write_clip(exploration, path, outputs_folder, f"replay_{event['moves']:04d}", event)
         return json.dumps({"action": "rendered" if url else "ended", "path": path, "url": url})
     if action == "save":
-        exploration.save()
+        exploration.save(sample)
         event = _wait(exploration, ("saved", "ended"), _MOVE_TIMEOUT)
         if event is None or event["type"] == "ended":
             return json.dumps({"action": "ended", "path": path})
@@ -278,6 +308,30 @@ def handle_request(state, request, outputs_folder, explore_now=None):
         _saved.add(path)
         return json.dumps({"action": "saved", "path": path, "recorded": output.name})
     raise ValueError(f"Unknown world explorer action: {action}")
+
+
+def camera_response(value):
+    """Keep pose updates independent of slow generation, save and replay requests."""
+    from shared.utils.world_exploration import exploration_for
+    data = json.loads(value)
+    reply = {key: data[key] for key in ("path", "viewer", "request")}
+    exploration = exploration_for(reply["path"])
+    scene = exploration.scene if exploration is not None and exploration.viewer == reply["viewer"] else None
+    if scene is None or exploration.left.is_set():
+        return json.dumps(dict(reply, action="ended"))
+    try:
+        if scene.steps and scene.tracker is None:
+            job = _jobs.get(reply["path"])
+            if job is not None and job.done:
+                errors = job.result().errors
+                if errors:
+                    return json.dumps(dict(reply, action="error", message=str(errors[0])))
+                return json.dumps(dict(reply, action="ended"))
+            if exploration.next_event(0, kinds=("ended",)) is not None:
+                return json.dumps(dict(reply, action="ended"))
+        return json.dumps(dict(reply, action="camera", **scene.update(data["sample"])))
+    except Exception as exc:
+        return json.dumps(dict(reply, action="error", message=str(exc)))
 
 
 def clear_clip_folder(outputs_folder):
@@ -319,6 +373,10 @@ def bind(state, outputs_folder_of, model_def_of, handler_of, explore_now=None, c
             yield json.dumps({"action": "error", "path": payload["path"], "viewer": payload["viewer"], "message": str(exc) or exc.__class__.__name__})
 
     deliver = "(value) => { if (window.WangpWorld) window.WangpWorld.onResponse(value); }"
+    camera = gr.Textbox(visible=False, elem_id="wangp_world_camera")
+    camera_reply = gr.Textbox(visible=False, elem_id="wangp_world_camera_reply")
+    camera.input(camera_response, inputs=[camera], outputs=[camera_reply], queue=False, show_progress="hidden", api_name=False)
+    camera_reply.change(fn=None, inputs=[camera_reply], outputs=None, js=deliver, queue=False, trigger_mode="multiple")
     request.input(answer, inputs=[state, request], outputs=[response],
                   queue=True, concurrency_limit=None, trigger_mode="multiple", show_progress="hidden", api_name=False)
     response.change(fn=None, inputs=[response], outputs=None, js=deliver, queue=False, trigger_mode="multiple")

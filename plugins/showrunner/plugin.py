@@ -11,7 +11,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from shared.utils.plugins import WAN2GPPlugin
+from shared.utils.plugins import WAN2GPPlugin, WorkspaceSession
 
 PlugIn_Name = "Showrunner"
 PlugIn_Id = "Showrunner"
@@ -100,7 +100,7 @@ class WanGPHost:
 
     def run_director(self, prompt: str, *, session_dir: Path, workspace: str, title: str, required_models, instructions: str = ""):
         return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions,
-                                  required_models=required_models, chat_events=True)
+                                  documents=session_dir.parent / "documents", required_models=required_models, chat_events=True)
 
     def forget_director_session(self, session_dir: Path, keep_in: Path) -> None:
         """The showrunner's next task starts a new conversation: Deepy lets go of the old one, which moves to keep_in."""
@@ -348,7 +348,8 @@ class ShowrunnerPlugin(WAN2GPPlugin):
         self.card_buttons = {}  # other plugins' buttons on the cast cards, by plugin and label (plugin_api.py)
 
     def setup_ui(self):
-        self.register_workspace_provider(self.owns_workspace, self.prepare_workspace_delete, legacy_title=self.legacy_workspace_title)
+        self.register_workspace_provider(self.owns_workspace, self.prepare_workspace_delete, legacy_title=self.legacy_workspace_title,
+                                         history_sessions=self.history_sessions)
         self.request_global("server_config")
         self.request_global("args")
         self.request_global("get_model_def")  # which templates can follow a soundtrack
@@ -370,6 +371,14 @@ class ShowrunnerPlugin(WAN2GPPlugin):
             return False
         root = self._showrunner.store.root if self._showrunner else Path(self.config()["productions_root"]).expanduser()
         return folder.parent.parent == root.resolve()
+
+    @staticmethod
+    def history_sessions(folders):
+        from .store import DOCUMENT, SESSION
+        for folder in folders:
+            production = folder.parent
+            if (production / DOCUMENT).is_file():
+                yield WorkspaceSession(folder, production / SESSION, f"#/p/{production.name}", documents=production / "documents")
 
     @staticmethod
     def legacy_workspace_title(folder, name):

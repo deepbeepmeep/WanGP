@@ -9,6 +9,7 @@ from functools import lru_cache
 import numpy as np
 import torch
 
+from shared import media_process
 from .virtual_media import bounced_frame, clamp_virtual_frame_range, get_virtual_media_entry, in_frames, parse_virtual_media_path, strip_virtual_media_suffix
 
 _ZSCALE_TRANSFER_MAP = {"smpte2084": "smpte2084", "arib-std-b67": "arib-std-b67", "bt709": "bt709", "bt2020-10": "2020_10", "bt2020-12": "2020_12"}
@@ -128,8 +129,8 @@ def _hdr_ffmpeg_candidates():
 def _has_zscale(path, mtime_ns):
     # FFmpeg can exit successfully for an unknown filter. Check its help header.
     try:
-        probe = subprocess.run([path, "-hide_banner", "-h", "filter=zscale"], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+        probe = media_process.run([path, "-hide_banner", "-h", "filter=zscale"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return probe.returncode == 0 and b"Filter zscale" in probe.stdout.splitlines()
@@ -140,7 +141,7 @@ def _has_zscale(path, mtime_ns):
 def _passthrough_option(path, mtime_ns):
     # -fps_mode arrived with FFmpeg 5.1: FFmpeg 4 (the system FFmpeg of Ubuntu 22.04, which WanGP uses on Linux) only knows -vsync, which
     # later releases deprecate. An unknown option fails at once, before any decoding.
-    probe = subprocess.run([path, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04", "-fps_mode", "passthrough", "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    probe = media_process.run([path, "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04", "-fps_mode", "passthrough", "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     return "-fps_mode" if probe.returncode == 0 else "-vsync"
 
 
@@ -170,7 +171,7 @@ def picture_duration(video_path):
     """Seconds a video's picture lasts: its sound may run past its last frame (a model's audio tail, codec padding). mkv/webm keep it
     in a stream tag; a file stating neither gives only its whole length."""
     command = [_resolve_media_binary("ffprobe"), "-v", "error", "-show_entries", "stream=codec_type,duration:stream_tags=DURATION:format=duration", "-of", "json", os.fspath(video_path)]
-    probe = json.loads(subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=True).stdout)
+    probe = json.loads(media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=True).stdout)
     video = next((stream for stream in probe.get("streams", []) if stream.get("codec_type") == "video"), {})
     return _parse_media_duration(video.get("duration") or (video.get("tags") or {}).get("DURATION") or (probe.get("format") or {}).get("duration"), 0.0) or None
 
@@ -261,7 +262,7 @@ def _probe_mkv_sparse_frame_count(source_path, ffprobe_path, duration, start_tim
     # starts at the key frame before them, any number of pictures earlier, so a fixed number of pictures would stop short of the end.
     tail_start = max(0.0, start_time + max(0, candidate - 64) / fps_float)
     probe_cmd = [ffprobe_path, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"{tail_start:.6f}%", "-show_entries", "packet=pts_time", "-of", "json", source_path]
-    probe = subprocess.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+    probe = media_process.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
     if probe.returncode != 0:
         return candidate
     try:
@@ -273,10 +274,20 @@ def _probe_mkv_sparse_frame_count(source_path, ffprobe_path, duration, start_tim
     return max(1, int(round((max(timestamps) - start_time) * fps_float)) + 1)
 
 
-@lru_cache(maxsize=128)
 def probe_video_stream_metadata(video_path, *, file_version=None):
-    # Callers needing fresh file facts include (mtime_ns, size) in the cache key.
+    """A source can be exported again at the same path with a different frame rate or length."""
     video_path = os.fspath(video_path)
+    if file_version is None and get_virtual_media_entry(video_path) is None:
+        try:
+            stat = os.stat(strip_virtual_media_suffix(video_path))
+            file_version = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            pass  # Leave non-file sources and missing paths to the probe.
+    return _cached_video_stream_metadata(video_path, file_version)
+
+
+@lru_cache(maxsize=128)
+def _cached_video_stream_metadata(video_path, file_version):
     if (entry := get_virtual_media_entry(video_path)) is not None:
         return _build_vsource_metadata(video_path, entry)
     source_path = os.fspath(strip_virtual_media_suffix(video_path))
@@ -284,7 +295,7 @@ def probe_video_stream_metadata(video_path, *, file_version=None):
     if ffprobe_path is None:
         return None
     probe_cmd = [ffprobe_path, "-v", "error", "-select_streams", "v:0", "-show_streams", "-show_format", "-of", "json", source_path]
-    probe = subprocess.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+    probe = media_process.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
     if probe.returncode != 0:
         return None
     try:
@@ -371,6 +382,9 @@ def probe_video_stream_metadata(video_path, *, file_version=None):
         "needs_sar_fix": needs_sar_fix,
         "needs_tonemap": is_hdr,
     })
+
+
+probe_video_stream_metadata.cache_clear = _cached_video_stream_metadata.cache_clear
 
 
 def _decode_virtual_media_frames(video_path, metadata, entry, start_frame, max_frames, target_fps, bridge):
@@ -556,7 +570,7 @@ def _decode_contiguous_video_frames_ffmpeg(video_path, start_frame, max_frames, 
         cmd += ["-vf", video_filter]
     out_pix_fmt = "gbrpf32le" if hdr_linear else "rgb24"
     cmd += [*frame_passthrough_args(ffmpeg_path), "-frames:v", str(requested_frames), "-f", "rawvideo", "-pix_fmt", out_pix_fmt, "pipe:1"]
-    process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
+    process = media_process.popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
     frame_bytes = metadata["display_width"] * metadata["display_height"] * 3 * (4 if hdr_linear else 1)
     frame_dtype = np.float32 if hdr_linear else np.uint8
     frames_shape = (requested_frames, 3, metadata["display_height"], metadata["display_width"]) if hdr_linear else (requested_frames, metadata["display_height"], metadata["display_width"], 3)
@@ -639,7 +653,7 @@ def decode_video_frame_indices_ffmpeg(video_path, frame_indices, bridge="torch",
     cmd += ["-i", decode_path, "-an", "-sn", "-vf", video_filter]
     out_pix_fmt = "gbrpf32le" if hdr_linear else "rgb24"
     cmd += [*frame_passthrough_args(ffmpeg_path), "-frames:v", str(len(unique_indices)), "-f", "rawvideo", "-pix_fmt", out_pix_fmt, "pipe:1"]
-    process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
+    process = media_process.popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=10**7)
     frame_bytes = metadata["display_width"] * metadata["display_height"] * 3 * (4 if hdr_linear else 1)
     frame_dtype = np.float32 if hdr_linear else np.uint8
     frames_shape = (len(unique_indices), 3, metadata["display_height"], metadata["display_width"]) if hdr_linear else (len(unique_indices), metadata["display_height"], metadata["display_width"], 3)

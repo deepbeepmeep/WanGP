@@ -24,11 +24,9 @@ Use [Pinokio App](https://pinokio.computer/) with the community *wan2gp* or *wan
 
 [Wan2GP Desktop by GKArtist](https://github.com/GKartist75/Wan2GP-Desktop-Tauri) installs, updates and launches WanGP from a desktop window.
 
-### Method 4: WanGP Manager (Experimental, Windows)
+### Method 4: WanGP Manager (Experimental, Windows and Linux)
 
-WanGP Manager is the official experimental Windows x64 app for guided installation, launching, updates and rollback. **Download:** [WanGPManager.exe](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe). This permanent link downloads the latest Manager release.
-
-Run the executable and follow Manager's **Install** tab. It prepares Python and dependencies, recommends a profile for your detected GPU and lets you select a WanGP version. After installation, click **Start WanGP**, then **Open in App** or **Open in Browser**. See the [Manager instructions](../README.md#wangp-manager-experimental-windows).
+Follow the [WanGP Manager guide](WANGP_MANAGER.md) to download the app for Windows x64 or Linux x86_64. Choose **Install / Add** to create a new installation or use an existing one. Manager can set up Python and dependencies for your GPU, launch WanGP and restore a saved version after an update.
 
 ### Manual Installation
 ```bash

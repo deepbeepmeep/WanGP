@@ -2,7 +2,7 @@
 // Showrunner panel: the conversation in time order, what the showrunner is doing now, an input for tasks or notes while it works, and what can be done at this moment.
 import { state, actions, activity, deepyWait } from './app.js';
 import { api } from './api.js';
-import { icon, esc, shotRefs, inspectionLabel, count, availability, markdownHtml } from './ui.js';
+import { icon, esc, shotRefs, inspectionLabel, count, availability, markdownHtml, pickFiles, toast } from './ui.js';
 import { showItem } from './bin.js';
 import { toShoot, shootTime } from './storyboard.js';
 import { askForFix } from './fix.js';
@@ -13,10 +13,44 @@ const TASK_LABEL = { plan: 'Planning the production', shoot: 'Shooting', reshoot
 export function mountDirector(root) {
   root.innerHTML = `<div class="director"><div id="d-banner"></div><div class="dir-feed" id="d-feed"></div>
     <div class="composer"><div class="d-status" id="d-status"></div><div id="d-context"></div>
-      <div id="d-queued"></div>
+      <div id="d-queued"></div><div id="d-documents"></div>
       <div class="box"><textarea id="d-input" rows="1"></textarea><button class="btn small icon" id="d-later" hidden title="Send after this task: it starts as a task of its own once the current one ends (Ctrl+Enter)">${icon('clock')}</button><button class="btn primary small icon" id="d-send" title="Send">${icon('send')}</button></div>
       <div class="quick" id="d-actions"></div></div></div>`;
   const feed = root.querySelector('#d-feed'), input = root.querySelector('#d-input'), written = new WeakMap();
+  const uploads = root.querySelector('#d-documents'), attachButton = document.createElement('button');
+  attachButton.id = 'd-attach';
+  attachButton.className = 'btn small icon';
+  attachButton.title = 'Attach text, PDF or Office documents';
+  attachButton.innerHTML = icon('plus');
+  input.before(attachButton);
+  attachButton.onclick = async () => {
+    const files = await pickFiles(window.deepyDocumentTypes.join(','));
+    if (files.length && root.isConnected) await actions.upload(files, 'document');
+  };
+  const documents = [];
+  let uploading = 0;
+  function chips() {
+    uploads.innerHTML = documents.map((file, i) => '<span class="chip context"><a download href="' + esc(file.url) + '">' + esc(file.filename) + '</a><button class="context-x" data-remove-doc="' + i + '" title="Remove attachment">' + icon('x') + '</button></span>').join('');
+  }
+  uploads.onclick = event => {
+    const remove = event.target.closest('[data-remove-doc]');
+    if (remove) { documents.splice(Number(remove.dataset.removeDoc), 1); chips(); }
+  };
+  async function attach(files) {
+    const pid = state.pid;
+    uploading++;
+    try {
+      for (const file of files) {
+        toast('Attaching ' + file.name + '…', 'info', 1300);
+        const doc = await api.upload(pid, file, 'document');
+        if (state.pid !== pid || !root.isConnected) return;
+        documents.push(doc);
+        chips();
+      }
+      input.focus();
+    } catch (error) { toast(error.message, 'error', 6000); }
+    finally { uploading--; }
+  }
   const lines = new Map();  // each entry of the log as a line, written once
   let stick = true, ignored = '';  // ignored: the selection the user took off the next message
   let showAllErrors = false;
@@ -182,17 +216,22 @@ export function mountDirector(root) {
   root.querySelector('#d-queued').addEventListener('click', event => { const button = event.target.closest('[data-unqueue]'); if (button) actions.unqueue(+button.dataset.unqueue); });
 
   function send(later = false) {
+    if (uploading) { toast('Wait for the documents to finish uploading.', 'info'); return; }
     const text = input.value.trim();
-    if (!text) return;
+    if (!text && !documents.length) return;
     const chosen = about(), selected = /\bshots?\s*#?\d/i.test(text) ? [] : chosen;  // a message that names its shots ("make shot 2 longer") goes without the selection's
-    const full = selected.length ? `About ${selected.join(", ")}: ${text}` : text;  // shown as "About shot 2, shot 3: …"
+    const caption = selected.length ? `About ${selected.join(", ")}: ${text}` : text;
+    const label = documents.length ? [caption, ...documents.map(file => '📎 ' + file.filename)].filter(Boolean).join('\n') : '';
+    const full = [caption, ...documents.map(file => file.reference)].filter(Boolean).join('\n');
     input.value = '';
+    documents.length = 0;
+    chips();
     ignored = chosen.join(',');  // a selection is about one message: selecting again brings the chip back
     autosize();
     if (later && (working() || paused())) actions.queue(full);
     else if (working()) actions.steer(full);
     else if (paused()) actions.resume(full);
-    else actions.direct('message', full, selected);
+    else actions.direct('message', full, selected, {label});
   }
   function autosize() { input.style.height = 'auto'; if (input.value) input.style.height = `${Math.min(140, input.scrollHeight)}px`; }  // empty: one line, whatever the width of its placeholder
   input.addEventListener('input', autosize);
@@ -205,7 +244,7 @@ export function mountDirector(root) {
     if (root.classList.contains('hidden') || root.closest('.side.collapsed')) return noteSteps();
     renderBanner(); renderStatus(); renderActions(); renderFeed();
   };
-  return { loadSettings, update: draw, live: draw };
+  return { loadSettings, update: draw, live: draw, attach };
 }
 
 // Deepy's words outside its messages (step labels, the change summary): a link by its text, code as plain words, bold as bold.

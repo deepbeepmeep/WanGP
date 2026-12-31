@@ -10,6 +10,8 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from shared import media_process
+
 TOKEN = 32  # pixels of a token: 2 x 2 macroblocks
 FPS = 16
 X264_PARAMS = "scenecut=0:bframes=0:ref=1:aq-mode=0"
@@ -116,7 +118,7 @@ def encode_stream(frames, height, width, kind, ffmpeg=None, threads=None, chunk=
     sizes multiples of 32) and yield the H.264 elementary stream (Annex B) in pieces as x264 produces it."""
     command = x264_command(width, height, kind, ffmpeg, threads, planar)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+    process = media_process.popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
     errors, stderr = [], []
     feeder = threading.Thread(target=_feed, args=(process.stdin, frames, errors), daemon=True)
     drain = threading.Thread(target=lambda: stderr.append(process.stderr.read()), daemon=True)

@@ -59,14 +59,18 @@ def kv_cache_setting(q4=False):
             "type": "dropdown", "default": "bf16", "choices": choices}
 
 
+def live_stats_setting():
+    return {"id": "live_stats", "name": "Stats Overlay", "label": "Live Stats (FPS, Time per Chunk, Speed and Skipped Frames)",
+            "type": "dropdown", "default": "off", "choices": [("Off", "off"), ("On", "on")]}
+
+
 def editing_options(q4=False):
     return {
         "keep_frames_video_guide_not_supported": True, "skip_video_guide_preprocess": True,
         "streaming_output": True, "camera_guide": True, "supports_early_stop": True,
         "model_upsamplers": {"spatial": "realtime", "temporal": "realtime"},
         "custom_settings": [
-            {"id": "live_stats", "name": "Stats Overlay", "label": "Live Stats (FPS, Time per Chunk, Speed and Skipped Frames)",
-             "type": "dropdown", "default": "off", "choices": [("Off", "off"), ("On", "on")]},
+            live_stats_setting(),
             kv_cache_setting(q4),
             {"id": "live_preview", "name": "Live Preview", "label": "Live Preview (Recording Keeps Every Generated Frame)",
              "type": "dropdown", "default": "smooth",
@@ -95,11 +99,11 @@ def prepare_fps(inputs):
     inputs["custom_settings"] = dict(inputs.get("custom_settings") or {}, _source_fps=inputs.get("force_fps", "control") in ("control", "auto"))
 
 
-def open_source(guide, fps, frame_num, settings=None):
+def open_source(guide, fps, frame_num, settings=None, *, record_microphone=True):
     from . import live_stream
     if (settings or {}).get("_source_fps"):
         fps = None
-    return live_stream.open_source(guide, fps, max_frames=frame_num)
+    return live_stream.open_source(guide, fps, max_frames=frame_num, record_microphone=record_microphone)
 
 
 def video_tensor(pixels, device):
@@ -188,6 +192,8 @@ def stream_tiles(net, stream, count, title, action):
     show_at = monotonic() + 1 / 3
     with tqdm(total=total, desc=title, unit="tiles", leave=False, delay=1 / 3, mininterval=1 / 3) as bar:
         def completed(*_):
+            if bar.n >= total:  # CUDA graph recording repeats the warmup tiles.
+                return
             check_abort()
             bar.update()
             if monotonic() >= show_at:

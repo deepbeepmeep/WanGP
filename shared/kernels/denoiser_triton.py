@@ -3,20 +3,21 @@ import triton
 import triton.language as tl
 
 
-def norm_modulate(x, norm, shift, scale, segments, dtype=None):
+def norm_modulate(x, norm, shift, scale, segments, dtype=None, *, rounded=False):
     """norm(x) (cast to dtype when given), then per segment (start, stop, row) x * (1 + scale[row]) + shift[row] with the roundings of
     the eager path in the output's dtype, one launch per run of consecutive segments (row_loop_triton.modulate_runs)."""
     from shared.kernels import row_loop_triton
     output = norm(x)
     if dtype is not None:
         output = output.to(dtype)
-    return row_loop_triton.modulate_runs(output, shift, scale, segments, False)
+    return row_loop_triton.modulate_runs(output, shift, scale, segments, False, rounded=rounded)
 
 
 # Line numbers of the kernels below are part of Triton's cache keys.
 import torch
 from triton.language.extra import libdevice
 from shared.kernels.triton_tuner import LaunchTuner
+from . import indexed_rope_triton as indexed_rope
 
 _TUNER = LaunchTuner("wan2gp_h3_denoiser_kernels", 3, "H3")
 _ROPE_CONFIGS = ((8, 1), (16, 2), (16, 4), (32, 4), (64, 8))
@@ -27,7 +28,7 @@ _ROPE_RUNTIME = ['ROWS', 'HEADS', 'SEQ', 'XB', 'XS', 'XH', 'RB', 'RS', 'RH', 'WH
 @triton.jit(do_not_specialize=_ROPE_RUNTIME, do_not_specialize_on_alignment=_ROPE_RUNTIME)
 def _rms_rope(X, W, ROPE, ROWS, HEADS, SEQ, XB, XS, XH, RB, RS, RH, WH, EPS, RP: tl.constexpr, RC: tl.constexpr, D: tl.constexpr,
               PAIRS: tl.constexpr, BLOCK: tl.constexpr, INTERLEAVED: tl.constexpr, ROPE_FIRST: tl.constexpr, PER_HEAD: tl.constexpr,
-              DP: tl.constexpr, ROUND_NORM: tl.constexpr = True):
+              DP: tl.constexpr, ROUND_NORM: tl.constexpr = True, IDS=None):
     # D and PAIRS stay constexprs: head-dim classes shared by models (64, 128, ...); at runtime they cost 30 to 80 % (partner loads
     # no longer vectorized, specs/TRITON_SHAPE_RANGE_AUDIT_20261116.md)
     """Rows (batch, token, head) of Q or K, loaded whole (DP: D rounded up to a power of two): weighted RMSNorm in FP32 rounded to the
@@ -66,6 +67,8 @@ def _rms_rope(X, W, ROPE, ROWS, HEADS, SEQ, XB, XS, XH, RB, RS, RH, WH, EPS, RP:
         partner_weight = tl.load(W + partner, c < D, 0).to(tl.float32)[None, :]
     angle = batch[:, None] * RB + seq[:, None] * RS + head[:, None] * RH + pair[None, :] * RP
     mask = ok[:, None] & rotated[None, :]
+    if IDS is not None:
+        angle = indexed_rope.angle_offsets(IDS, seq, pair, mask, PAIRS)
     cos = tl.load(ROPE + angle, mask, 1.0).to(tl.float32)
     sin = tl.load(ROPE + angle + RC, mask, 0.0).to(tl.float32)
     first = leading[None, :]
@@ -96,9 +99,9 @@ def rms_rope_(x, weight, rope, eps, *, interleaved=False, rope_first=False, roun
     rotation of the first 2 * pairs channels (one table for all heads, or one per head), split halves or interleaved pairs (2p, 2p + 1: a
     complex table viewed as real), None for the norm alone; rope_first: the rotation before the norm (both in FP32, rounded once); round_norm False: norm and rotation rounded once."""
     batch, seq, heads, dim = x.shape
+    rope, offsets, pairs = indexed_rope.unpack(rope)
     rope_strides = (0, 0, 0, 0, 0) if rope is None else (0 if rope.shape[0] == 1 else rope.stride(0), rope.stride(1), rope.stride(2) if rope.shape[2] > 1 else 0,
                                                          rope.stride(3), rope.stride(4))
-    pairs = 0 if rope is None else rope.shape[-2]
     per_head = weight.dim() == 2
 
     def launch(xx, config):
@@ -106,7 +109,8 @@ def rms_rope_(x, weight, rope, eps, *, interleaved=False, rope_first=False, roun
         rows = xx.shape[0] * xx.shape[1] * heads
         _rms_rope[(triton.cdiv(rows, block),)](xx, weight, xx if rope is None else rope, rows, heads, xx.shape[1], *xx.stride()[:3], *rope_strides[:3],
                                                weight.stride(0) if per_head else 0, eps, *rope_strides[3:], dim, pairs, block,
-                                               interleaved, rope_first, per_head, triton.next_power_of_2(dim), round_norm, num_warps=warps, enable_fp_fusion=False)
+                                               interleaved, rope_first, per_head, triton.next_power_of_2(dim), round_norm, IDS=offsets,
+                                               num_warps=warps, enable_fp_fusion=False)
 
     def prepare_scratch():  # a copy of the first rows, in the head layout of x
         tokens = max(1, min(seq, _TUNE_ROWS // heads))
@@ -115,6 +119,8 @@ def rms_rope_(x, weight, rope, eps, *, interleaved=False, rope_first=False, roun
         return lambda config: launch(scratch, config)
 
     variant = ("|F" if rope_first else "") + ("|H" if per_head else "") + ("" if round_norm else "|R1")
+    if offsets is not None:
+        variant += "|indexed"
     # no head count in the identity: every Attention Head Split level (group size) reuses one launch configuration, compiling nothing
     config = _TUNER.config("rms_rope", f"{x.dtype}|d{dim}|p{pairs}|s{x.stride(2)}|I{int(interleaved)}{variant}", x.device, _ROPE_CONFIGS,
                            prepare_scratch, batch * seq * heads >= _TUNE_ROWS)
@@ -196,7 +202,8 @@ def _split_rope(X, C0, S0, C1, S1, C2, S2, N, TOKENS,
                 WIDTH, HALF: tl.constexpr, PAD,
                 AXES: tl.constexpr, G0, G1, G2, A0: tl.constexpr, A1: tl.constexpr, A2: tl.constexpr,
                 FREQ_WIDTH, BATCH_STRIDE, HEAD_START,
-                FP32: tl.constexpr, BLOCK: tl.constexpr, COUNTER=None, TOKEN0=0, STEP=0, HAS_COUNTER: tl.constexpr = False):
+                FP32: tl.constexpr, BLOCK: tl.constexpr, COUNTER=None, TOKEN0=0, STEP=0, HAS_COUNTER: tl.constexpr = False,
+                HEAD_STEP: tl.constexpr = 0):
     # X's tokens are the layout's tokens from TOKEN0 (+ counter * STEP: a CUDA graph loop's turn), the tables the layout's own
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     f = i % (WIDTH // 2)
@@ -206,7 +213,10 @@ def _split_rope(X, C0, S0, C1, S1, C2, S2, N, TOKENS,
     offset = batch * BATCH_STRIDE + token * WIDTH + head * HALF * 2 + local
     token = token + TOKEN0
     if HAS_COUNTER:
-        token = token + tl.load(COUNTER) * STEP
+        if HEAD_STEP:
+            HEAD_START = HEAD_START + tl.load(COUNTER) * HEAD_STEP
+        else:
+            token = token + tl.load(COUNTER) * STEP
     f = f + HEAD_START * HALF
     axis = (f - PAD) % AXES
     col = (f - PAD) // AXES
@@ -243,7 +253,7 @@ def _split_rope(X, C0, S0, C1, S1, C2, S2, N, TOKENS,
     tl.store(X + offset + HALF, libdevice.add_rn(b, libdevice.mul_rn(x0, s)), valid)
 
 
-def split_rope(x, cache, layout, head_start=0, dim_head=None, token0=0, counter=None, step=0):
+def split_rope(x, cache, layout, head_start=0, dim_head=None, token0=0, counter=None, step=0, head_step=0):
     """x's tokens: the layout's from token0 (+ counter * step, the counter on the device: a CUDA graph loop's turn), its whole tables."""
     cos, sin = layout.axis_cos, layout.axis_sin
     pointers = tuple(value for a in range(3) for value in (cos[min(a, len(cos)-1)], sin[min(a, len(sin)-1)]))
@@ -251,28 +261,29 @@ def split_rope(x, cache, layout, head_start=0, dim_head=None, token0=0, counter=
     return _split_rope[(triton.cdiv(size, 256),)](
         x, *pointers, size, x.shape[1], x.shape[2], (dim_head or x.shape[2] // cache.num_attention_heads) // 2,
         cache.pad_size, len(cos), *(layout.grid_sizes + (1,) * (3 - len(layout.grid_sizes))), *_axis_ids(cache.rope_axes), cos[0].shape[1],
-        x.stride(0), head_start, cache.use_fp32_freqs, 256, counter, token0, step, counter is not None, enable_fp_fusion=False)
+        x.stride(0), head_start, cache.use_fp32_freqs, 256, counter, token0, step, counter is not None, head_step, enable_fp_fusion=False)
 
 @triton.jit(do_not_specialize=['TOKENS', 'WIDTH', 'X_BATCH', 'X_TOKEN', 'S_BATCH', 'S_TOKEN'],
             do_not_specialize_on_alignment=['TOKENS', 'WIDTH', 'X_BATCH', 'X_TOKEN', 'S_BATCH', 'S_TOKEN'])
-def _mean_square_scale(X, SQUARES, WEIGHT, TOKENS, WIDTH, X_BATCH, X_TOKEN, S_BATCH, S_TOKEN, EPS, BLOCK: tl.constexpr):
-    # rows.mul_(squares.add(eps).rsqrt_()) then rows.mul_(weight): FP32 products, each rounded to the rows' dtype as PyTorch does
+def _mean_square_scale(X, SQUARES, WEIGHT, TOKENS, WIDTH, X_BATCH, X_TOKEN, S_BATCH, S_TOKEN, EPS, BLOCK: tl.constexpr, SINGLE_ROUND: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     batch, token = row // TOKENS, row % TOKENS
     column = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     valid = column < WIDTH
     inverse = libdevice.rsqrt(tl.load(SQUARES + batch * S_BATCH + token * S_TOKEN) + EPS)
     pointer = X + batch * X_BATCH + token * X_TOKEN + column
-    scaled = (tl.load(pointer, valid, 0).to(tl.float32) * inverse).to(X.dtype.element_ty).to(tl.float32)
+    scaled = tl.load(pointer, valid, 0).to(tl.float32) * inverse
+    if not SINGLE_ROUND:  # Two in-place multiplies round the intermediate. A fused RMSNorm rounds only at the store.
+        scaled = scaled.to(X.dtype.element_ty).to(tl.float32)
     tl.store(pointer, (scaled * tl.load(WEIGHT + column, valid, 0).to(tl.float32)).to(X.dtype.element_ty), valid)
 
 
-def mean_square_scale_(rows, squares, eps, weight):
+def mean_square_scale_(rows, squares, eps, weight, *, single_round=False):
     """rows (B, T, C, channels contiguous) scaled in place by rsqrt(squares + eps) (squares (B, T, 1) FP32), then by weight (C)."""
     block = min(1024, triton.next_power_of_2(rows.shape[2]))
     _mean_square_scale[(rows.shape[0] * rows.shape[1], triton.cdiv(rows.shape[2], block))](
         rows, squares, weight, rows.shape[1], rows.shape[2], rows.stride(0), rows.stride(1), squares.stride(0), squares.stride(1), eps, block,
-        enable_fp_fusion=False)
+        single_round, enable_fp_fusion=False)
     torch.autograd.graph.increment_version(rows)
     return rows
 
@@ -287,7 +298,7 @@ def _square_scale(X, N, INVERSE, BLOCK: tl.constexpr):
 def square_div_(x, count):
     """x (FP32, contiguous) = x.square_().div_(count) in place, with PyTorch's roundings: its division by a number multiplies by the
     FP32 reciprocal."""
-    inverse = float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(float(count), dtype=torch.float32))
+    inverse = 1.0 / count  # The host scalar is passed as FP32. No device tensor or scalar read during capture.
     _square_scale[(triton.cdiv(x.numel(), 1024),)](x, x.numel(), inverse, 1024, enable_fp_fusion=False)
     torch.autograd.graph.increment_version(x)
     return x
@@ -383,24 +394,26 @@ def rounded_rope_(out, source, rope, interleaved, bias=None, rms=None):
 
 
 @triton.jit(do_not_specialize=["ROWS", "XR", "OR"], do_not_specialize_on_alignment=["ROWS"])
-def _swiglu7(X, OUT, ROWS, XR, OR, HALF: tl.constexpr, BLOCK: tl.constexpr):
-    """ops.swiglu7 in one pass: gate (column 2i) clamped at 7, linear (2i + 1) to +-7 plus 1, gate * sigmoid(1.702 gate) * linear in
+def _swiglu7(X, OUT, ROWS, XR, OR, HALF: tl.constexpr, BLOCK: tl.constexpr, INTERLEAVED: tl.constexpr):
+    """ops.swiglu7 in one pass: gate clamped at 7, linear to +-7 plus 1, gate * sigmoid(1.702 gate) * linear in
     FP32 with the PyTorch ops' roundings (IEEE division and expf in the sigmoid, the products in its order), rounded once."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < HALF
-    gate = tl.minimum(tl.load(X + row * XR + 2 * cols, mask, 0).to(tl.float32), 7.0)
-    linear = tl.minimum(tl.maximum(tl.load(X + row * XR + 2 * cols + 1, mask, 0).to(tl.float32), -7.0), 7.0) + 1.0
+    gate_cols = 2 * cols if INTERLEAVED else cols
+    linear_cols = 2 * cols + 1 if INTERLEAVED else cols + HALF
+    gate = tl.minimum(tl.load(X + row * XR + gate_cols, mask, 0).to(tl.float32), 7.0)
+    linear = tl.minimum(tl.maximum(tl.load(X + row * XR + linear_cols, mask, 0).to(tl.float32), -7.0), 7.0) + 1.0
     scaled = gate * 1.702
     sigmoid = tl.div_rn(1.0, 1.0 + libdevice.exp(-scaled))
     tl.store(OUT + row * OR + cols, (sigmoid * gate * linear).to(OUT.dtype.element_ty), mask)
 
 
-def swiglu7(rows, out):
-    """rows [N, 2H] (16-bit, gate / linear interleaved) -> out [N, H]."""
+def swiglu7(rows, out, *, interleaved=True):
+    """rows [N, 2H] (16-bit, gate / linear interleaved or in halves) -> out [N, H]."""
     half = out.shape[1]
     block = min(1024, triton.next_power_of_2(half))
-    _swiglu7[(rows.shape[0], triton.cdiv(half, block))](rows, out, rows.shape[0], rows.stride(0), out.stride(0), half, block,
+    _swiglu7[(rows.shape[0], triton.cdiv(half, block))](rows, out, rows.shape[0], rows.stride(0), out.stride(0), half, block, interleaved,
                                                          num_warps=4, enable_fp_fusion=False)
     return out
 
@@ -491,3 +504,43 @@ def frame_transform_4x4_(x, matrices, frame_rows):
         x, matrices, count, x.stride(1), x.stride(2), *matrices.stride(), heads, groups, 128)
     torch.autograd.graph.increment_version(x)
     return x
+
+
+@triton.jit
+def _interleaved_grid_rope(X, A0, A1, A2, START, BATCH_STRIDE, TOKEN_STRIDE, HEAD_STRIDE,
+                           H: tl.constexpr, Y: tl.constexpr, W: tl.constexpr, D0: tl.constexpr, D1: tl.constexpr,
+                           D: tl.constexpr, FP32: tl.constexpr, BLOCK: tl.constexpr):
+    # One token, a tile of heads. Axes store adjacent (cos, sin) pairs and
+    # are shared by all heads, including when attention projects a head range.
+    pid = tl.program_id(0)
+    row = pid // tl.cdiv(H, BLOCK)
+    token = row + START
+    head = pid % tl.cdiv(H, BLOCK) * BLOCK + tl.arange(0, BLOCK)
+    col = tl.arange(0, D)
+    end = D0 + D1
+    f = tl.load(A0 + token // (Y * W) * D0 + col, col < D0, 0)
+    y = tl.load(A1 + (token // W % Y) * D1 + (col - D0), (col >= D0) & (col < end), 0)
+    x = tl.load(A2 + (token % W) * (D - end) + (col - end), col >= end, 0)
+    angles = tl.where(col < D0, f, tl.where(col < end, y, x))
+    c, s = tl.split(tl.reshape(angles.to(tl.float32), (D // 2, 2)))
+    base = X + tl.program_id(1).to(tl.int64) * BATCH_STRIDE + row.to(tl.int64) * TOKEN_STRIDE
+    ptr = base + head[:, None] * HEAD_STRIDE + col[None, :]
+    values = tl.load(ptr, head[:, None] < H, 0).to(tl.float32)
+    even, odd = tl.split(tl.reshape(values, (BLOCK, D // 2, 2)))
+    a = libdevice.mul_rn(even, c[None, :])
+    b = libdevice.mul_rn(odd, c[None, :])
+    if not FP32:  # in-place mul_ rounds before addcmul_ in the activation dtype
+        a = a.to(X.dtype.element_ty).to(tl.float32)
+        b = b.to(X.dtype.element_ty).to(tl.float32)
+    lo = libdevice.sub_rn(a, libdevice.mul_rn(odd, s[None, :]))
+    hi = libdevice.add_rn(b, libdevice.mul_rn(even, s[None, :]))
+    tl.store(ptr, tl.reshape(tl.join(lo, hi), (BLOCK, D)), head[:, None] < H)
+
+
+def interleaved_grid_rope_(x, axes, token_start):
+    batch, tokens, heads, dim = x.shape
+    block = min(8, triton.next_power_of_2(heads))
+    _interleaved_grid_rope[(tokens * triton.cdiv(heads, block), batch)](
+        x, *axes, token_start, *x.stride()[:3], heads, axes[1].size(0), axes[2].size(0),
+        2 * axes[0].size(1), 2 * axes[1].size(1), dim, axes[0].dtype == torch.float32,
+        block, num_warps=4, enable_fp_fusion=False)

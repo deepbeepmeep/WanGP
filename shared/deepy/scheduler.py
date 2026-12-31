@@ -31,6 +31,7 @@ from shared.utils.readable_paths import safe_name
 
 WORKSPACE_NAME = "Scheduled Jobs"
 WORKSPACE_ICON = "📰"
+WORKSPACE_FOLDER = Path(".scheduler") / "gallery"
 
 STATES = {"waiting": "Waiting", "running": "Running", "interrupted": "Interrupted", "published": "Published", "nothing_new": "Nothing New",
           "failed": "Failed", "timed_out": "Out of Time", "stopped": "Stopped", "skipped": "Skipped"}
@@ -83,8 +84,8 @@ class Jobs:
 
     def __init__(self, library: publications.Library):
         self.library = library
-        self.root = library.root.parent / ".scheduler"
-        self.gallery = self.root / "gallery"
+        self.gallery = library.root.parent / WORKSPACE_FOLDER
+        self.root = self.gallery.parent
 
     def folder(self, job_id: str) -> Path:
         return self.root / "jobs" / job_id

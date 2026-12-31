@@ -39,6 +39,7 @@ def get_1d_rotary_pos_embed_riflex(
     use_real=False,
     k: Optional[int] = None,
     L_test: Optional[int] = None,
+    compact: bool = False,
 ):
     """
     RIFLEx: Precompute the frequency tensor for complex exponentials (cis) with given dimensions.
@@ -76,6 +77,8 @@ def get_1d_rotary_pos_embed_riflex(
     # === Riflex modification end ===
     freqs = torch.outer(pos, freqs)  # type: ignore   # [S, D/2]
 
+    if compact:
+        return torch.stack((freqs.cos(), freqs.sin()), dim=-1)
     if use_real:
         freqs_cos = freqs.cos().repeat_interleave(2, dim=1)  # [S, D]
         freqs_sin = freqs.sin().repeat_interleave(2, dim=1)  # [S, D]
@@ -124,7 +127,7 @@ def _to_tuple(x, dim=2):
         raise ValueError(f"Expected length {dim} or int, but got {x}")
 
 
-def get_meshgrid_nd(start, *args, dim=2, dtype=None, device=None):
+def get_meshgrid_nd(start, *args, dim=2, dtype=None, device=None, axes_only=False):
     """
     Get n-D meshgrid with start, stop and num.
 
@@ -167,6 +170,8 @@ def get_meshgrid_nd(start, *args, dim=2, dtype=None, device=None):
         else:
             g = torch.linspace(a, b, n + 1, dtype=grid_dtype, device=device)[:n]
         axis_grid.append(g)
+    if axes_only:
+        return axis_grid
     grid = torch.meshgrid(*axis_grid, indexing="ij")  # dim x [W, H, D]
     grid = torch.stack(grid, dim=0)  # [dim, W, H, D]
 
@@ -277,12 +282,35 @@ def _apply_rope_inplace(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, u
     _apply_rope_inplace_inner(x, cos, sin)
     return x
 
+def _grid_rope_(x, axes, head_first, token_start):
+    """Regular Wan grid with three (positions, pairs, cos/sin) frequency tables."""
+    from shared.kernels import ops
+    tokens = x.transpose(1, 2) if head_first else x
+    if ops.compact_interleaved_rope_(tokens, axes, token_start):
+        return x
+    # Keep the original eager arithmetic on unsupported devices and layouts.
+    height, width = axes[1].size(0), axes[2].size(0)
+    index = torch.arange(token_start, token_start + tokens.size(1), device=x.device)
+    coords = (index // (height * width), index // width % height, index % width)
+    start = 0
+    for axis, pos in zip(axes, coords):
+        stop = start + 2 * axis.size(1)
+        axis = axis.to(device=x.device, dtype=torch.float32 if axis.dtype == torch.float32 else x.dtype)
+        cos, sin = axis.index_select(0, pos).repeat_interleave(2, dim=1).unbind(-1)
+        _apply_rope_inplace(tokens[..., start:stop], cos[None, :, None], sin[None, :, None], axis.dtype == torch.float32)
+        start = stop
+    return x
+
+
 def apply_rotary_emb_single( qklist,
-    freqs_cis: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    freqs_cis: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
     head_first: bool = False,
+    token_start: int = 0,
 ):
     xq = qklist[0]
     qklist.clear()
+    if isinstance(freqs_cis, tuple) and len(freqs_cis) == 3:
+        return _grid_rope_(xq, freqs_cis, head_first, token_start)
     cos, sin = reshape_for_broadcast(freqs_cis, xq, head_first)  # [S, D]
     use_fp32 = USE_FP32_ROPE_FREQS
     target_dtype = torch.float32 if use_fp32 else xq.dtype
@@ -295,7 +323,7 @@ def apply_rotary_emb_single( qklist,
 
 
 def apply_rotary_emb( qklist,
-    freqs_cis: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    freqs_cis: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
     head_first: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
@@ -319,6 +347,8 @@ def apply_rotary_emb( qklist,
     xq, xk = qklist
     qklist.clear()
     if isinstance(freqs_cis, tuple):
+        if len(freqs_cis) == 3:
+            return _grid_rope_(xq, freqs_cis, head_first, 0), _grid_rope_(xk, freqs_cis, head_first, 0)
         cos, sin = reshape_for_broadcast(freqs_cis, xq, head_first)  # [S, D]
         use_fp32 = USE_FP32_ROPE_FREQS
         target_dtype = torch.float32 if use_fp32 else xq.dtype
@@ -364,6 +394,7 @@ def get_nd_rotary_pos_embed(
     enable_riflex = False,
     rope_dim_list = [44, 42, 42],
     head_dim = 128,
+    compact=False,
     device,
 ):
     """
@@ -391,7 +422,7 @@ def get_nd_rotary_pos_embed(
     ), "sum(rope_dim_list) should equal to head_dim of attention layer"
 
     grid = get_meshgrid_nd(
-        start, *args, dim=len(rope_dim_list), dtype=_rope_freqs_dtype(), device=device
+        start, *args, dim=len(rope_dim_list), dtype=_rope_freqs_dtype(), device=device, axes_only=compact
     )  # [3, W, H, D] / [2, W, H]
 
     if isinstance(theta_rescale_factor, int) or isinstance(theta_rescale_factor, float):
@@ -413,25 +444,17 @@ def get_nd_rotary_pos_embed(
     # use 1/ndim of dimensions to encode grid_axis
     embs = []
     for i in range(len(rope_dim_list)):
-        # emb = get_1d_rotary_pos_embed(
-        #     rope_dim_list[i],
-        #     grid[i].reshape(-1),
-        #     theta,
-        #     use_real=use_real,
-        #     theta_rescale_factor=theta_rescale_factor[i],
-        #     interpolation_factor=interpolation_factor[i],
-        # )  # 2 x [WHD, rope_dim_list[i]]
-
-
-        # === RIFLEx modification start ===
-        # apply RIFLEx for time dimension
+        # RIFLEx affects the time axis only.
         if i == 0 and enable_riflex:
-            emb = get_1d_rotary_pos_embed_riflex(rope_dim_list[i], grid[i].reshape(-1), theta, use_real=True, k=k, L_test=L_test)
-        # === RIFLEx modification end ===
+            emb = get_1d_rotary_pos_embed_riflex(rope_dim_list[i], grid[i].reshape(-1), theta, use_real=True,
+                                                 k=k, L_test=L_test, compact=compact)
         else:
-            emb = get_1d_rotary_pos_embed(rope_dim_list[i], grid[i].reshape(-1), theta, use_real=True, theta_rescale_factor=theta_rescale_factor[i],interpolation_factor=interpolation_factor[i],)
+            emb = get_1d_rotary_pos_embed(rope_dim_list[i], grid[i].reshape(-1), theta, use_real=True, compact=compact,
+                                         theta_rescale_factor=theta_rescale_factor[i], interpolation_factor=interpolation_factor[i])
         embs.append(emb)
 
+    if compact:
+        return tuple(embs)
     if use_real:
         cos = torch.cat([emb[0] for emb in embs], dim=1)  # (WHD, D/2)
         sin = torch.cat([emb[1] for emb in embs], dim=1)  # (WHD, D/2)
@@ -448,6 +471,7 @@ def get_1d_rotary_pos_embed(
     use_real: bool = False,
     theta_rescale_factor: float = 1.0,
     interpolation_factor: float = 1.0,
+    compact: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """
     Precompute the frequency tensor for complex exponential (cis) with given dimensions.
@@ -481,6 +505,8 @@ def get_1d_rotary_pos_embed(
     )  # [D/2]
     # assert interpolation_factor == 1.0, f"interpolation_factor: {interpolation_factor}"
     freqs = torch.outer(pos * interpolation_factor, freqs)  # [S, D/2]
+    if compact:
+        return torch.stack((freqs.cos(), freqs.sin()), dim=-1)
     if use_real:
         freqs_cos = freqs.cos().repeat_interleave(2, dim=1)  # [S, D]
         freqs_sin = freqs.sin().repeat_interleave(2, dim=1)  # [S, D]
@@ -499,7 +525,7 @@ def apply_rotary_source_id(freqs, source_id, head_dim=128):
     source_cos, source_sin = get_1d_rotary_pos_embed(head_dim, source_pos, use_real=True)
     return cos * source_cos - sin * source_sin, sin * source_cos + cos * source_sin
 
-def get_rotary_pos_embed(latents_size, enable_RIFLEx = False, *, device):
+def get_rotary_pos_embed(latents_size, enable_RIFLEx = False, *, device, compact=False):
     target_ndim = 3
     ndim = 5 - 2
 
@@ -524,13 +550,13 @@ def get_rotary_pos_embed(latents_size, enable_RIFLEx = False, *, device):
 
     if len(rope_sizes) != target_ndim:
         rope_sizes = [1] * (target_ndim - len(rope_sizes)) + rope_sizes  # time axis
-    freqs_cos, freqs_sin = get_nd_rotary_pos_embed(
+    return get_nd_rotary_pos_embed(
         rope_sizes,
         theta=10000,
         use_real=True,
         theta_rescale_factor=1,
         L_test = latents_size[0],
         enable_riflex = enable_RIFLEx,
+        compact=compact,
         device=device,
     )
-    return (freqs_cos, freqs_sin)

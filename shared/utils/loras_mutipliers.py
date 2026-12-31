@@ -140,7 +140,8 @@ def update_loras_slists(trans, slists_dict, num_inference_steps, phase_switch_st
     sz = len(slists_dict["phase1"])
     slists = [ expand_slist(slists_dict, i, num_inference_steps, phase_switch_step, phase_switch_step2 ) for i in range(sz)  ]
     nos = [str(l) for l in range(sz)]
-    offload.activate_loras(trans, nos, slists ) 
+    offload.activate_loras(trans, nos, slists)
+    return slists
 
 
 

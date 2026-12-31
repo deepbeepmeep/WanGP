@@ -250,6 +250,11 @@ def generate_cinematic_prompt(
     captions: its instructions, given each request, the answer's token budget and the reading resolution."""
     prompts = [prompt] if isinstance(prompt, str) else prompt
     check_cancelled()
+    from .templates import world_descriptions
+    has_images = images is not None or image_contexts is not None
+    prompt_enhancer_instructions, prompts, restore = world_descriptions(prompt_enhancer_instructions, prompts, has_images)
+    if restore and not has_images and not any(prompts):
+        return restore(prompts)
 
     if images is None and image_contexts is None:
         if prompt_enhancer_instructions is None:
@@ -302,7 +307,7 @@ def generate_cinematic_prompt(
             vision=vision,
         )
 
-    return prompts
+    return restore(prompts) if restore else prompts
 
 
 def _get_first_frames_from_conditioning_item(conditioning_item) -> List[Image.Image]:

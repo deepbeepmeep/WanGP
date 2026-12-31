@@ -1,0 +1,18 @@
+{
+    "model": {
+        "name": "Mundus Progressive – Explore and Extend",
+        "architecture": "mundus_progressive",
+        "description": "Walk through a Mundus PLY while OneReward fills new views and MoGe-3 adds hidden surfaces. Local evaluation only.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/mundus_onereward_fill_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/mundus_onereward_fill_int8_convrot.safetensors"
+        ],
+        "URLs2": "mundus_fast"
+    },
+    "prompt": "",
+    "video_prompt_type": "",
+    "model_mode": "live",
+    "num_inference_steps": 8,
+    "batch_size": 1
+}

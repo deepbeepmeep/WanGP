@@ -6,7 +6,7 @@ matters most to the many small kernels of a decoding pass (a hyper-connection re
 bit-identical.
 
 Rules of a PDL kernel: nothing before `wait` reads a tensor another kernel of the pass writes (weights only: never data-dependent rows such as routed experts, nor
-caches), nothing before `wait` writes. Launch it with `launch_pdl=pdl.enabled(device)` and pass the same flag as its PDL constexpr. A kernel without these calls stays
+caches), nothing before `wait` writes. Launch it with `**pdl.launch(device)` to set the kernel constexpr and launcher options together. A kernel without these calls stays
 correct before or after a PDL kernel. Debug comparison: WGP_LLM_DISABLE=pdl (with the LM features' other switches)."""
 import os
 
@@ -64,3 +64,8 @@ def enabled(device):
         disabled = "pdl" in {name.strip() for name in os.environ.get("WGP_LLM_DISABLE", "").lower().split(",")}
         flag = _flags[index] = bool(_SUPPORTED and not disabled and torch.version.hip is None and torch.cuda.get_device_capability(index)[0] >= 9)
     return flag and (_rows is None or _rows <= MAX_ROWS)
+
+
+def launch(device):
+    """Older Triton launchers reject the launch_pdl keyword even when its value is False."""
+    return {"PDL": True, "launch_pdl": True} if enabled(device) else {"PDL": False}

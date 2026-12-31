@@ -11,7 +11,7 @@ from .adaln import AdaLayerNormSingle, adaln_embedding_coefficient
 from .attention import AttentionCallable, AttentionFunction
 from .modality import Modality
 from .rope import LTXRopeType
-from .transformer import BasicAVTransformerBlock, TransformerConfig
+from .transformer import AVTransformerBlockWithoutPromptAdaLN, BasicAVTransformerBlock, TransformerConfig
 from shared import attention_kit
 from shared.kernels import ops as kernels
 from .transformer_args import (
@@ -364,9 +364,10 @@ class LTXModel(torch.nn.Module):
             if self.model_type.is_audio_enabled()
             else None
         )
+        block_type = BasicAVTransformerBlock if self.cross_attention_adaln else AVTransformerBlockWithoutPromptAdaLN
         self.transformer_blocks = torch.nn.ModuleList(
             [
-                BasicAVTransformerBlock(
+                block_type(
                     idx=idx,
                     video=video_config,
                     audio=audio_config,
@@ -394,8 +395,10 @@ class LTXModel(torch.nn.Module):
         if video is None:
             return contextlib.nullcontext()
         attn, x = self.transformer_blocks[0].attn1, video.x
+        graph_heads = (video.self_attention_mask is None and video.ref_context is None and video.nag is None
+                       and video.timesteps.shape[1] < x.shape[1] and attn.supports_head_loop(x, video.positional_embeddings))
         return attention_kit.plan_extreme(attn, x.device, x.dtype, x.shape[0] * x.shape[1], x.shape[-1], attn.heads, attn.heads, attn.dim_head,
-                                          (attn.to_q, attn.to_k, attn.to_v), attn.to_out[0])
+                                          (attn.to_q, attn.to_k, attn.to_v), attn.to_out[0], graph_heads=graph_heads, split_short_wave=False)
 
     def _process_transformer_blocks(
         self,
@@ -490,8 +493,7 @@ class LTXModel(torch.nn.Module):
         Returns:
             Processed output tensors
         """
-        with cuda_graphs.scope():  # with CUDA graphs, the preparation and the head run in the graph pool's idle memory (cuda_graphs.pooled)
-            return self._forward(video, audio, perturbations)
+        return self._forward(video, audio, perturbations)
 
     def _forward(self, video, audio, perturbations):
         if not self.model_type.is_video_enabled() and video is not None:
@@ -540,7 +542,7 @@ class LTXModel(torch.nn.Module):
                 return [None] * len(video_out_list), [None] * len(audio_out_list)
 
             vx_list = [
-                cuda_graphs.pooled(
+                attention_kit.pooled_stage(
                     self, self._process_output, self.scale_shift_table, self.norm_out, self.proj_out, v_out.x, v_out.embedded_timestep
                 )
                 if v_out is not None
@@ -548,7 +550,7 @@ class LTXModel(torch.nn.Module):
                 for v_out in video_out_list
             ]
             ax_list = [
-                cuda_graphs.pooled(
+                attention_kit.pooled_stage(
                     self,
                     self._process_output,
                     self.audio_scale_shift_table,
@@ -579,14 +581,14 @@ class LTXModel(torch.nn.Module):
             return None, None
 
         vx = (
-            cuda_graphs.pooled(
+            attention_kit.pooled_stage(
                 self, self._process_output, self.scale_shift_table, self.norm_out, self.proj_out, video_out.x, video_out.embedded_timestep
             )
             if video_out is not None
             else None
         )
         ax = (
-            cuda_graphs.pooled(
+            attention_kit.pooled_stage(
                 self,
                 self._process_output,
                 self.audio_scale_shift_table,
@@ -708,6 +710,6 @@ class X0Model(torch.nn.Module):
         if audio_timesteps is not None and audio_timesteps.ndim == 2:
             audio_timesteps = audio_timesteps.unsqueeze(-1)
 
-        denoised_video = to_denoised(video.latent, vx, video_timesteps) if vx is not None else None
+        denoised_video = attention_kit.pooled_update(self.velocity_model, to_denoised, video.latent, vx, video_timesteps) if vx is not None else None
         denoised_audio = to_denoised(audio.latent, ax, audio_timesteps) if ax is not None else None
         return denoised_video, denoised_audio

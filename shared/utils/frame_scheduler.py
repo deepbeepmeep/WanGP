@@ -48,6 +48,10 @@ def fit_video_length(frame_count: int, minimum: int, step: int, offset: int = 1)
     return fit(frame_count, minimum, step, offset)
 
 
+def frames_from_seconds(seconds: float, fps: float, model_def: dict) -> int:
+    return fit_video_length(round(seconds * fps), model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4), model_def.get("frames_offset", 1))
+
+
 def normalize_output_frame_count(frame_count: int, minimum: int, step: int, offset: int = 1) -> int:
     frame_count = max(minimum, frame_count)
     step = max(1, step)

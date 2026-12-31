@@ -114,6 +114,7 @@ class WanAny2V:
         self.param_dtype = config.param_dtype
         self.model_def = model_def
         self.pool_graph_stages = base_model_type in ("ti2v_2_2", "t2v_2_2", "i2v_2_2")
+        self.compact_rope = base_model_type in ("ti2v_2_2", "t2v_2_2", "i2v_2_2")
         self.model2 = None
         self.transformer_switch = model_def.get("URLs2", None) is not None
         self.is_mocha = model_def.get("mocha_mode", False)
@@ -598,6 +599,7 @@ class WanAny2V:
         if bernini:
             any_guidance_at_all = any_guidance_at_all or "I" in video_prompt_type and bernini_omega_i != 1 or "V" in video_prompt_type and "I" in video_prompt_type and bernini_omega_v != 1
         context_null = context = None
+        text_lengths = {}
         if input_video is not None: height, width = input_video.shape[-2:]
 
         if shotplan:
@@ -625,13 +627,21 @@ class WanAny2V:
                 prompts.append(alt_prompt.strip() or model_def["animate2_ref_prompt"])
             contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device, parallel=True))
             context = next(contexts).to(self.dtype)
+            positive_tokens = context.size(0)
             context = torch.cat([context, context.new_zeros(text_len -context.size(0), context.size(1)) ]).unsqueeze(0)
             if NAG_scale > 1 or any_guidance_at_all:      
                 context_null = next(contexts).to(self.dtype)
+                negative_tokens = context_null.size(0)
                 context_null = torch.cat([context_null, context_null.new_zeros(text_len -context_null.size(0), context_null.size(1)) ]).unsqueeze(0)
             if animate2:
                 animate2_ref_context = next(contexts).to(self.dtype)
                 animate2_ref_context = torch.cat([animate2_ref_context, animate2_ref_context.new_zeros(text_len - animate2_ref_context.size(0), animate2_ref_context.size(1))]).unsqueeze(0)
+            # Keep the physical context and its projected padding. Only the original
+            # text rows determine the boundary, including when CFG swaps branches.
+            if NAG_scale <= 1:
+                text_lengths[context] = torch.tensor([positive_tokens], dtype=torch.int32, device=context.device)
+                if context_null is not None:
+                    text_lengths[context_null] = torch.tensor([negative_tokens], dtype=torch.int32, device=context_null.device)
             del contexts
 
         if set_progress_status is not None:
@@ -1261,7 +1271,12 @@ class WanAny2V:
             shape[extended_input_dim-2] *= 2
             freqs = get_rotary_pos_embed(shape, enable_RIFLEx= False, device=self.device) 
         else:
-            freqs = get_rotary_pos_embed( (target_shape[1]+ inner_latent_frames ,) + target_shape[2:] , enable_RIFLEx= enable_RIFLEx, device=self.device) 
+            # Only a regular Cartesian grid can be addressed directly by axis.
+            # Windowing and conditioning paths that edit token order keep explicit rows.
+            compact = (self.compact_rope and post_freqs is None and not sub_parallel_window_size
+                       and not (bernini or shotplan or standin or lynx))
+            freqs = get_rotary_pos_embed((target_shape[1] + inner_latent_frames,) + target_shape[2:],
+                                         enable_RIFLEx=enable_RIFLEx, device=self.device, compact=compact)
 
         if post_freqs is not None:
             freqs = ( torch.cat([freqs[0], post_freqs[0]]), torch.cat([freqs[1], post_freqs[1]]) )
@@ -1693,6 +1708,8 @@ class WanAny2V:
                         "context": [context, context_null]
                     }
 
+                if text_lengths:
+                    gen_args["context_lengths"] = [text_lengths.get(c) for c in gen_args["context"]]
                 latent_model_input = None
                 # Boost only while it saves time with this model's residency (transfers not hidden behind a prediction's compute): else the
                 # predictions run one after the other, without holding all their activations at once

@@ -8,6 +8,7 @@ Events, counted per model and cause since the last report:
 - capture: a graph captured for a module that already had one, with the part of its key that changed (weights moved, a new shape);
 - graphs dropped: the graphs of a model that could not be kept when it unloaded, and why (a caller still holding one of their buffers);
 - side pool kept: static buffers made after the first captures that stayed in VRAM while the graphs are suspended, and why.
+- graph buffers: a warmup output moved into an existing destination, or a finished streamed block still present at pool restoration.
 graph_summary() returns counts and reasons by model and block type. report() writes them and resets the interval.
 report() adds the VRAM: allocated now against the level when diagnostics started, and the static buffers of suspended graphs still in VRAM,
 and the CPU time of PyTorch's CPU thread pool, with what woke it under MMGP_CPU_OPS=1 (cpu_threads)."""
@@ -45,6 +46,73 @@ def note(model, kind, detail=""):
 
 # Per-report totals. Keep only strings and integers, never graph keys, bound methods or tensors.
 _releases = []
+_graph_buffers = []
+
+
+def graph_memory(graphs):
+    """Host counters only. Never reset a peak or retain a manager, tensor or frame."""
+    from . import allocator
+    stats = allocator.stats()
+    manager = graphs.manager() if graphs.manager is not None else None
+    resident = frozenset(manager.preloaded_blocks_per_model.get(graphs.name, ())) if manager is not None else frozenset()
+    return stats, resident
+
+
+def streamed_weight_pointer(manager, model, block):
+    # Plain weights and biases are views into the transferred block. Avoid inspecting a quantized tensor's private layout.
+    import torch
+    largest, pointer = 0, None
+    for parent, key, *_ in manager.blocks_of_modules.get(model + "/" + block, ()):
+        tensor = parent._parameters.get(key, parent._buffers.get(key))
+        if type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.is_cuda and tensor.layout == torch.strided:
+            storage = tensor.untyped_storage()
+            if storage.nbytes() > largest:
+                largest, pointer = storage.nbytes(), storage.data_ptr()
+    return pointer
+
+
+def graph_buffer(graphs, reason, before, pointer=None):
+    """Read the origin while the warmup allocation still exists, before _move releases it."""
+    from .allocator import debug
+    site = debug.allocation_sites({pointer}, stacks=True).get(pointer, {}) if pointer else {}
+    stack = site.get("stack")
+    if not stack:
+        import traceback
+        stack = [f"{frame.filename}:{frame.lineno} in {frame.name}" for frame in reversed(traceback.extract_stack(limit=16)[:-1])]
+    _graph_buffers.append(dict(graph=id(graphs), model=graphs.name, reason=reason, before=before, after=graph_memory(graphs),
+                               origin="Allocation" if site.get("stack") else "Detection", stack=stack))
+
+
+def finish_graph_buffers(manager, unloaded):
+    # A later weight transfer or the graph's consumer can reach a higher peak than the warmup itself.
+    for event in _graph_buffers:
+        if "end" not in event and event["model"] in unloaded:
+            graphs = manager.cuda_graphs.get(event["model"])
+            if id(graphs) == event["graph"]:
+                event["end"] = graph_memory(graphs)
+
+
+def _graph_buffer_report():
+    if not _graph_buffers:
+        return []
+    lines = ["## CUDA graph buffer warnings", ""]
+    for event in _graph_buffers:
+        before, initial = event["before"]
+        after, resident = event["after"]
+        end, final = event.get("end", event["after"])
+        lines += [f"- {event['model']} / {event['reason']}"]
+        for key, title in (("graph_pools", "Graph pools"), ("reserved", "Reserved VRAM")):
+            lines.append(f"  - {title} {before[key] / MiB:,.1f} -> {after[key] / MiB:,.1f} MiB ({(after[key] - before[key]) / MiB:+,.1f} MiB)")
+        peak = max(stats["peak_reserved"] for stats in (before, after, end))
+        lines.append(f"  - Highest observed reserved peak {peak / MiB:,.1f} MiB. Allocator recoveries since start of event {end['recoveries'] - before['recoveries']}.")
+        lines.append(f"  - Preloaded blocks before and after {len(initial)} -> {len(resident)}" + (f" -> {len(final)} at unload" if "end" in event else ""))
+        for label, blocks in (("Lost", initial - final), ("Added", final - initial)):
+            if blocks:
+                lines.append(f"    - {label} {', '.join(sorted(blocks)[:8])}" + (" ..." if len(blocks) > 8 else ""))
+        lines.append(f"  - {event['origin']} stack, innermost first")
+        lines.extend(f"    - {frame}" for frame in event["stack"])
+    _graph_buffers.clear()
+    return lines + [""]
 
 
 def collect_release(model, point):
@@ -370,6 +438,7 @@ def report(label="", *, vram_report=None):
             details, alerts = describe(idle_graphs)
             lines += details or ["No qualifying eager overlap at the recorded CUDA graph memory peaks.", ""]
             flags += alerts
+    lines += _graph_buffer_report()
     by_model = collections.defaultdict(lambda: collections.defaultdict(list))
     for (model, kind, detail), count in _events.items():
         by_model[model][kind].append((count, detail))

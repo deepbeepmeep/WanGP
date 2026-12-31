@@ -16,6 +16,8 @@ from functools import lru_cache
 
 import torch
 
+from . import graph_arguments
+
 _KERNEL, _MEMCPY, _MEMSET, _HOST, _CHILD, _EMPTY, _WAIT, _RECORD, _SIGNAL, _SEMA_WAIT, _ALLOC, _FREE, _BATCH, _CONDITIONAL = range(14)
 _SAFE = {_HOST, _EMPTY, _WAIT, _RECORD, _SIGNAL, _SEMA_WAIT, _ALLOC, _FREE}  # nodes holding no device address of a tensor they read
 _DEVICE, _UNIFIED = 2, 4  # CUmemorytype of a device address in a copy
@@ -127,6 +129,13 @@ def _function(lib, params):
     return function.value if params.kern and not lib.cuKernelGetFunction(ctypes.byref(function), params.kern) else None
 
 
+def _kernel_name(lib, function):
+    name = ctypes.c_char_p()
+    if hasattr(lib, "cuFuncGetName") and not lib.cuFuncGetName(ctypes.byref(name), ctypes.c_void_p(function)):
+        return name.value or b""
+    return b""
+
+
 def _kernel_patch(lib, node, remap):
     """The new parameters of a kernel node ((params, buffers kept alive), or () when none moved), None when they cannot be read."""
     params = _KernelParams()
@@ -135,23 +144,30 @@ def _kernel_patch(lib, node, remap):
     function = _function(lib, params)
     if function is None or not params.kernelParams:  # (the extra form: a packed buffer whose layout is not known)
         return None
-    values, changed, index = [], 0, 0
+    values, changed, index, name = [], 0, 0, None
     offset, size = ctypes.c_size_t(), ctypes.c_size_t()
-    while lib.cuFuncGetParamInfo(function, index, ctypes.byref(offset), ctypes.byref(size)) == 0:
-        raw = bytearray(ctypes.string_at(params.kernelParams[index], size.value))
+    while True:
+        status = lib.cuFuncGetParamInfo(function, index, ctypes.byref(offset), ctypes.byref(size))
+        if status == 1:  # CUDA_ERROR_INVALID_VALUE at the end of the parameter list
+            break
+        if status or not size.value or not params.kernelParams[index]:
+            return None
+        raw = ctypes.string_at(params.kernelParams[index], size.value)
+        updated = bytearray(raw)
         for word in range(0, len(raw) - 7, 8):
             value = int.from_bytes(raw[word:word + 8], "little")
             new = remap(value)
             if new is not None:
-                # The driver gives the size of a struct but not its field types. Two adjacent uint32 sizes or
-                # offsets can look exactly like a pointer, e.g. torch.cat's (0, 128) and a weight at 0x8000000000.
-                # Decline the entire relocation for ambiguous pairs of small integers. Even a real pointer
-                # here is safe to reject: the block captures once at the new placement. Never skip just a word.
-                if len(raw) > 8 and value >> 32 < 1 << 24 and (value & 0xffffffff) < 1 << 24:
+                if name is None:
+                    name = _kernel_name(lib, function)
+                kind = graph_arguments.classify(name, index, raw, word, value)
+                if kind == graph_arguments.AMBIGUOUS:
                     return None
-                raw[word:word + 8] = new.to_bytes(8, "little")
+                if kind == graph_arguments.SCALAR:
+                    continue
+                updated[word:word + 8] = new.to_bytes(8, "little")
                 changed += 1
-        values.append(bytes(raw))
+        values.append(bytes(updated))
         index += 1
     if not changed:
         return ()
@@ -247,13 +263,16 @@ def _native_library():
 def _native():
     """Optional native graph walker. The entry points match Driver in allocator/graph_relocate.cpp."""
     try:
-        scan = _native_library().mmgp_relocate_clone_v1
+        # Older helpers do not know every kind of rule: they would keep or move words that must decline.
+        scan = _native_library().mmgp_relocate_clone_v3
         scan.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
         lib = _driver()
         names = ("cuGraphGetNodes", "cuGraphNodeGetType", "cuGraphKernelNodeGetParams_v2", "cuGraphKernelNodeSetParams_v2",
                  "cuKernelGetFunction", "cuFuncGetParamInfo", "cuGraphMemsetNodeGetParams", "cuGraphMemsetNodeSetParams",
                  "cuGraphMemcpyNodeGetParams", "cuGraphMemcpyNodeSetParams", "cuGraphNodeGetParams")
-        table = (ctypes.c_void_p * len(names))(*(ctypes.cast(getattr(lib, name), ctypes.c_void_p).value for name in names))
+        entries = [ctypes.cast(getattr(lib, name), ctypes.c_void_p).value for name in names]
+        entries.extend((ctypes.cast(getattr(lib, "cuFuncGetName", None), ctypes.c_void_p).value, ctypes.addressof(graph_arguments.RULES)))
+        table = (ctypes.c_void_p * len(entries))(*entries)
     except (OSError, AttributeError):
         return None
     return scan, table
@@ -268,18 +287,15 @@ def _patch_api():
     try:
         lib = _native_library()
         setter = _driver().cuGraphExecKernelNodeSetParams_v2
-        make = getattr(lib, "mmgp_patch_plan_v2", None)
-        conditional = make is not None
-        if not conditional:  # an older library still supports flat recordings
-            make = lib.mmgp_patch_plan_v1
-        make.argtypes = (p, p, p, p, ctypes.c_size_t, p, ctypes.POINTER(p)) + ((ctypes.POINTER(ctypes.c_int),) if conditional else ())
+        make = lib.mmgp_patch_plan_v4
+        make.argtypes = (p, p, p, p, ctypes.c_size_t, p, ctypes.POINTER(p), ctypes.POINTER(ctypes.c_int))
         apply = lib.mmgp_patch_exec_v1
         apply.argtypes = (p, p, p)
         destroy = lib.mmgp_patch_destroy_v1
         destroy.argtypes, destroy.restype = (p,), None
     except (OSError, AttributeError):
         return None
-    return native[1], setter, make, apply, destroy, conditional
+    return native[1], setter, make, apply, destroy, True
 
 
 class PatchPlan:

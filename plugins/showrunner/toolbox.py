@@ -1261,7 +1261,7 @@ class ShowrunnerToolbox:
             if isinstance(value, str) and value.startswith("@"):
                 return str(ctx.resolve(value))
             return [real(item) for item in value] if isinstance(value, list) else value
-        return {key: real(value) for key, value in settings.items()}
+        return {key: real(value) if key in MEDIA_SETTINGS else value for key, value in settings.items()}
 
     def record_take(self, ctx, production: str, shot: str, media: str | None = None, note: str = "", card: dict[str, Any] | None = None) -> dict[str, Any]:
         """Record a media file (media id or path) as a new take of a shot, or a full-frame text card drawn for it:

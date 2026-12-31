@@ -26,6 +26,7 @@ from .flux2_adapter import (
     batched_prc_img, 
     batched_prc_txt,
     encode_image_refs,
+    reference_tiling,
     )
 
 from PIL import Image
@@ -373,15 +374,15 @@ class model_factory:
                     txt_embeds, txt_ids = txt_embeds.expand(batch_size, -1, -1), txt_ids.expand(batch_size, -1, -1)
                     inp.update({ "neg_txt": txt_embeds.to(device), "neg_txt_ids": txt_ids.to(device), "neg_vec": vec })
 
-                ref_tile = tile_size if mossfet else None
-                if input_masks is not None:
-                    inp.update( build_mask(width, height, convert_tensor_to_image(input_masks, mask_levels= True), device))
-                    inp["original_image_latents"], _ = encode_image_refs(self.vae, [input_ref_images[0].resize((width, height), resample=Image.Resampling.LANCZOS)], tile_size=ref_tile)
+                with reference_tiling(tile_size if mossfet else None):
+                    if input_masks is not None:
+                        inp.update(build_mask(width, height, convert_tensor_to_image(input_masks, mask_levels=True), device))
+                        inp["original_image_latents"], _ = encode_image_refs(self.vae, [input_ref_images[0].resize((width, height), resample=Image.Resampling.LANCZOS)])
 
-                if input_ref_images is not None and len(input_ref_images):
-                    cond_latents, cond_ids = encode_image_refs(self.vae, input_ref_images, tile_size=ref_tile)
-                    cond_latents, cond_ids = cond_latents.expand(batch_size, -1, -1), cond_ids.expand(batch_size, -1, -1)
-                    inp.update({"img_cond_seq": cond_latents, "img_cond_seq_ids": cond_ids})
+                    if input_ref_images is not None and len(input_ref_images):
+                        cond_latents, cond_ids = encode_image_refs(self.vae, input_ref_images)
+                        cond_latents, cond_ids = cond_latents.expand(batch_size, -1, -1), cond_ids.expand(batch_size, -1, -1)
+                        inp.update({"img_cond_seq": cond_latents, "img_cond_seq_ids": cond_ids})
 
                 noise_patch_size = 2
                 if self.is_piflux2:

@@ -68,6 +68,7 @@
         : {...data, type: 'status', data: data.description};
     }
     generationProgress = data;
+    WAC.sessionBrowser?.busy(data);
     const sessionStatus = WAC.effectiveStatus(WAC.state.status);
     const loading = sessionStatus?.kind === 'session_loading' && currentTab !== 'chat';
     if (loading) {
@@ -375,6 +376,7 @@
     if (currentTab === 'settings') loadSettings();
   }
   function sessions(state) {
+    WAC.sessionBrowser?.catalog(state);
     WAC.multiSessionEnabled = state.multi_session;
     WAC.activeSessionId = state.active_session_id;
     activeSessionTitle = state.active_session_title;
@@ -478,8 +480,9 @@
     window.addEventListener('resize', () => resizeRequest(viewportScrollState));
     const composer = $('#assistant_chat_controls');
     WAC.mountChatUpload(api, notice, gallery);
+    window.mountSessionBrowser(transport, snapshot, workspaces);
     // Preserve input focus without cancelling WebKit's synthesized touch click.
-    composer.addEventListener('mousedown', event => { if (event.button === 0 && event.target.closest('button')) event.preventDefault(); });
+    composer.addEventListener('mousedown', event => { if (event.button === 0 && event.target.closest('button, .chat__pending-upload-link')) event.preventDefault(); });
     const statusNode = WAC.statusNode();
     const composerObserver = new ResizeObserver(() => {
       if (!composer.offsetHeight) return;
@@ -531,7 +534,16 @@
     });
     document.querySelectorAll('[data-tab]').forEach(button => button.onclick = () => tab(button.dataset.tab));
     $('#assistant_chat_reset_button').onclick = () => control('reset');
-    $('#saved-session').onchange = () => control('resume', {id: $('#saved-session').value});
+    $('#saved-session').onchange = event => {
+      const picker = event.currentTarget, id = picker.value;
+      if (!id || id === WAC.activeSessionId) return;
+      const title = picker.selectedOptions[0].textContent;
+      picker.value = WAC.activeSessionId;
+      const resume = () => {
+        if (!picker.disabled && [...picker.options].some(option => option.value === id)) control('resume', {id});
+      };
+      if (generationProgress || WAC.isAssistantBusy() || !WAC.confirmResumeSession(title, resume)) resume();
+    };
     const openSessionDialog = action => {
       const dialog = $('#rename-session-dialog');
       const deleting = action === 'delete';

@@ -1,0 +1,28 @@
+{
+    "model": {
+        "name": "Vidu S3 Avatar Mini 14B PDD",
+        "architecture": "vidu_s3_avatar_mini",
+        "description": "Animate a portrait from a voice recording, song or live microphone. PDD speeds up longer clips after the opening half-second. Fast gestures and fine details can differ from standard Avatar Mini.",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_int8_convrot.safetensors"
+        ],
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_int8_convrot.safetensors"
+        ],
+        "group": "vidu_s3",
+        "avatar_options": {
+            "pdd": true,
+            "step_adapter": "vidu_s3_avatar_mini_steps_dbm_pdd_v5_w4a8.safetensors"
+        }
+    },
+    "prompt": "She looks warmly into the camera, smiles and talks with lively expressions, with small natural hand gestures in front of her chest.",
+    "image_prompt_type": "S",
+    "audio_prompt_type": "A",
+    "video_length": 361,
+    "resolution": "1088x1920",
+    "num_inference_steps": 2,
+    "guidance_scale": 1,
+    "multi_prompts_gen_type": "FG"
+}

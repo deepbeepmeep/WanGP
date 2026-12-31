@@ -8,7 +8,7 @@ import torch
 from torch._subclasses.fake_tensor import is_fake
 from torch.utils import _pytree as pytree
 
-from shared.kernels import fp8_backend, fp8_rows
+from shared.kernels import chunk_rows, fp8_backend, fp8_rows
 
 from optimum.quanto import QModuleMixin
 from optimum.quanto.tensor.qtensor import QTensor
@@ -20,6 +20,29 @@ HANDLER_PRIORITY = 10
 
 _SCALED_FP8_E4M3_QTYPE_NAME = "scaled_float8_e4m3fn"
 _SCALED_FP8_E5M2_QTYPE_NAME = "scaled_float8_e5m2"
+_PARTITION_QTYPES = (_SCALED_FP8_E4M3_QTYPE_NAME, "qfloat8_e4m3fn")
+
+
+def _mlp_identity(x, fc1, fc2):
+    """Only direct scalar CUDA FP8 linears with the Fast precision policy may change activation groups."""
+    from shared.kernels import kernel_policy
+    if not kernel_policy.allow_approximate() or torch.is_grad_enabled():
+        return None
+    kinds = []
+    for layer in (fc1, fc2):
+        name = getattr(getattr(layer, "weight_qtype", None), "name", None)
+        if name not in _PARTITION_QTYPES or fp8_backend._FP8_ROW_PROJECTION.key(layer)[1] != "cuda":
+            return None
+        if layer.qweight._scale.numel() != 1 or getattr(layer, "activation_qtype", None) is not None:
+            return None
+        kinds.append((name, layer.bias is not None))
+    mx = fp8_backend._mx_backend(x.device.index)
+    if mx is not None:
+        return f"{kinds}|{mx._RUNTIME}|mx{mx._TUNER.version}"
+    return None
+
+
+chunk_rows.register_partition_provider(_PARTITION_QTYPES, _mlp_identity)
 
 
 def _register_fp8_qtype(name, dtype):
@@ -164,6 +187,42 @@ def _scaled_mm_weight_scale(scale, weight):
     return None, None
 
 
+def head_loop_unit(module, key):
+    weight, bias = module.qweight, module.bias
+    data, scale = weight._data, weight._scale
+    if (key[1] not in ("cuda", "triton") or not data.is_cuda or data.shape[0] % 128
+            or not data.is_contiguous() or data.data_ptr() % 16 or not scale.is_contiguous() or scale.device != data.device
+            or bias is not None and (not bias.is_contiguous() or bias.device != data.device or bias.data_ptr() % 16)):
+        return 0
+    return 128  # Also preserves MXFP8 eligibility and bias alignment on every turn.
+
+
+def loop_projection(module, key, project_rows):
+    """Stage only this turn's packed output channels. Keep the original activation, including its MX scale tiles."""
+    from shared.kernels.row_loop_triton import copy_rows_at
+    unit = head_loop_unit(module, key)
+    if not unit:
+        return None
+    weight, bias = module.qweight, module.bias
+    scale = weight._scale
+
+    def stage(counter, width):
+        data = copy_rows_at(weight._data, counter, 0, width, width)
+        scales = None if scale.numel() == 1 else copy_rows_at(scale.view(-1, 1), counter, 0, width, width).view(-1)
+        biases = None if bias is None else copy_rows_at(bias.view(-1, 1), counter, 0, width, width).view(-1)
+
+        def project(prepared, start, stop, out=None):
+            s = scale if scales is None else scales[start:stop]
+            b = None if biases is None else biases[start:stop]
+            return project_rows(prepared.prepared[key], key[1], data[start:stop], s, b, out)
+
+        project.rows_into = key[1] == "cuda" and hasattr(torch.ops.aten._scaled_mm, "out")
+        return project
+
+    stage.unit = unit
+    return stage
+
+
 _activation_kernel = None
 
 
@@ -171,7 +230,7 @@ def _get_activation_kernel():
     global _activation_kernel
     if _activation_kernel is None:
         try:
-            from shared.kernels import fp8_activation_triton as kernel
+            from . import fp8_activation_triton as kernel
         except ImportError:  # no Triton: PyTorch path
             kernel = False
         _activation_kernel = kernel
@@ -398,7 +457,7 @@ class ScaledFP8WeightTensor(QTensor):
                 bias_arg = bias_arg.to(dtype=input.dtype)
         fused_bias = bias_arg if output_scale is None and input.dtype != torch.float32 else None
 
-        out = _scaled_mm_rows(x2d, self._data.t(), scale_b, fused_bias, input.dtype)
+        out = fp8_backend.cuda_scaled_mm(x2d, self._data.t(), scale_b, fused_bias, input.dtype, per_tensor=output_scale is None)
         if output_scale is not None:
             out *= output_scale.to(device=out.device, dtype=out.dtype).view(1, -1)
         if bias_arg is not None and fused_bias is None:

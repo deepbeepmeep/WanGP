@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from shared.deepy import chat, media_registry, session_store, ui_settings
 from shared.deepy.config import DEEPY_GALLERY_MEDIA_VIEWER_DEFAULT, DEEPY_GALLERY_MEDIA_VIEWER_KEY, engine_scope
 from shared.deepy.drivers import AppGallery
+from shared.deepy.gallery import Gallery
 from shared.deepy.errors import DeepyBusy, error_payload
 from shared.deepy.engine import get_or_create_assistant_session
 from shared.deepy.runtime import GenerationRuntime, _CliEvent
@@ -21,6 +22,7 @@ from shared.utils.download import download_mode
 from shared.utils.downloads import registered_download_path
 from shared.utils.form_sync import FormRegistry, Saved
 from shared.utils.gallery_sources import VIDEO
+from shared.utils.workspace_storage import workspace_gallery
 from shared.gradio.progress import WangpProgress
 from functools import partial
 from shared.deepy.workspaces import WorkspaceSupport
@@ -38,6 +40,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         self._active_generation_client_id = ""
         self._condition = threading.Condition(threading.RLock())
         self._mutation_lock = threading.RLock()
+        self.gallery_lock = self._mutation_lock  # Gradio supplies its own shared gallery lock.
         self._events = deque(maxlen=256)
         self._revision = 0
         self._instance_id = uuid.uuid4().hex
@@ -102,6 +105,7 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
         preview = self._idle_plugin_chat
         # A plugin conversation is live, but never a saved session the user can resume or delete.
         return {"sessions": sessions, "active_session_id": preview.session_id if preview else session.storage_session_id,
+                "parked_session_id": self._parked_session_id(),
                 "active_session_title": preview.title if preview else session.storage_title,
                 "plugin_session": bool(preview or session.plugin_agent_id), "scheduled_run": not preview and session.plugin_publisher is not None, "multi_session": self._deps.controller.multi_session_enabled()}
 
@@ -362,11 +366,25 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                 self._progress = None
                 self.publish("progress", None)
 
+    def _parked_session_id(self):
+        if self._idle_plugin_chat:
+            return self._session.storage_session_id
+        return getattr(self._plugin_job, 'parked_session_id', '')
+
+    def require_session_action(self, action, identity):
+        """Allow edits to other saved conversations. Their workspaces have separate usage checks."""
+        identity = str(identity or '').strip()
+        if identity and identity == self._parked_session_id():
+            raise DeepyBusy('This conversation is set aside for the current plugin. Wait for it to finish.')
+        if action == 'restore' or identity == self._session.storage_session_id:
+            if self._plugin_job is not None:
+                raise DeepyBusy(f"{self._plugin_job.owner} is using Deepy. Change conversation once it finishes.")
+            if action != 'rename':
+                self.require_idle()
+
     def control(self, action, payload):
         started = time.perf_counter()
         self.require_restored()
-        if action in {"delete", "rename"} and self._plugin_job is not None:
-            raise DeepyBusy(f"{self._plugin_job.owner} is using Deepy. Change conversation once it finishes.")
         controller = self._deps.controller
         if action == "stop_run":
             from shared.deepy import scheduler
@@ -390,14 +408,42 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
             result = controller.stop_ai(self._state, json.dumps(payload))
         elif action == "rename":
             with self._mutation_lock:
+                self.require_session_action(action, payload['id'])
                 controller.rename_saved_session(self._state, payload['id'], payload['title'])
                 self.publish_sessions()
             return self.snapshot()
+        elif action in {"archive", "restore"}:
+            from shared.deepy.config import DEEPY_TYPE_PRIME
+            with self._mutation_lock:
+                identity = payload.get('id')
+                restore = action == 'restore'
+                self.require_session_action(action, identity)
+                if not controller.multi_session_enabled() or controller.get_deepy_type() != DEEPY_TYPE_PRIME:
+                    raise ValueError('Saved Deepy Prime sessions are disabled.')
+                if not restore and payload.get('confirmed') is not True:
+                    raise ValueError('Confirm archiving this session.')
+                if not any(row['id'] == identity for row in session_store.list_sessions(DEEPY_TYPE_PRIME, archived=restore)):
+                    raise ValueError('This conversation is unavailable.')
+                owned = self.workspaces.for_session(identity) if self.workspaces else None
+                if owned and not restore:
+                    self.require_workspace_deletable(owned['id'])
+                if identity == self._session.storage_session_id:
+                    event, *_ = controller.reset_ai(self._state)
+                    self.publish('chat', event)
+                    self.publish('settings', self.settings())
+                with session_store.archiving_session(identity, restore=restore) as manifest:
+                    if restore and self.workspaces:
+                        self.workspaces.archived_session_workspace(identity, restore_title=manifest['title'])
+                    elif owned:
+                        self._remove_linked_workspace(owned['id'], session_id=identity, manager=True, archive=True)
+                self.publish_sessions()
+                self.publish_workspaces()
+            return self.snapshot()
         elif action == "delete":
             with self._mutation_lock:
-                self.require_idle()
                 if payload.get('confirmed') is not True or not payload.get('id'):
                     raise ValueError('Confirm deletion of a saved Deepy session.')
+                self.require_session_action(action, payload['id'])
                 deleted = controller.delete_saved_session(self._state, payload['id'], **({'manager': True} if payload.get('manager') else {}))
                 if deleted['event'] is not None:
                     self.publish('chat', deleted['event'])
@@ -453,13 +499,43 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
     def generation_running(self):
         return bool(self._active_generation_client_id or self._progress is not None)
 
+    @property
+    def conversation_busy(self):
+        return bool(self._threads or self._session.worker_active or self._session.queued_job_count)
+
     def require_idle(self):
         if self.generation_running:
             raise DeepyBusy("A generation is in progress. Wait for it to finish before changing conversation.")
-        if self._threads or self._session.worker_active or self._session.queued_job_count:
+        if self.conversation_busy:
             raise DeepyBusy("Deepy is active in this conversation. Wait for it to finish before changing conversation.")
 
-    def import_media(self, path, *, context='deepy', session_epoch=None, from_chat=False):
+    def import_document(self, source, session_epoch):
+        from shared.deepy import documents
+        from shared.deepy.config import DEEPY_TYPE_PRIME
+
+        controller = self._deps.controller
+        if controller.get_deepy_type() != DEEPY_TYPE_PRIME:
+            raise ValueError('Document uploads are available in Deepy Prime.')
+        # A session's Files tab can also contain non-document project files.
+        text = documents.extract(source) if source.suffix.lower() in documents.EXTENSIONS else None
+        with self._mutation_lock:
+            self.require_restored()
+            session = self._session
+            if session_epoch != session.chat_epoch or session.plugin_agent_id or self._idle_plugin_chat:
+                raise DeepyBusy('Open your Deepy conversation and attach the document again.')
+            new = controller.multi_session_enabled() and not session.storage_session_id
+            if new:
+                session_store.ensure_session(session, '', DEEPY_TYPE_PRIME, session.gallery_media_mode, media_import=True)
+            workspace = session_store.session_workspace(session) or session_store.ensure_mono_session_workspace(session.chat_session_id)
+            entry = documents.store(workspace, source, text)
+            with session.turn_lock:
+                session.pending_chat_media.append(entry)
+            event = chat.build_sync_event(session) if new else chat.build_pending_upload_event(session)
+            self.publish('chat', event)
+            self.save_session()
+            return {'document': True}
+
+    def import_media(self, path, *, context='deepy', session_epoch=None, from_chat=False, gallery_only=False):
         with self._mutation_lock:
             if session_epoch is not None and session_epoch != self._session.chat_epoch:
                 raise DeepyBusy('The Deepy session changed during upload. Please import the file again.')
@@ -467,34 +543,44 @@ class DeepyService(WorkspaceSupport, PluginJobSupport, GenerationRuntime):
                 self.prepare_media_workspace()
             gallery = self.gallery
             if self.workspaces is not None:
-                workspace_id = self.media_workspace_id(from_chat)
+                workspace_id = self.workspace_id if context == 'gallery' else self.media_workspace_id(from_chat)
                 path = self.workspaces.adopt(workspace_id, [str(path)])[0]
                 if self._session.plugin_agent_id and workspace_id != self.deepy_workspace_id():
                     # A user's gallery import must not become a reference on the plugin's next turn.
-                    self.gallery.add_path(str(path), register=False)
-                    self.publish("gallery", self.gallery_snapshot())
-                    return self.gallery.media_id(path)
+                    gallery_only = True
                 if workspace_id != self.workspace_id:
-                    gallery = self._plugin_gallery
-            result = gallery.add_path(str(path))
-            record = media_registry.mark_media_access(result["record"], "read")
-            entry = {"media_id": record["settings"]["gallery_media_ids"][0], "title": record["label"], "media_type": record["media_type"], "path": record["path"]}
-            with self._session.turn_lock:
-                pending = self._session.pending_chat_media
-                existing = next((item for item in pending if item['media_id'] == entry['media_id']), None)
-                if existing is None:
-                    pending.append(entry)
-                    existing = entry
-                if from_chat:
-                    existing['chat_upload'] = True
-            if from_chat:
-                self.publish('chat', chat.build_pending_upload_event(self._session))
-            if gallery is self.gallery:
-                self.publish("gallery", self.gallery_snapshot())
-            else:
+                    if self._session.plugin_agent_id:
+                        gallery = self._plugin_gallery
+                    else:
+                        gen = workspace_gallery(self._state['gen'], workspace_id)
+                        gallery = Gallery(self._deps, {**self._state, 'gen': gen})
+            with self.gallery_lock:
+                result = gallery.add_path(str(path), register=not gallery_only)
+            if not gallery_only:
+                self._attach_import(result['record'], from_chat)
+            if gallery is self._plugin_gallery:
                 self._save_plugin_gallery()
-            self.save_session()
-            return self.gallery.media_id(result["record"]["path"])
+            else:
+                if gallery is not self.gallery:
+                    self.save_background(workspace_id, gen)
+                self.publish("gallery", self.gallery_snapshot())
+            if not gallery_only:
+                self.save_session()
+            return self.gallery.media_id(path)
+
+    def _attach_import(self, record, from_chat):
+        media_registry.mark_media_access(record, "read")
+        entry = {"media_id": record["settings"]["gallery_media_ids"][0], "title": record["label"], "media_type": record["media_type"], "path": record["path"]}
+        with self._session.turn_lock:
+            pending = self._session.pending_chat_media
+            existing = next((item for item in pending if item['media_id'] == entry['media_id']), None)
+            if existing is None:
+                pending.append(entry)
+                existing = entry
+            if from_chat:
+                existing['chat_upload'] = True
+        if from_chat:
+            self.publish('chat', chat.build_pending_upload_event(self._session))
 
     def remove_chat_upload(self, chat_session_id, media_id=None):
         """Detach the given pending chat upload, or the last one."""

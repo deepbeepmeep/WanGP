@@ -745,6 +745,8 @@ class PluginJobSupport:
                 self._condition.notify_all()
 
     def _plugin_begin(self, job):
+        # This conversation must remain available when the plugin gives Deepy back.
+        job.parked_session_id = self._session.storage_session_id
         self._plugin_job = job
         try:
             parked = self._plugin_takeover(job)
@@ -1081,6 +1083,8 @@ class DeepyClient:
         required_models allows this job to download the given generation model IDs on demand while online, including under No Downloads.
         tool_overrides adapts the plugin's own Prime tools to this job: {name: {"description", "parameters": names to keep, "pause_reason"}}, or None to hide one.
         A pause_reason override may be a function of no arguments, evaluated on the worker just before each call.
+        For a waiting local tool, reply_preview can be a shared.deepy.reply_preview.ReplyPreview. Only the last
+        call in a batch can draft. The real result must still arrive and match the confirmed prompt exactly.
         turn_state is JSON data for the current request, separate from the standing instructions and visible chat.
         on_activity receives status, stats, tool, progress and lifecycle events without consuming job.events(). Keep callbacks nonblocking.
         For saved jobs, checkpoint=True returns a final_checkpoint on success. rewind resumes at a prior handle.

@@ -12,9 +12,9 @@ import subprocess
 from collections import OrderedDict
 from tempfile import TemporaryDirectory
 
-import ffmpeg
 from PIL import Image, ImageDraw, ImageFont
 
+from shared import media_process
 from shared.deepy.image_channels import upright, upright_size
 from shared.ffmpeg_setup import download_ffmpeg
 from shared.utils.audio_video import extract_audio_track_to_wav, get_mp4_audio_codec_settings, get_video_audio_extra_args
@@ -36,7 +36,7 @@ def _get_ffmpeg_path() -> str:
 
 
 def _run_ffmpeg(args: list[str]) -> None:
-    result = subprocess.run([_get_ffmpeg_path(), "-y", "-v", "error", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    result = media_process.run([_get_ffmpeg_path(), "-y", "-v", "error", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise RuntimeError((result.stderr or result.stdout or "ffmpeg command failed").strip())
 
@@ -111,7 +111,7 @@ def get_video_thumbnail_data_url(video_path: str) -> str:
     if len(cached) > 0:
         _THUMB_DATA_URL_CACHE.move_to_end(cache_key)
         return cached
-    result = subprocess.run(
+    result = media_process.run(
         [
             _get_ffmpeg_path(),
             "-v",
@@ -153,7 +153,7 @@ def picture_checks(path: str, start_s: float = 0.0, end_s: float | None = None, 
     0.1 and close to its neighbours). Only non-empty entries are returned."""
     span = [] if end_s is None or not math.isfinite(end_s) else ["-t", f"{end_s - start_s:.3f}"]
     picture = f"scale=160:-2,blackdetect=d={min_black_s:g}:pix_th=0.10,select='gte(scene,0)',metadata=print:key=lavfi.scene_score"
-    process = subprocess.run([_get_ffmpeg_path(), "-v", "info", "-ss", f"{start_s:.3f}", *span, "-i", path, "-an", "-vf", picture, "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    process = media_process.run([_get_ffmpeg_path(), "-v", "info", "-ss", f"{start_s:.3f}", *span, "-i", path, "-an", "-vf", picture, "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if process.returncode:
         raise RuntimeError(process.stderr.strip()[-500:] or "ffmpeg could not decode the video.")
     times, scores = [float(time) for time in re.findall(r"pts_time:([\d.]+)", process.stderr)], [float(score) for score in re.findall(r"lavfi\.scene_score=([\d.]+)", process.stderr)]
@@ -166,7 +166,7 @@ def picture_checks(path: str, start_s: float = 0.0, end_s: float | None = None, 
 def quiet_ranges(path: str, *, threshold_db: float = -45.0, min_seconds: float = 1.0) -> list[list[float]]:
     """Stretches (seconds) where the first audio track stays below threshold_db: ffmpeg silencedetect."""
     command = [_get_ffmpeg_path(), "-v", "info", "-i", path, "-vn", "-af", f"silencedetect=n={threshold_db:g}dB:d={min_seconds:g}", "-f", "null", "-"]
-    process = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    process = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
     if process.returncode:
         raise RuntimeError(process.stderr.strip()[-500:] or "ffmpeg could not decode the audio.")
     duration = get_media_duration(path)
@@ -174,7 +174,7 @@ def quiet_ranges(path: str, *, threshold_db: float = -45.0, min_seconds: float =
     ends = [float(value) for value in re.findall(r"silence_end: ([\d.]+)", process.stderr)]
     ends += [duration] * (len(starts) - len(ends))  # a silence lasting to the end
     ranges = [[round(start, 2), round(end, 2)] for start, end in zip(starts, ends)]
-    audio_end = max((float(stream["duration"]) for stream in ffmpeg.probe(path)["streams"] if stream.get("codec_type") == "audio" and "duration" in stream), default=duration)
+    audio_end = max((float(stream["duration"]) for stream in media_process.probe(path)["streams"] if stream.get("codec_type") == "audio" and "duration" in stream), default=duration)
     if duration - audio_end >= min_seconds:  # the audio stream stops before the picture: nothing plays after it
         if ranges and ranges[-1][1] >= audio_end - 0.05:
             ranges[-1][1] = round(duration, 2)
@@ -185,7 +185,7 @@ def quiet_ranges(path: str, *, threshold_db: float = -45.0, min_seconds: float =
 
 def _pipe_frames(command: list[str], first, frames, failure: str) -> None:
     """Run ffmpeg with the PIL frames (first, then the rest) written to its standard input."""
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = media_process.popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         process.stdin.write(first.tobytes())
         for frame in frames:
@@ -218,7 +218,7 @@ def overlay_frames(frames, video_path: str, output_path: str, fps: float, start_
     through. Audio is copied when the container stays the same, and subtitle tracks are kept."""
     frames = iter(frames)
     first = next(frames)
-    streams = ffmpeg.probe(video_path).get("streams", [])
+    streams = media_process.probe(video_path).get("streams", [])
     video = next(stream for stream in streams if stream.get("codec_type") == "video")
     if first.size != (int(video["width"]), int(video["height"])):
         raise ValueError(f"The drawing renders at {first.width}x{first.height} over a {video['width']}x{video['height']} video: draw it in the video's aspect ratio, e.g. width=\"{video['width']}\" height=\"{video['height']}\" viewBox=\"0 0 {video['width']} {video['height']}\".")
@@ -499,7 +499,7 @@ def extract_audio(source_path: str, output_path: str, start_time: float | int | 
     output_path = os.path.normpath(str(output_path or "").strip())
     if not os.path.isfile(source_path):
         raise FileNotFoundError(f"Media not found: {source_path}")
-    probe = ffmpeg.probe(source_path)
+    probe = media_process.probe(source_path)
     audio_streams = [stream for stream in probe.get("streams", []) if str(stream.get("codec_type", "")).strip().lower() == "audio"]
     if len(audio_streams) == 0:
         raise RuntimeError(f"No audio stream found in {source_path}")
@@ -705,7 +705,7 @@ def remux_media(audio_paths: list[str], output_path: str, *, mode: str, video_pa
             raise ValueError("Subtitle files must be SRT, VTT, ASS, or SSA.")
         if not os.path.isfile(track["path"]):
             raise FileNotFoundError(f"Subtitle not found: {track['path']}")
-        if not any(stream.get("codec_type") == "subtitle" for stream in ffmpeg.probe(track["path"]).get("streams", [])):
+        if not any(stream.get("codec_type") == "subtitle" for stream in media_process.probe(track["path"]).get("streams", [])):
             raise ValueError(f"No subtitle stream found in {track['path']}")
     if include_video_audio and (not video_path or not _has_audio_stream(video_path)):
         raise ValueError("include_video_audio requires a video with an audio stream.")
@@ -715,7 +715,7 @@ def remux_media(audio_paths: list[str], output_path: str, *, mode: str, video_pa
     output_extension = os.path.splitext(output_path)[1].lower()
     source_subtitles = []
     if video_path and include_video_subtitles:
-        source_subtitles = [stream for stream in ffmpeg.probe(video_path).get("streams", []) if stream.get("codec_type") == "subtitle"]
+        source_subtitles = [stream for stream in media_process.probe(video_path).get("streams", []) if stream.get("codec_type") == "subtitle"]
     subtitle_inputs = []
     subtitle_args = []
     if video_path:
@@ -726,7 +726,7 @@ def remux_media(audio_paths: list[str], output_path: str, *, mode: str, video_pa
             subtitle_args += ["-map", "0:s?"]
         for index, track in enumerate(subtitle_tracks):
             subtitle_args += ["-map", f"{first_subtitle_input + index}:s:0"]
-        for index, stream in enumerate(source_subtitles + [next(item for item in ffmpeg.probe(track["path"]).get("streams", []) if item.get("codec_type") == "subtitle") for track in subtitle_tracks]):
+        for index, stream in enumerate(source_subtitles + [next(item for item in media_process.probe(track["path"]).get("streams", []) if item.get("codec_type") == "subtitle") for track in subtitle_tracks]):
             subtitle_args += _subtitle_codec_args(index, stream, output_extension)
             if index < len(source_subtitles):
                 tags = stream.get("tags", {})
@@ -751,7 +751,7 @@ def remux_media(audio_paths: list[str], output_path: str, *, mode: str, video_pa
         if output_extension == ".mkv":
             command += ["-c:a", "copy"]
         else:
-            audio_streams = [stream for stream in ffmpeg.probe(video_path).get("streams", []) if stream.get("codec_type") == "audio"]
+            audio_streams = [stream for stream in media_process.probe(video_path).get("streams", []) if stream.get("codec_type") == "audio"]
             for index, stream in enumerate(audio_streams):
                 codec = str(stream.get("codec_name", "")).lower()
                 if codec in {"aac", "alac"}:
@@ -765,7 +765,7 @@ def remux_media(audio_paths: list[str], output_path: str, *, mode: str, video_pa
     if mode == "replace":
         if not video_path or len(audio_paths) != 1 or include_video_audio or mix_options:
             raise ValueError("replace requires a video and exactly one audio file, without mixing options.")
-        audio_stream = next(stream for stream in ffmpeg.probe(audio_paths[0]).get("streams", []) if stream.get("codec_type") == "audio")
+        audio_stream = next(stream for stream in media_process.probe(audio_paths[0]).get("streams", []) if stream.get("codec_type") == "audio")
         source_codec = str(audio_stream.get("codec_name", "")).lower()
         copy_audio = output_extension == ".mkv" or (output_extension in {".mp4", ".mov"} and source_codec in {"aac", "alac"})
         command = ["-i", video_path, "-i", audio_paths[0], *subtitle_inputs, "-map", "0:v:0", "-map", "1:a:0", *subtitle_args, "-c:v", "copy", *(["-c:a", "copy"] if copy_audio else _get_mp4_audio_encode_args(audio_codec))]
@@ -851,7 +851,7 @@ def remux_media(audio_paths: list[str], output_path: str, *, mode: str, video_pa
                 command += ["-t", f"{video_duration:.6f}"]
         else:
             for index, path in enumerate(audio_paths):
-                audio_stream = next(stream for stream in ffmpeg.probe(path).get("streams", []) if stream.get("codec_type") == "audio")
+                audio_stream = next(stream for stream in media_process.probe(path).get("streams", []) if stream.get("codec_type") == "audio")
                 source_codec = str(audio_stream.get("codec_name", "")).lower()
                 command += [f"-c:a:{index}", "copy" if source_codec in {"aac", "alac"} else "alac"]
         names = (["Original Soundtrack"] if include_video_audio else []) + [os.path.splitext(os.path.basename(path))[0] for path in audio_paths]
@@ -861,7 +861,7 @@ def remux_media(audio_paths: list[str], output_path: str, *, mode: str, video_pa
             command += [f"-metadata:s:a:{index}", f"language={language}"]
     else:
         # amix would otherwise adopt the rate and layout negotiated for its first input, downsampling or downmixing richer sources
-        streams = [next(stream for stream in ffmpeg.probe(path).get("streams", []) if stream.get("codec_type") == "audio") for path in ([video_path] if include_video_audio else []) + audio_paths]
+        streams = [next(stream for stream in media_process.probe(path).get("streams", []) if stream.get("codec_type") == "audio") for path in ([video_path] if include_video_audio else []) + audio_paths]
         richest = max(streams, key=lambda stream: int(stream["channels"]))
         layout = richest.get("channel_layout", "unknown")
         if layout == "unknown":  # as ffmpeg itself guesses unknown layouts (guess_layout_max=2)
@@ -919,7 +919,7 @@ def _gain_expression(points: list[tuple[float, float]]) -> str:
 
 def _graph_loudness(args: list[str]) -> float:
     """Integrated loudness (LUFS) of a filter graph's [measure] output, from FFmpeg's EBU R128 summary."""
-    result = subprocess.run([_get_ffmpeg_path(), "-hide_banner", "-nostats", *args, "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    result = media_process.run([_get_ffmpeg_path(), "-hide_banner", "-nostats", *args, "-f", "null", "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise RuntimeError((result.stderr or "ffmpeg loudness measurement failed").strip())
     loudness = float(re.findall(r"\bI:\s*(-?[\d.]+)\s*LUFS", result.stderr)[-1])
@@ -1008,7 +1008,7 @@ def resize_crop_image(source_path: str, output_path: str, *, width: int | None =
 
 
 def get_media_duration(path: str) -> float | None:
-    probe = ffmpeg.probe(path)
+    probe = media_process.probe(path)
     format_info = probe.get("format", {}) or {}
     duration = format_info.get("duration", None)
     try:
@@ -1076,7 +1076,7 @@ def has_video_stream(path: str) -> bool:
 
 
 def _probe_video_stream(video_path: str) -> dict:
-    probe = ffmpeg.probe(video_path)
+    probe = media_process.probe(video_path)
     for stream in probe.get("streams", []):
         if stream.get("codec_type") == "video":
             return stream
@@ -1084,6 +1084,6 @@ def _probe_video_stream(video_path: str) -> dict:
 
 
 def _has_audio_stream(video_path: str) -> bool:
-    probe = ffmpeg.probe(video_path)
+    probe = media_process.probe(video_path)
     return any(stream.get("codec_type") == "audio" for stream in probe.get("streams", []))
 

@@ -4,10 +4,11 @@ import io
 import math
 import numbers
 import shutil
-import subprocess
 
 import numpy as np
 import torch
+
+from shared import media_process
 
 SAMPLE_RATE = 24000
 
@@ -60,7 +61,7 @@ def load_audio(audio, *, sampling_rate=None, max_seconds=None, preset="default")
             if max_seconds is not None:
                 command += ["-t", str(float(max_seconds))]
             command += ["-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1"]
-            result = subprocess.run(command, input=encoded, capture_output=True, timeout=600, check=False)
+            result = media_process.run(command, input=encoded, capture_output=True, timeout=600, check=False)
             if result.returncode:
                 raise ValueError("Cannot decode audio: " + result.stderr.decode(errors="replace")[-1200:])
             waveform = torch.from_numpy(np.frombuffer(result.stdout, dtype="<f4").copy())

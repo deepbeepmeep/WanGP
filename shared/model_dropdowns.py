@@ -422,14 +422,32 @@ def get_missing_core_file_entries_for_status(deps, model_type):
     return missing_entries
 
 
-def get_expected_secondary_file_entries_for_status(deps, model_type):
+def get_model_def_for_status(deps, model_type, quantization=None, dtype_policy=None):
+    """Check one selected shard set and its ancillary files. Inventory still sees every release."""
     model_def = deps.get_model_def(model_type)
+    if not model_def or not model_def.get("sharded_checkpoint"):
+        return model_def
+    from shared.utils.hf import resolve_sharded_checkpoint
+    if quantization is None:
+        quantization, dtype_policy = _get_status_quantization_and_dtype(deps)
+    first = deps.get_model_filename(model_type, quantization=quantization, dtype_policy=dtype_policy)
+    return resolve_sharded_checkpoint(model_def, first)
+
+
+def _status_preloads(deps, model_type, model_def):
+    if model_def.get("sharded_checkpoint"):
+        return model_def["preload_URLs"]
+    return deps.get_model_recursive_prop(model_type, "preload_URLs", return_list=True)
+
+
+def get_expected_secondary_file_entries_for_status(deps, model_type):
+    model_def = get_model_def_for_status(deps, model_type)
     if model_def is None:
         return []
     entries = []
     seen = set()
 
-    preload_urls = deps.get_model_recursive_prop(model_type, "preload_URLs", return_list=True)
+    preload_urls = _status_preloads(deps, model_type, model_def)
     if preload_urls is None:
         preload_urls = []
     if not isinstance(preload_urls, list):
@@ -462,7 +480,7 @@ def get_expected_secondary_file_entries_for_status(deps, model_type):
 
 
 def has_secondary_model_files_for_status(deps, model_type, quantization, dtype_policy):
-    model_def = deps.get_model_def(model_type)
+    model_def = get_model_def_for_status(deps, model_type, quantization, dtype_policy)
     if model_def is None:
         return True
 
@@ -474,11 +492,7 @@ def has_secondary_model_files_for_status(deps, model_type, quantization, dtype_p
             if deps.get_local_model_filename(text_encoder_filename, extra_paths=text_encoder_folder) is None:
                 return False
     lora_dir = deps.get_lora_dir(model_type)
-    for prop, recursive in (("preload_URLs", True), ("VAE_URLs", False)):
-        if recursive:
-            urls = deps.get_model_recursive_prop(model_type, prop, return_list=True)
-        else:
-            urls = model_def.get(prop, [])
+    for urls in (_status_preloads(deps, model_type, model_def), model_def.get("VAE_URLs", [])):
         if urls is None:
             continue
         if not isinstance(urls, list):

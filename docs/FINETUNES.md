@@ -55,6 +55,7 @@ For instance if one adds a module *vace_14B* on top of a model with architecture
 ## The Model Subtree
 - *name* : name of the finetune used to select
 - *architecture* : architecture Id of the base model of the finetune (see previous section)
+- `nvfp4_two_term` is an optional boolean in `model`. Set it to `true` to correct NVFP4 activation rounding on compatible transformer layers. The default is off. WanGP checks the loaded weights and requires WGPKernels with two-term support. The initial implementation covers unit-scale tiled NVFP4 projections with BF16 inputs and the tiled SwiGLU7 experts used in MAGI-2 Full. Other layers and separate models such as the prompt enhancer keep their usual computation. Two-term projections can be slower than single-term NVFP4.
 - *finetune_source_model*: optional source model id used by the Finetune Editor when the source model id differs from *architecture*. If omitted, WanGP uses *architecture* as the source model.
 - *description*: description of the finetune that will appear at the top
 - *infos*: optional Markdown shown from the small information button next to the model description. Use it for model-level notes: what the finetune is, recommended resolutions or settings, known limitations, license/source notes, or what makes this finetune different from the base model.

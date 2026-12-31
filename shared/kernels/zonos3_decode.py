@@ -8,11 +8,6 @@ from triton.language.extra import libdevice
 from . import pdl
 
 
-# On older Triton versions the launch keyword itself is unavailable.
-def _launch(device):
-    return {"PDL": True, "launch_pdl": True} if pdl.enabled(device) else {"PDL": False}
-
-
 @triton.jit
 def _embed(Ids, Tables, Y, TEXT_ROWS: tl.constexpr, PDL: tl.constexpr):
     pdl.start(PDL)
@@ -35,7 +30,7 @@ def _embed(Ids, Tables, Y, TEXT_ROWS: tl.constexpr, PDL: tl.constexpr):
 
 def embed(ids, tables):
     out = tables[0].new_empty(1, 1024)
-    _embed[(16,)](ids, tables, out, tables[-1].shape[0], num_warps=1, **_launch(ids.device))
+    _embed[(16,)](ids, tables, out, tables[-1].shape[0], num_warps=1, **pdl.launch(ids.device))
     return out
 
 
@@ -73,7 +68,7 @@ def _sampling_logits(Logits, Seen, Invalid, Stop, Output, EOA: tl.constexpr,
 def sampling_logits(logits, recent, sampling, invalid, penalized, codebook_size, eoa_id, stop_bias):
     seen = torch.zeros((10, 128), dtype=torch.int32, device=logits.device)
     out = torch.empty_like(logits, dtype=torch.float32)
-    launch = _launch(logits.device)
+    launch = pdl.launch(logits.device)
     _recent[(10,)](recent, penalized, seen, num_warps=4, **launch)
     _sampling_logits[(17, 10)](logits, seen, invalid, stop_bias, out, eoa_id,
                                sampling.repetition_penalty, sampling.temperature, num_warps=2, **launch)
@@ -112,7 +107,7 @@ def nucleus(probs, mass):
     ordered, order = torch.sort(probs, dim=-1, descending=True)
     kept = torch.empty_like(probs)
     out = torch.empty_like(probs)
-    launch = _launch(probs.device)
+    launch = pdl.launch(probs.device)
     _nucleus_scatter[(17, 10)](ordered, order, ordered.cumsum(-1), kept, mass, num_warps=2, **launch)
     _normalize[(17, 10)](kept, kept.sum(-1), out, num_warps=2, **launch)
     return out
@@ -144,7 +139,7 @@ def _route(L, Bias, Latent, Ids, Rows, PDL: tl.constexpr):
 def route(logits, bias, latent):
     ids = torch.empty(2, dtype=torch.int64, device=latent.device)
     rows = latent.new_empty(2, 256)
-    _route[(1,)](logits, bias, latent, ids, rows, num_warps=1, **_launch(latent.device))
+    _route[(1,)](logits, bias, latent, ids, rows, num_warps=1, **pdl.launch(latent.device))
     return ids, rows
 
 
@@ -172,7 +167,7 @@ def _rope(X, Cos, Sin, Temp, Y, PDL: tl.constexpr):
 
 def rope(x, cos, sin, temp):
     out = torch.empty_like(x)
-    _rope[(x.shape[-2],)](x, cos, sin, temp, out, num_warps=1, **_launch(x.device))
+    _rope[(x.shape[-2],)](x, cos, sin, temp, out, num_warps=1, **pdl.launch(x.device))
     return out
 
 
@@ -208,9 +203,9 @@ def attnres_mix(bank, keys, count, query):
     if count == 1:
         return bank[0]
     scores = bank.new_empty(count, dtype=torch.float32)
-    _attnres_scores[(count,)](keys, query, scores, **_launch(keys.device))
+    _attnres_scores[(count,)](keys, query, scores, **pdl.launch(keys.device))
     out = torch.empty_like(bank[0])
-    _attnres_mix[(16,)](bank, scores, out, count, num_warps=2, **_launch(bank.device))
+    _attnres_mix[(16,)](bank, scores, out, count, num_warps=2, **pdl.launch(bank.device))
     return out
 
 
@@ -229,7 +224,7 @@ def _attnres_write(X, V, K, Delta, eps: tl.constexpr, PDL: tl.constexpr):
 
 
 def attnres_write_(bank, keys, index, value, delta, eps):
-    _attnres_write[(1,)](value, bank[index], keys[index], delta, eps, **_launch(bank.device))
+    _attnres_write[(1,)](value, bank[index], keys[index], delta, eps, **pdl.launch(bank.device))
     torch.autograd.graph.increment_version((bank, keys))
 
 
@@ -267,7 +262,7 @@ def prepare(qkv, conv_state, weight, a, b, a_log, dt_bias):
     mixed = torch.empty_like(qkv)
     decay = a.new_empty(a.shape, dtype=torch.float32)
     beta = torch.empty_like(decay)
-    _prepare[(1 + qkv.numel() // 64,)](qkv, conv_state, weight, a, b, a_log, dt_bias, mixed, decay, beta, a.numel(), 64, num_warps=2, **_launch(qkv.device))
+    _prepare[(1 + qkv.numel() // 64,)](qkv, conv_state, weight, a, b, a_log, dt_bias, mixed, decay, beta, a.numel(), 64, num_warps=2, **pdl.launch(qkv.device))
     torch.autograd.graph.increment_version(conv_state)
     return mixed, decay, beta
 
@@ -284,7 +279,7 @@ def _gate(N, Z, Y, BLOCK: tl.constexpr, PDL: tl.constexpr):
 
 def gate(normalized, z):
     out = torch.empty_like(normalized)
-    _gate[(normalized.numel() // 128,)](normalized, z, out, 128, num_warps=1, **_launch(normalized.device))
+    _gate[(normalized.numel() // 128,)](normalized, z, out, 128, num_warps=1, **pdl.launch(normalized.device))
     return out
 
 
@@ -311,5 +306,5 @@ def _combine(X, L, IDS, Y, D: tl.constexpr, PDL: tl.constexpr):
 
 def combine(rows, logits, ids):
     result = rows.new_empty(1, rows.shape[-1])
-    _combine[(1,)](rows, logits, ids, result, rows.shape[-1], num_warps=2, **_launch(rows.device))
+    _combine[(1,)](rows, logits, ids, result, rows.shape[-1], num_warps=2, **pdl.launch(rows.device))
     return result

@@ -7,9 +7,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import ffmpeg
 import numpy as np
 
+from shared import media_process
 from shared.deepy.video_tools import _get_ffmpeg_path
 
 
@@ -24,7 +24,7 @@ def inspect_audio(path, *, audio_track_no=1, start_time=0.0, duration=None, sile
     if not -120 <= silence_db <= 0 or min_silence <= 0 or not 0 < preview_seconds <= 30 or window_s is not None and not 0.1 <= window_s <= 600:
         raise ValueError("silence_db must be -120..0, min_silence positive, preview_seconds in (0, 30] and window_s in [0.1, 600].")
     binary = _get_ffmpeg_path()
-    probe = ffmpeg.probe(str(path))
+    probe = media_process.probe(str(path))
     streams = [stream for stream in probe.get("streams", []) if stream.get("codec_type") == "audio"]
     if not 1 <= audio_track_no <= len(streams):
         raise ValueError(f"audio_track_no must select an available 1-based audio stream (found {len(streams)}).")
@@ -63,7 +63,7 @@ def inspect_audio(path, *, audio_track_no=1, start_time=0.0, duration=None, sile
     # Trim before metering: an output -t alone can let the filter inspect later frames.
     filters = ([f"atrim=end_sample={round(duration * rate)}"] if duration is not None else []) + [f"ebur128=peak=true:framelog={'info' if window_s is not None else 'verbose'}"]  # info logs the 100 ms frames
     with tempfile.TemporaryFile() as log:
-        process = subprocess.Popen(command + ["-af", ",".join(filters), "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
+        process = media_process.popen(command + ["-af", ",".join(filters), "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
         try:
             while data := process.stdout.read(window * channels * 4):
                 samples = np.frombuffer(data, dtype="<f4").reshape(-1, channels).astype(np.float64)
@@ -124,7 +124,7 @@ def inspect_audio(path, *, audio_track_no=1, start_time=0.0, duration=None, sile
         preview = command.copy()
         if duration is not None:
             preview = preview[:-2]
-        completed = subprocess.run(preview + ["-t", str(seconds), "-ac", "2", "-ar", "24000", "-c:a", "pcm_s16le", "-y", str(preview_path)], stdin=subprocess.DEVNULL, capture_output=True)
+        completed = media_process.run(preview + ["-t", str(seconds), "-ac", "2", "-ar", "24000", "-c:a", "pcm_s16le", "-y", str(preview_path)], stdin=subprocess.DEVNULL, capture_output=True)
         if completed.returncode:
             Path(preview_path).unlink(missing_ok=True)
             raise ValueError(completed.stderr.decode(errors="replace")[-1500:])
@@ -162,7 +162,7 @@ def music_beats(path, *, audio_track_no=1, start_time=0.0, duration=None):
     limit = MAX_BEAT_SECONDS + 1 if duration is None else min(duration, MAX_BEAT_SECONDS + 1)
     command = [_get_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", str(start_time), "-i", str(path), "-t", str(limit),
                "-map", f"0:a:{audio_track_no - 1}", "-vn", "-ac", "1", "-ar", str(BEAT_RATE), "-f", "f32le", "pipe:1"]
-    completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
+    completed = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True)
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
     samples, fps = np.frombuffer(completed.stdout, dtype="<f4"), BEAT_RATE / BEAT_HOP
@@ -253,7 +253,7 @@ def speech_intervals(path, *, start_time=0.0, duration=None, isolated=None, marg
     -60 dBFS) is treated as isolated. Energy below -55 dBFS never counts."""
     command = [_get_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", str(start_time), "-i", str(path), *(["-t", str(duration)] if duration else []),
                "-vn", "-af", "highpass=f=200,lowpass=f=4000", "-ac", "1", "-ar", str(SPEECH_RATE), "-f", "f32le", "pipe:1"]
-    completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
+    completed = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True)
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
     samples = np.frombuffer(completed.stdout, dtype="<f4")
@@ -320,7 +320,7 @@ def voice_pitch(path, *, start_time=0.0, duration=None):
     male ones below. Meaningless on a full mix, whose instruments dominate the autocorrelation."""
     command = [_get_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", str(start_time), "-i", str(path), *(["-t", str(duration)] if duration else []),
                "-vn", "-af", "lowpass=f=1200", "-ac", "1", "-ar", str(SPEECH_RATE), "-f", "f32le", "pipe:1"]
-    completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
+    completed = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True)
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
     return median_pitch(np.frombuffer(completed.stdout, dtype="<f4"))

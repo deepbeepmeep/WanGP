@@ -969,13 +969,15 @@ def _fingerprint(path: Path) -> str:
 
 
 def _workspace_media(directory: Path) -> list[dict[str, Any]]:
+    from shared.deepy.documents import EXTRACTS
+
     workspace = directory / "workspace"
     if not workspace.is_dir():
         return []
     sandbox = workspace / "sandbox"  # the Python sandbox's scratch (frames, work files) stays private; its deliverables are published to the outputs
     records = []
     for path in sorted(workspace.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in _MEDIA_EXTENSIONS or path.is_relative_to(sandbox):
+        if path.suffix.lower() not in _MEDIA_EXTENSIONS or path.is_relative_to(sandbox) or path.is_relative_to(workspace / EXTRACTS) or not path.is_file():
             continue
         relative = path.relative_to(directory).as_posix()
         digest = hashlib.sha1(relative.casefold().encode("utf-8")).hexdigest()[:12]
@@ -1131,14 +1133,14 @@ def flush_session(session) -> dict[str, Any] | None:
     return result["manifest"]
 
 
-def list_sessions(deepy_type: str | None = None) -> list[dict[str, Any]]:
+def list_sessions(deepy_type: str | None = None, *, archived=False) -> list[dict[str, Any]]:
     root = sessions_root()
     if not root.is_dir():
         return []
     normalized_type = str(deepy_type or "").strip().lower()
     sessions = []
     for _directory, manifest in _session_manifests(root).values():
-        if manifest.get("archived_at"):
+        if bool(manifest.get("archived_at")) != archived:
             continue
         if normalized_type and str(manifest.get("deepy_type", "")).strip().lower() != normalized_type:
             continue
@@ -1222,6 +1224,8 @@ def validate_session(storage_id: str, deepy_type: str, active_session=None) -> d
     stored_type = str(manifest.get("deepy_type", "")).strip().lower()
     if requested_type != stored_type:
         raise SessionStoreError(f"This is a Deepy {stored_type.title()} session and cannot be opened in Deepy {requested_type.title()}.")
+    if not isinstance(context.get("chat"), dict) or not isinstance(context.get("runtime", {}), dict):
+        raise SessionStoreError("Invalid Deepy session context.")
     if not isinstance(context.get("chat", {}), dict):
         raise SessionStoreError("Invalid Deepy session chat context.")
     _pending_action_from_runtime(context.get("runtime", {}))
@@ -1244,10 +1248,10 @@ def validate_session(storage_id: str, deepy_type: str, active_session=None) -> d
     return manifest
 
 
-def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
-    directory = _session_dir(storage_id)
+def read_snapshot(directory: Path, storage_id: str, deepy_type: str, *, replay=True, allow_archived=False):
+    """Resolve the saved files and cards without claiming the session or touching the live conversation."""
     manifest = _read_json(directory / "session.json")
-    if manifest.get("archived_at"):
+    if manifest.get("archived_at") and not allow_archived:
         raise SessionStoreError("Restore this archived session and its workspace before resuming it.")
     context = _read_json(directory / "context.json")
     if str(manifest.get("id", "")) != storage_id or str(context.get("session_id", "")) != storage_id:
@@ -1262,6 +1266,15 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     references = SessionReferences()
     context = references.rebase(context)
     replacements = {}
+    # Uploads belong to this session even when the archive's original folder still exists.
+    for item in context.get("runtime", {}).get("pending_chat_media", []):
+        if item.get("document"):
+            item["path"] = str(_session_member_path(directory, "workspace/uploads/" + Path(item["title"]).name))
+    for message in context["chat"].get("transcript", []):
+        for item in message.get("attachments", []):
+            if item.get("kind") == "upload":
+                item["path"] = str(_session_member_path(directory, "workspace/uploads/" + Path(item["label"]).name))
+                item["path_key"] = os.path.normcase(item["path"])
     media_records = list(context.get("media", []) or [])
     missing_media = []
     for record in media_records:
@@ -1302,11 +1315,17 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
                 record['path'] = record['path_key'] = ''
     context = _replace_paths(context, replacements)
     _preserve_gallery_media_ids(context, rebind_paths=True)
-    replay_commands, replay_sequence = _session_replay_commands(directory, context)
-    replay_commands = references.rebase(_replace_paths(replay_commands, replacements))
-    chat = context.get("chat", {})
-    if not isinstance(chat, dict):
-        raise SessionStoreError("Invalid Deepy session chat context.")
+    replay_commands, replay_sequence = [], 0
+    if replay:
+        replay_commands, replay_sequence = _session_replay_commands(directory, context)
+        replay_commands = references.rebase(_replace_paths(replay_commands, replacements))
+    return manifest, context, replay_commands, replay_sequence, missing_media
+
+
+def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
+    directory = _session_dir(storage_id)
+    manifest, context, replay_commands, replay_sequence, missing_media = read_snapshot(directory, storage_id, deepy_type)
+    chat = context["chat"]
     durations = chat.get("turn_durations", {})
     if not isinstance(durations, dict) or any(not isinstance(key, str) or type(value) not in (int, float) or not math.isfinite(value) or value < 0 for key, value in durations.items()):
         raise SessionStoreError("Invalid Deepy session turn durations.")
@@ -1315,7 +1334,7 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.storage_session_dir = str(directory)
     session.storage_title = str(manifest.get("title", "") or "Deepy session")
     session.storage_title_pending = bool(manifest.get("title_pending", False))
-    session.storage_deepy_type = stored_type
+    session.storage_deepy_type = str(manifest["deepy_type"]).strip().lower()
     session.storage_created_at = str(manifest.get("created_at", "") or "")
     session.storage_updated_at = str(manifest.get("updated_at", "") or "")
     session.gallery_media_mode = normalize_gallery_media_mode(manifest.get("gallery_media_mode"))
@@ -1595,7 +1614,7 @@ def reset_session_files(session) -> None:
 
 
 @contextmanager
-def archiving_session(storage_id: str):
+def archiving_session(storage_id: str, *, restore=False):
     """Hide a session without moving linked artifacts; undo if its workspace cannot move."""
     directory = _validated_session_dir(storage_id)
     lease = SimpleNamespace(session_lock_path="", session_lock_token="", pending_session_save=None, storage_session_dir="")
@@ -1605,9 +1624,17 @@ def archiving_session(storage_id: str):
         manifest = _read_json(path)
         if manifest.get("id") != storage_id:
             raise SessionStoreError("Deepy session identifier does not match its directory.")
-        _atomic_json(path, {**manifest, "archived_at": _utc_now()})
+        if bool(manifest.get('archived_at')) != restore:
+            raise SessionStoreError("The session's archive status has changed. Refresh the session list.")
+        changed = dict(manifest)
+        if restore:
+            del changed['archived_at']
+            changed['title'] = _unique_title(manifest['title'], storage_id)
+        else:
+            changed['archived_at'] = _utc_now()
+        _atomic_json(path, changed)
         try:
-            yield
+            yield changed
         except Exception:
             _atomic_json(path, manifest)
             raise

@@ -57,6 +57,7 @@ const FPS = 24;
 const KEPT = 60;    // frames kept for the idle loop (a little over its two seconds)
 const MIN_PAUSE = 9;  // leave at least five pictures after trimming the edges of a speech pause
 const CHUNK = 12 / FPS;
+const STALLED_MS = 5000;  // no progress on this stretch, measured from the last picture
 const LEAD = CHUNK;   // the playout delay before the engine's first estimate: one chunk of the model
 const LATE = 0.3;   // a frame due this long ago starts a new stretch (the model stalled), the delay waited again: its speech waits for it
 const FADE = 6;     // frames over which new frames cross-fade from the idle loop
@@ -474,7 +475,9 @@ export class AvatarPlayer {
     } else this.lead = event.lead;
   }
 
-  start(time, ahead = this.lead) {
+  // A voice-only timestamp can beat its lead message on the other socket. Give it
+  // the normal speech margin, since there is no video chunk to wait for.
+  start(time, ahead = this.voice ? .1 : this.lead) {
     // a new stretch: its first frame drawn `ahead` from now, its speech placed on the same clock (speech placed for the old stretch and
     // not started yet moves with its frames)
     const now = this.clock();
@@ -621,6 +624,8 @@ export class AvatarPlayer {
   }
 
   keep(frame) {
+    const idle = this.idles[0];
+    if (idle && frame.time != null && frame.time < idle.event.to) idle.deadline = performance.now() + STALLED_MS;
     this.sampleFrame(frame);
     if (this.setupIdle && (this.lookFrom > this.setupIdle.until + EPS || frame.time > this.setupIdle.until + 8)) this.dropSetup();
     if (frame.drawn != null && frame.time != null) {
@@ -630,7 +635,10 @@ export class AvatarPlayer {
         stats.audioTime = this.running()?.currentTime;
         stats.hidden = globalThis.document?.hidden;
       }
-      if (this.speechEnds.length && frame.time >= this.speechEnds[0].to - 1.5 / FPS) this.reportMargins();
+      if (this.speechEnds.length) {
+        this.speechEnds[0].deadline = frame.drawn + STALLED_MS;
+        if (frame.time >= this.speechEnds[0].to - 1.5 / FPS) this.reportMargins();
+      }
     }
     this.kept.push(frame);
     if (this.pauseFrames.length && frame.time - this.pauseFrames.at(-1).time > 8) this.forgetPause();
@@ -654,47 +662,68 @@ export class AvatarPlayer {
     this.pauseFrames = [];
   }
 
-  speechFinished(event) {
+  speechFinished(event, timing) {
     if (event.stream !== this.stream) return;
-    this.speechEnds.push(event);
+    this.speechEnds.push({ ...event, timing, deadline: performance.now() + STALLED_MS });
     this.reportMargins(); // control and JPEG messages can arrive in either order
+    if (this.speechEnds.length) this.run();
   }
 
-  reportMargins() {
-    const event = this.speechEnds[0];
-    if (!event) return;
+  reportMargins(force = false) {
+    while (this.speechEnds.length) {
+      const event = this.speechEnds[0];
+      const last = this.frameTimes.get(Math.round(event.to * FPS) - 1);
+      if (!force && last?.drawn == null && !(this.displayed?.time >= event.to - EPS)) break;
+      this.speechEnds.shift();
+      this.measurePlayback(event);
+    }
+  }
+
+  measurePlayback(event) {
     const start = Math.round(event.from * FPS), end = Math.round(event.to * FPS);
     const first = this.frameTimes.get(start), last = this.frameTimes.get(end - 1);
-    if (last?.drawn == null && !(this.displayed?.time >= event.to - EPS)) return;
-    this.speechEnds.shift();
-    if (first?.drawn == null || last?.drawn == null) return;
     // Measure against the original playback timeline. Rebasing after an underrun
     // must not turn a late frame into apparent spare time.
     // decodeAhead deliberately holds JPEGs when the playback clock falls behind.
     // Measure delivery independently, before the one-second decoded queue.
-    let tightest = Infinity, arrival = Infinity, queueWait = 0, decode = 0, drawGap = 0;
-    let previous = first.drawn, skipped = 0, backlog = 0, hidden = 0;
+    let tightest, arrival, queueWait, decode, drawGap;
+    let received = 0, decoded = 0, drawn = 0, backlog = 0, hidden = 0;
+    let firstShown, lastShown;
     for (let i = start; i < end; i++) {
       const frame = this.frameTimes.get(i);
-      if (frame?.decoded == null) return;
-      const due = first.drawn + (i - start) / FPS;
-      tightest = Math.min(tightest, due - frame.decoded);
-      arrival = Math.min(arrival, due - frame.received);
+      if (!frame) continue;
+      received++;
+      backlog = Math.max(backlog, frame.backlog);
       if (frame.decodeStart != null) {
-        queueWait = Math.max(queueWait, frame.decodeStart - frame.received);
-        decode = Math.max(decode, frame.decoded - frame.decodeStart);
+        queueWait = Math.max(queueWait ?? 0, frame.decodeStart - frame.received);
+        if (frame.decoded != null) decode = Math.max(decode ?? 0, frame.decoded - frame.decodeStart);
       }
-      backlog = Math.max(backlog, frame.backlog || 0);
-      if (frame.drawn == null) { skipped++; continue; }
+      if (frame.decoded != null) decoded++;
+      // Without the opening draw there is no measured origin for these deadlines.
+      if (first?.drawn != null) {
+        const due = first.drawn + (i - start) / FPS;
+        arrival = Math.min(arrival ?? Infinity, due - frame.received);
+        if (frame.decoded != null) tightest = Math.min(tightest ?? Infinity, due - frame.decoded);
+      }
+      if (frame.drawn == null) continue;
+      drawn++;
       if (frame.hidden) hidden++;
-      drawGap = Math.max(drawGap, frame.drawn - previous);
-      previous = frame.drawn;
+      firstShown ??= frame;
+      if (lastShown) drawGap = Math.max(drawGap ?? 0, frame.drawn - lastShown.drawn);
+      lastShown = frame;
     }
-    const elapsed = last.drawn - first.drawn;
-    const clockLag = first.audioTime != null && last.audioTime != null ? elapsed - (last.audioTime - first.audioTime) : undefined;
+    const clockLag = drawn > 1 && firstShown.audioTime != null && lastShown.audioTime != null
+      ? lastShown.drawn - firstShown.drawn - (lastShown.audioTime - firstShown.audioTime) : undefined;
+    const frames = end - start;
+    const inLine = t => t >= event.from - EPS && t < event.to - EPS;
+    const queued = this.queue.filter(frame => inLine(frame.time)).length;
+    const belongs = item => item.stream === event.stream && inLine(item.t);
+    const pendingAudio = this.pending.filter(belongs).length;
+    const playingAudio = [...this.sources].filter(entry => belongs(entry.item)).length;
+    const partial = first?.drawn == null || last?.drawn == null || decoded !== frames || pendingAudio > 0;
     const line = this.liveLine;
     const intervals = Math.ceil((event.to - event.from) / CHUNK - 1e-6) - 1;
-    if (intervals > 0 && line?.from === event.from && line.forecast.reserve != null && line.history === this.margins
+    if (!partial && intervals > 0 && line?.from === event.from && line.forecast.reserve != null && line.history === this.margins
         && Math.abs(first.drawn - line.first - line.committed) < .1) {
       // A reply ending earlier than estimated does not mean generation got faster.
       // Discount that surplus and most of the length reserve before learning a cut.
@@ -708,10 +737,11 @@ export class AvatarPlayer {
       this.margins.length = Math.min(this.margins.length, 8);
     }
     this.onMargins?.(event, {
-      seconds: event.seconds, wait: first.drawn - first.received, received: last.received,
-      held: last.drawn - last.received, tightest, adjustment: line?.from === event.from ? line.adjustment : 0,
-      trace: { arrival, queueWait, decode, drawGap, clockLag, overrun: elapsed - (end - start - 1) / FPS,
-               frames: end - start, skipped, backlog, hidden },
+      seconds: event.seconds, wait: first?.drawn == null ? undefined : first.drawn - first.received, received: last?.received,
+      held: last?.drawn == null ? undefined : last.drawn - last.received, tightest, adjustment: line?.from === event.from ? line.adjustment : 0,
+      trace: { arrival, queueWait, decode, drawGap, clockLag,
+               overrun: first?.drawn == null || last?.drawn == null ? undefined : last.drawn - first.drawn - (frames - 1) / FPS,
+               partial, frames, received, decoded, drawn, queued, skipped: decoded - drawn - queued, backlog, hidden, pendingAudio, playingAudio },
     });
   }
 
@@ -751,8 +781,12 @@ export class AvatarPlayer {
   }
 
   tick() {
-    if (this.cut?.pending) { this.drawCut(); return; }
-    if (audio.paused || audio.resuming) return;
+    const end = this.speechEnds[0];
+    if (this.cut?.pending || audio.paused || audio.resuming) {
+      if (end) end.deadline = performance.now() + STALLED_MS;
+      if (this.cut?.pending) this.drawCut();
+      return;
+    }
     this.decodeAhead();
     const now = this.clock();
     if (this.awaitSpeech) this.checkSpeech(now);
@@ -773,7 +807,8 @@ export class AvatarPlayer {
     }
     const idle = this.listening;
     if (idle && this.spare && !this.starts.length && this.base && now >= this.base.clock + idle.from
-        && (!queue.length || queue[0].time >= idle.from - EPS)) {
+        && (queue.length ? queue[0].time >= idle.from - EPS : this.kept.at(-1)?.time >= idle.from - 1.5 / FPS)
+        && !this.pending.some(item => item.t < idle.from - EPS)) {
       // Do not play half-second bursts of silence with a gap between them. The
       // previous listening loop covers generation, then idle() takes the new one.
       if (!this.loop) this.replay({ to: idle.from });
@@ -842,6 +877,17 @@ export class AvatarPlayer {
       this.finishIdles();
       return;
     }
+    // A missing final picture may never trigger keep(). Give queued speakers
+    // and deliberate startup buffering their full wait before measuring a stall.
+    if (end && performance.now() >= end.deadline) {
+      if (this.order?.blocked(end.line) || this.order?.lines.get(end.line)?.buffering
+          || this.starts.some(s => s.from === end.from && s.ready * 1000 > performance.now())) {
+        end.deadline = performance.now() + STALLED_MS;
+      } else {
+        this.speechEnds.shift();
+        this.measurePlayback(end);
+      }
+    }
     if (this.zoom) { this.drawZoom(); return; }
     if (this.cut) { this.drawCut(); return; }
     const loop = this.loop;
@@ -861,7 +907,7 @@ export class AvatarPlayer {
       return;
     }
     if (this.idles.length) this.finishIdles();  // timeout for a missing final picture
-    if (!queue.length && !this.listening && !this.loop && !this.idles.length) { clearInterval(this.timer); this.timer = null; }
+    if (!queue.length && !this.listening && !this.loop && !this.idles.length && !this.speechEnds.length) { clearInterval(this.timer); this.timer = null; }
   }
 
   nextMove(loop) {
@@ -954,7 +1000,7 @@ export class AvatarPlayer {
     if (event.stream !== this.stream) return;
     // Control messages can precede playback by several lines. Take the loop
     // on its last picture, before the next line can displace it from kept.
-    this.idles.push({ event, deadline: performance.now() + 5000 });
+    this.idles.push({ event, deadline: performance.now() + STALLED_MS });
     this.finishIdles();
     if (this.idles.length) this.run();
   }
@@ -968,6 +1014,9 @@ export class AvatarPlayer {
       // The next line can already be waiting for another speaker. Only
       // pictures belonging to this stretch should prevent it from looping.
       if (this.queue.length && this.queue[0].time < event.to - EPS) break;
+      // The decoded queue can be empty between JPEGs. Never let a listening
+      // loop consume the pictures that would release an earlier speech packet.
+      if (this.pending.some(item => item.t < event.to - EPS)) break;
       if (!(last >= event.to - 1.5 / FPS) && performance.now() < deadline) break;
       this.idles.shift();
       if (this.loop && !this.listening || this.liveLine?.from >= event.to - EPS) continue;
@@ -1058,7 +1107,7 @@ export class AvatarPlayer {
   }
 
   silence() {
-    this.speechEnds.length = 0;
+    this.reportMargins(true);
     this.rebuffer = null;
     this.liveLine = null;
     this.listening = null;
@@ -1131,6 +1180,7 @@ export class AvatarPlayer {
   }
 
   close(keepCut = false) {
+    this.reportMargins(true);
     this.dropSetup();
     this.endZoom();
     if (this.cut && (!keepCut || this.cut.pending)) {
@@ -1146,7 +1196,6 @@ export class AvatarPlayer {
     this.decoding = Promise.resolve();
     this.displayed = null;
     this.resetPacing();
-    this.speechEnds.length = 0;
     this.frameTimes.clear();
     this.rebuffer = null;
     this.liveLine = null;

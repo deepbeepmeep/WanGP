@@ -160,6 +160,9 @@ class AudioLatentShape(NamedTuple):
 class TimestepCompressionPlan:
     frame_mask: torch.Tensor | None = None
     frame_indices: torch.Tensor | None = None
+    # AdaLN only. Keep the original frame map for prompt masks and the final velocity conversion.
+    modulation_rows: torch.Tensor | None = None
+    modulation_inverse: torch.Tensor | None = None
 
 
 @dataclass

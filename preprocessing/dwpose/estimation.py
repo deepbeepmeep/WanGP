@@ -1,9 +1,16 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) Alibaba, Inc. and its affiliates.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from typing import List, Tuple
 
 import cv2
 import numpy as np
+
+# Quantized pixels have only 256 possible values. Preserve the original FP64
+# arithmetic and rounding to FP32 without two full float64 images per crop.
+_MEAN = np.array([123.675, 116.28, 103.53])
+_STD = np.array([58.395, 57.12, 57.375])
+_NORMALIZED = ((np.arange(256)[:, None, None] - _MEAN) / _STD).astype(np.float32)
 
 def preprocess(
     img: np.ndarray, out_bbox, input_size: Tuple[int, int] = (192, 256)
@@ -39,9 +46,10 @@ def preprocess(
         resized_img, scale = top_down_affine(input_size, scale, center, img)
 
         # normalize image
-        mean = np.array([123.675, 116.28, 103.53])
-        std = np.array([58.395, 57.12, 57.375])
-        resized_img = (resized_img - mean) / std
+        if resized_img.dtype == np.uint8:
+            resized_img = cv2.LUT(resized_img, _NORMALIZED)
+        else:
+            resized_img = (resized_img - _MEAN) / _STD
 
         out_img.append(resized_img)
         out_center.append(center)
@@ -300,8 +308,28 @@ def decode(simcc_x: np.ndarray, simcc_y: np.ndarray,
     return keypoints, scores
 
 
-def inference_pose(models, out_bbox, oriImg):
+def _estimate_batch(models, out_bbox, oriImg):
     model_input_size = models.pose_input_size
     resized_img, center, scale = preprocess(oriImg, out_bbox, model_input_size)
-    simcc_x, simcc_y = models.estimate(np.stack(resized_img).transpose(0, 3, 1, 2).astype(np.float32))
-    return postprocess(simcc_x, simcc_y, model_input_size, center, scale)
+    # Keep the original channels-last strides even for one crop. A zero
+    # batch stride can select a different convolution implementation.
+    batch = resized_img[0].reshape(1, *resized_img[0].shape) if len(resized_img) == 1 else np.stack(resized_img)
+    batch = batch.transpose(0, 3, 1, 2).astype(np.float32, copy=False)
+    if not hasattr(models, "estimate_points"):
+        return postprocess(*models.estimate(batch), model_input_size, center, scale)
+    points, scores = models.estimate_points(batch)
+    center, scale = np.array(center)[:, None], np.array(scale)[:, None]
+    return points / model_input_size * scale + center - scale / 2, scores
+
+
+def inference_pose(models, out_bbox, oriImg, *, single_crop=False):
+    # Four 288x384 crops roughly match the detector's 640x640 input area.
+    # Cap crop and activation storage on crowded frames. An empty set still
+    # estimates a single pose over the full image, as in preprocess().
+    # Live streams can reuse the single-crop CUDA graph even when the
+    # detector occasionally returns extra boxes. Keep every candidate.
+    batch_size = 1 if single_crop else 4
+    if len(out_bbox) <= batch_size or not hasattr(models, "estimate_points"):
+        return _estimate_batch(models, out_bbox, oriImg)
+    batches = [_estimate_batch(models, out_bbox[i:i + batch_size], oriImg) for i in range(0, len(out_bbox), batch_size)]
+    return tuple(np.concatenate(parts) for parts in zip(*batches))

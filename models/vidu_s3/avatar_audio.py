@@ -182,7 +182,7 @@ class AvatarAudio:
         return torch.cat((latents, speech), dim=1)
 
 
-def live_audio_features(audio, wave, previous):
+def live_audio_features(audio, wave, previous, *, camera_tokens=None):
     """(tokens, 832) FP32 features of live audio, as the released live path: the head (previous None: wave, 1/6 s of silence, 8 tokens), then
     each 0.5 s chunk wave (1, 2, samples) with the DAC over the previous chunk's last OVERLAP_TOKENS and this one, wav2vec2 over both chunks,
     their last 25 tokens kept."""
@@ -190,10 +190,10 @@ def live_audio_features(audio, wave, previous):
         if previous is None:
             tokens, dac_wave, speech_wave = HEAD_TOKENS, wave, wave
         else:
-            tokens = CHUNK_TOKENS
+            tokens = CHUNK_TOKENS if camera_tokens is None else camera_tokens
             dac_wave = torch.cat((previous[..., -OVERLAP_TOKENS * TOKEN_SAMPLES:], wave), dim=-1)
             speech_wave = torch.cat((previous, wave), dim=-1)
-        regular = speech_wave.shape[-1] == 2 * CHUNK_SAMPLES
+        regular = speech_wave.shape[-1] == 2 * CHUNK_SAMPLES or (camera_tokens is not None and previous is not None)
         dac_wave = dac_wave.to(audio.device)
         latents = (_live_stage(audio.dac, dac_wave) if regular else audio.dac(dac_wave))[..., -tokens:]
         speech = audio._speech(speech_wave, live=regular).transpose(1, 2).float()[..., -tokens:]

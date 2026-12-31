@@ -7,7 +7,7 @@ the isolated alignment tail because it cannot attend to live rows and would only
 increase attention work.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -39,6 +39,41 @@ class MiniMaxH3PackedSequence:
     dense_spans: tuple = ()  # (start, stop) of every non-video-region row range in sequence order: text, keyframes, image references, audio
     reference_video_spans: tuple = ()  # (start, stop, (t, h, w)) of every reference video's rows, in sequence order
     reference_visual_span: tuple = None  # with pruned references (keep): (start, stop) of the rows of the references' pictures and videos, in one range
+    key_mask: torch.Tensor = None  # optional graph bucket, [1, 1, sequence_length], True on real rows
+
+
+BUCKET_ROWS = 128
+
+
+def bucket_packed_sequence(layout):
+    """Place media, then refined text, then the excluded suffix required by SageGP.
+
+    Bidirectional attention permits this permutation. Keep the original RoPE coordinates and
+    order within each stream. Even an exact fit uses the same graph as a shorter prompt.
+    """
+    text = layout.text_indices.numel()
+    media = layout.sequence_length - text
+    extra = -layout.sequence_length % BUCKET_ROWS
+    size = layout.sequence_length + extra
+    mask = layout.token_tags.new_ones((1, 1, size), dtype=torch.bool)
+    mask[..., layout.sequence_length:] = False
+    positions = layout.position_ids
+    tags = layout.token_tags
+    return replace(layout, sequence_length=size, key_mask=mask,
+                   position_ids=torch.cat((positions[text:], positions[:text], positions.new_zeros((extra, 3)))),
+                   token_tags=torch.cat((tags[text:], tags[:text], tags.new_full((extra,), MINIMAX_H3_TEXT_TAG))),
+                   text_indices=torch.arange(media, size, device=tags.device),
+                   video_indices=layout.video_indices - text, audio_indices=layout.audio_indices - text,
+                   dense_spans=tuple((a - text, b - text) for a, b in layout.dense_spans if a >= text) + ((media, size),),
+                   reference_video_spans=tuple((a - text, b - text, grid) for a, b, grid in layout.reference_video_spans),
+                   reference_visual_span=None if layout.reference_visual_span is None else tuple(i - text for i in layout.reference_visual_span))
+
+
+def bucket_segments(segments, text, media, size):
+    """Apply the same permutation to AdaLN spans, extending the last text span over unused rows."""
+    result = [(max(a - text, 0), b - text, row) for a, b, row in segments if b > text]
+    result.extend((media + a, media + b if b < text else size, row) for a, b, row in segments if a < text)
+    return result
 
 
 @dataclass

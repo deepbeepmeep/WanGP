@@ -128,6 +128,8 @@ For one combined image, choose **Upscale** on the left, pick an image upsampler 
 
 Editing works with Deepy switched off. To use **Deepy**, enable Deepy Prime with a supported engine. Click **Deepy** at the bottom of the toolbar and choose a mode.
 
+WanDini saves new Deepy edit requests with the image project. In Deepy Prime, open **History** and choose **WanDini** to review them. Each planning call, retry or execution step has its own conversation. Choose **Open in WanDini** to return to the image. Older requests that ran in temporary sessions are unavailable.
+
 Open **Spellbook** (**Saved instructions** in Classic) in the top bar. On a narrow screen, look for the book icon. You can choose an entry on the project screen and then open an image, or choose one while editing. Deepy fills in the prompt for review. Nothing runs until you ask.
 
 To keep a prompt, write it in Deepy, choose **Save spell** (**Save** in Classic) and give it a name. Choosing a saved instruction in Deepy keeps your current mode, reference images and inspection settings. The library stays in this browser and is shared between both sets of labels. Use the trash icon and confirm **Remove?** to delete an entry.

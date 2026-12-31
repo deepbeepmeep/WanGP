@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from shared.kernels.triton_tuner import LaunchTuner
+from shared.kernels.triton_tuner import LaunchTuner, preload_kernel
 
 
 @triton.jit
@@ -147,8 +147,8 @@ def _gemm(q, scales, weight, scale, bias, out, count, n, k, config):
                                                                           bias is not None, num_warps=warps, num_stages=stages)
 
 
-def _quantize_identity(k, group, dtype):
-    return f"k{k} g{group} {str(dtype)[6:]}"
+def _quantize_identity(k, group, dtype, block=SCALE_BLOCK):
+    return f"k{k} g{group}{'' if block == SCALE_BLOCK else f' b{block}'} {str(dtype)[6:]}"
 
 
 def _gemm_identity(n, k, dtype, bias):
@@ -204,6 +204,15 @@ def rotated_linear(x, weight, scale, bias, group):
     return out
 
 
+def preload_loop_columns(dtype, device, m, k, group, block):
+    """Use the cached or static capture configuration without running a tuning search."""
+    identity = _quantize_identity(k, group, dtype, block)
+    rows, warps = _TUNER.config("rotate_quantize", identity, device, _QUANTIZE_CANDIDATES, None, False)
+    seg = max(group, block)
+    preload_kernel(_rotate_quantize_kernel, dtype, torch.int8, torch.float32, m, k, seg, rows, seg, group, group ** -0.5,
+                   block, torch.int64, 0, seg, False, True, grid=(1, 1), num_warps=warps)
+
+
 def quantize_columns(x, q, scales, first, group, block=SCALE_BLOCK, counter=None, step=0):
     """x (M, columns) BF16/FP16 with unit column stride, whole rotation groups and scale blocks (max(group, block) columns each),
     rotated and quantized in place into the columns [first, first + columns) of q (M, K) INT8 and their scales (M, K / block), as
@@ -221,7 +230,7 @@ def quantize_columns(x, q, scales, first, group, block=SCALE_BLOCK, counter=None
         q_scratch = torch.empty((len(sample), columns), dtype=torch.int8, device=x.device)
         scales_scratch = torch.empty((len(sample), columns // block), dtype=torch.float32, device=x.device)
         return lambda config: launch(sample, q_scratch, scales_scratch, len(sample), columns, sample.stride(0), config)
-    identity = f"k{k} g{group}{'' if block == SCALE_BLOCK else f' b{block}'} {str(x.dtype)[6:]}"
+    identity = _quantize_identity(k, group, x.dtype, block)
     config = _TUNER.config("rotate_quantize", identity, x.device, _QUANTIZE_CANDIDATES, scratch, m >= 256 and counter is None)
     launch(x, q[:, first:], scales[:, first // block:], m, k, x.stride(0), config)
 

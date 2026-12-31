@@ -11,6 +11,7 @@ import gradio as gr
 import numpy as np
 from PIL import Image, ImageOps
 
+from shared import media_process
 from shared.utils.plugins import WAN2GPPlugin
 
 
@@ -379,7 +380,7 @@ class MotionDesignerPlugin(WAN2GPPlugin):
         temp_path = source_path.with_suffix(".clean.webm")
         try:
             # Stream copy while stamping a constant frame rate into the container.
-            (
+            media_process.run_stream(
                 ffmpeg
                 .input(str(source_path))
                 .output(
@@ -393,7 +394,6 @@ class MotionDesignerPlugin(WAN2GPPlugin):
                     },
                 )
                 .overwrite_output()
-                .run(quiet=True)
             )
             if source_path.exists():
                 source_path.unlink()
@@ -426,7 +426,7 @@ class MotionDesignerPlugin(WAN2GPPlugin):
             str(video_path),
         ]
         try:
-            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            result = media_process.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             output = (result.stdout or "").strip().splitlines()
             # Expected output: nb_read_frames, nb_frames, avg_frame_rate, r_frame_rate (all may be present)
             frame_count = None

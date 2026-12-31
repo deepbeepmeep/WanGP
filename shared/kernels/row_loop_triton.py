@@ -4,17 +4,18 @@ giving rows first + counter * step of a tensor, and the segments of a segmented 
 turn's rows (exactly), residual_add_at adds rows to them as add_ / addcmul_ do, lora_residual_at is lora_triton.residual_ for them, rms_norm_modulate is a weightless RMSNorm with a segment
 modulation in one FP32 pass (fixed rows or a turn's), and modulate_runs is norm_modulate's modulation, one launch per run of segments
 (bit-identical to the per-segment kernels it replaced)."""
+from functools import cache
+
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 from .lora_triton import _scaled
-
 from shared.kernels.bf16_bits import bf16_bits_to_fp32, fp32_to_bf16_bits
 from shared.kernels.denoiser_bits_triton import _round_bf16
+from shared.kernels.triton_tuner import preload_kernel
 
 _INTS = ["N", "FIRST", "STEP", "LDX", "SPAN"]
-
-
 _MOVE_INTS = ["X_FIRST", "X_STEP", "Y_FIRST", "Y_STEP", "LDX", "LDY", "ROWS"]
 
 
@@ -189,7 +190,8 @@ _MOD_INTS = ["ROW0", "OFFSET", "SPAN", "SS", "SH"]
 
 
 @triton.jit(do_not_specialize=_MOD_INTS, do_not_specialize_on_alignment=_MOD_INTS)
-def _modulate_rows(X, SCALE, SHIFT, ROW0, OFFSET, SPAN, SS, SH, D, BITS: tl.constexpr, ROWS_BITS: tl.constexpr, BLOCK: tl.constexpr):
+def _modulate_rows(X, SCALE, SHIFT, ROW0, OFFSET, SPAN, SS, SH, D, BITS: tl.constexpr, ROWS_BITS: tl.constexpr,
+                   BLOCK: tl.constexpr, ROUNDED: tl.constexpr):
     """The segmented modulation of norm_modulate, one program per row and block of columns: row r of X takes modulation row
     ROW0 + (OFFSET + r) // SPAN (segments of SPAN rows), with the arithmetic of the per-segment
     kernels it replaced (BITS: BF16 as int16 bits, the modulation rows BF16 bits or FP32 rounded to BF16), element for element."""
@@ -215,9 +217,16 @@ def _modulate_rows(X, SCALE, SHIFT, ROW0, OFFSET, SPAN, SS, SH, D, BITS: tl.cons
         x = tl.load(pointer, valid, 0).to(tl.float32)
         scale = tl.load(SCALE + col, valid, 0).to(X.dtype.element_ty).to(tl.float32)
         shift = tl.load(SHIFT + col, valid, 0).to(X.dtype.element_ty).to(tl.float32)
-        factor = (1.0 + scale).to(X.dtype.element_ty).to(tl.float32)
-        scaled = (x * factor).to(X.dtype.element_ty).to(tl.float32)
-        tl.store(pointer, scaled + shift, valid)
+        if ROUNDED:
+            # Blackwell can contract packed arithmetic even with enable_fp_fusion=False.
+            # Match eager 1 + scale, mul_ and add_, including both intermediate BF16 casts.
+            factor = libdevice.add_rn(1.0, scale).to(X.dtype.element_ty).to(tl.float32)
+            scaled = libdevice.mul_rn(x, factor).to(X.dtype.element_ty).to(tl.float32)
+            tl.store(pointer, libdevice.add_rn(scaled, shift), valid)
+        else:
+            factor = (1.0 + scale).to(X.dtype.element_ty).to(tl.float32)
+            scaled = (x * factor).to(X.dtype.element_ty).to(tl.float32)
+            tl.store(pointer, scaled + shift, valid)
 
 
 def segment_runs(segments):
@@ -243,23 +252,68 @@ def segment_runs(segments):
     return runs
 
 
-def _launch_modulate(target, scale, shift, row0, offset, span, bits):
+def _launch_modulate(target, scale, shift, row0, offset, span, bits, rounded):
     width = target.shape[-1]
     rows_bits = bits and scale.dtype == torch.bfloat16
     scale, shift = (scale.view(torch.int16), shift.view(torch.int16)) if rows_bits else (scale, shift)
     block = min(1024, triton.next_power_of_2(width))
     _modulate_rows[(target.shape[0], triton.cdiv(width, block))](target, scale, shift, row0, offset, span, scale.stride(0), shift.stride(0), width, bits, rows_bits,
-                                                               block, enable_fp_fusion=False)
+                                                               block, rounded, enable_fp_fusion=False)
 
 
-def modulate_runs(output, shift, scale, segments, bits):
+def modulate_runs(output, shift, scale, segments, bits, *, rounded=False):
     """norm_modulate's modulation of a normalized output in place (bits: denoiser_bits_triton's, else denoiser_triton's), one launch per
     run of segments (segment_runs) instead of one per segment."""
     target = output.view(torch.int16) if bits else output
     for start, stop, row0, offset, span in segment_runs(segments):
-        _launch_modulate(target[start:stop], scale, shift, row0, offset, span, bits)
+        _launch_modulate(target[start:stop], scale, shift, row0, offset, span, bits, rounded)
     torch.autograd.graph.increment_version(output)
     return output
+
+
+@triton.jit
+def _gate_pair(A, B, OUT, SA, SB, ROWS, WIDTH, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < WIDTH
+    tl.store(OUT + row * WIDTH + col, tl.load(A + row * SA + col, mask, 0), mask)
+    tl.store(OUT + (ROWS + row) * WIDTH + col, tl.load(B + row * SB + col, mask, 0), mask)
+
+
+def gate_pair(first, second, dtype):
+    rows, width = first.shape
+    out = torch.empty((2, rows, width), device=first.device, dtype=dtype)
+    _gate_pair[(rows, triton.cdiv(width, 256))](first, second, out, first.stride(0), second.stride(0), rows, width, 256)
+    return out.unbind(0)
+
+
+@triton.jit(do_not_specialize=["STARTS", "GATES", "SR", "SX", "SG", "WIDTH"])
+def _segmented_residual(RES, X, GATE, STARTS, GATES, SR, SX, SG, WIDTH, COUNT: tl.constexpr, ROUND: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < WIDTH
+    index = GATES[0]
+    for i in tl.static_range(1, COUNT):
+        index = tl.where(row >= STARTS[i], GATES[i], index)
+    y = tl.load(X + row * SX + col, mask, 0).to(tl.float32)
+    scale = tl.load(GATE + index * SG + col, mask, 0).to(tl.float32)
+    target = RES + row * SR + col
+    value = libdevice.mul_rn(y, scale)
+    if ROUND:
+        value = value.to(X.dtype.element_ty).to(tl.float32)
+        tl.store(X + row * SX + col, value, mask)
+    tl.store(target, libdevice.add_rn(tl.load(target, mask, 0).to(tl.float32), value), mask)
+
+
+def segmented_residual_(residual, x, gate, segments, round_branch):
+    """One launch for an ordered cover, with arbitrary lengths and repeated or skipped gate rows."""
+    starts, _, gates = zip(*segments)
+    rows, width = residual.shape
+    _segmented_residual[(rows, triton.cdiv(width, 512))](residual, x, gate, starts, gates, residual.stride(0), x.stride(0),
+                                                       gate.stride(0), width, len(segments), round_branch, 512, enable_fp_fusion=False)
+    torch.autograd.graph.increment_version(residual)
+    if round_branch:
+        torch.autograd.graph.increment_version(x)
 
 
 def _norm_warps(block):
@@ -329,24 +383,30 @@ def rms_norm_rows_(rows, eps, weight=None):
     return rows
 
 
-@triton.jit(do_not_specialize=["FIRST", "STEP", "LDG", "HEADS"], do_not_specialize_on_alignment=["FIRST", "STEP", "LDG", "HEADS"])
-def _gate_heads_at(Q, GATE, COUNTER, FIRST, STEP, LDG, HEADS, D, HB: tl.constexpr, DB: tl.constexpr):
+_HEAD_INTS = ["FIRST", "STEP", "LDG", "HEADS", "LDQ", "LDH"]
+
+
+@triton.jit(do_not_specialize=_HEAD_INTS, do_not_specialize_on_alignment=_HEAD_INTS)
+def _gate_heads_at(Q, GATE, COUNTER, FIRST, STEP, LDG, HEADS, D, LDQ, LDH, LDD, HB: tl.constexpr, DB: tl.constexpr):
     """One program per row: its HEADS * D values times the gate of their head, as an (HB, DB) tile of head and head-dim ranges (no
     division per element)."""
     row = tl.program_id(0).to(tl.int64)
     head, dim = tl.arange(0, HB), tl.arange(0, DB)
     valid = (head < HEADS)[:, None] & (dim < D)[None, :]
-    gate = tl.load(GATE + (FIRST + tl.load(COUNTER) * STEP + row) * LDG + head, head < HEADS, 0).to(tl.float32)
-    pointer = Q + row * HEADS * D + head[:, None] * D + dim[None, :]
+    gate = tl.load(GATE + FIRST + tl.load(COUNTER) * STEP + row * LDG + head, head < HEADS, 0).to(tl.float32)
+    pointer = Q + row * LDQ + head[:, None] * LDH + dim[None, :] * LDD
     tl.store(pointer, (tl.load(pointer, valid, 0).to(tl.float32) * gate[:, None]).to(Q.dtype.element_ty), valid)
 
 
-def gate_heads_at(query, gates, counter, first, step):
-    """query (rows, heads, head_dim) contiguous, each head of each row times its gate: gates (R, heads) at rows first + counter * step (a
-    CUDA graph loop's turn), the product rounded once as query.mul_(gates[rows].unsqueeze(-1)) rounds it."""
+def gate_heads_at(query, gates, counter, first, step, *, by_head=False):
+    """query (rows, heads, head_dim), each head of each row times its gate: gates (R, heads) at rows first + counter * step (a
+    CUDA graph loop's turn), or at those columns with by_head. Round once as query.mul_(gates.unsqueeze(-1)) does."""
     rows, heads, head_dim = query.shape
+    if not by_head:
+        first, step = first * gates.stride(0), step * gates.stride(0)
     hb, db = triton.next_power_of_2(heads), triton.next_power_of_2(head_dim)
-    _gate_heads_at[(rows,)](query, gates, counter, first, step, gates.stride(0), heads, head_dim, hb, db, num_warps=min(16, max(4, hb * db // 512)))
+    _gate_heads_at[(rows,)](query, gates, counter, first, step, gates.stride(0), heads, head_dim, *query.stride(), hb, db,
+                            num_warps=min(16, max(4, hb * db // 512)))
     torch.autograd.graph.increment_version(query)
     return query
 
@@ -465,3 +525,16 @@ def rms_norm_modulate_add_(rows, eps, shift, scale, span, residual):
                                      block, num_warps=_norm_warps(block))
     torch.autograd.graph.increment_version(residual)
     return residual
+
+
+@cache
+def preload_row_copy(device, dtype):
+    """Contiguous head-loop copies: packed words, floating scales and any odd-width activation rows. All offsets and sizes are dynamic."""
+    with torch.cuda.device(device):
+        for kind in (torch.int32, torch.float32, dtype):
+            block = 16384 // kind.itemsize
+            preload_kernel(_move_flat, kind, kind, torch.int64, 0, block, 0, 0, block, block, block, num_warps=8)
+
+
+def preload_column_store(dtype, rows, width, stride):
+    preload_kernel(_store_columns_at, dtype, dtype, torch.int64, 0, width, width, stride, rows, width, 1024)

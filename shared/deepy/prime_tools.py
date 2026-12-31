@@ -393,6 +393,9 @@ class DeepyPrimeTools:
         self._remember_gallery_input_references(tool_name, arguments)
         future = Future()
         self._request_queue.put((tool_name, dict(arguments or {}), future))
+        preview = (self.tool_overrides.get(tool_name) or {}).get("reply_preview")
+        if preview is not None:
+            preview.wait(future)
         result = future.result()
         if isinstance(result, dict):
             normalized = self._enforce_output_budget(tool_name, self.file_access_policy.virtualize_result(result))

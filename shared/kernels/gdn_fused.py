@@ -77,7 +77,7 @@ def conv_gates(qkv, x, history, conv_weight, weight_alpha, weight_beta, ssm_a, s
     block_columns = 512
     _conv_gates_kernel[(value_heads + channels // head_dim,)](
         qkv, x, history, conv_weight, weight_alpha, weight_beta, ssm_a, ssm_dt, h, gate, beta, snapshots, tokens,
-        channels, columns, value_heads, query_key_blocks, head_dim, block_columns, columns // block_columns, PDL=pdl.enabled(qkv.device), num_warps=4, launch_pdl=pdl.enabled(qkv.device))
+        channels, columns, value_heads, query_key_blocks, head_dim, block_columns, columns // block_columns, num_warps=4, **pdl.launch(qkv.device))
     torch.autograd.graph.increment_version(history)
 
 
@@ -212,8 +212,8 @@ def conv_gates_rows(qkv, x, history, conv_weight, weight_alpha, weight_beta, ssm
     block_columns = 512
     _conv_gates_rows_kernel[(value_heads * tokens + channels // head_dim * (1 + max(tokens - 3, 0)),)](
         qkv, x, history, conv_weight, alpha_rows, beta_rows, ssm_a, ssm_dt, h, gate, beta, snapshots, tokens, alpha_bytes, beta_bytes, qkv.stride(0),
-        channels, columns, value_heads, (channels - value_heads * head_dim) // head_dim, head_dim, block_columns, columns // block_columns, alpha_type, beta_type, PDL=pdl.enabled(qkv.device), num_warps=4,
-        launch_pdl=pdl.enabled(qkv.device))
+        channels, columns, value_heads, (channels - value_heads * head_dim) // head_dim, head_dim, block_columns, columns // block_columns, alpha_type, beta_type, num_warps=4,
+        **pdl.launch(qkv.device))
     torch.autograd.graph.increment_version(history)
 
 
@@ -223,9 +223,9 @@ def step_norm(h, gate, beta, z, gamma, state, pre, y, eps, out=None):
     tokens, channels = h.shape
     _, value_heads, dim_k, dim_v = state.shape
     key_dim = (channels - value_heads * dim_v) // 2
-    flag = pdl.enabled(h.device)
-    _step_kernel[(dim_v // STEP_COLUMNS, value_heads)](h, gate, beta, state, pre, y, tokens, channels, key_dim, value_heads, key_dim // dim_k, dim_k, dim_v, STEP_COLUMNS, True, PDL=flag, num_warps=STEP_WARPS, launch_pdl=flag)
-    _out_norm_kernel[(tokens * value_heads,)](y, z, gamma, y if out is None else out, eps, dim_k, dim_v, PDL=flag, Z_ROW=z.stride(0), HV=value_heads, num_warps=2, launch_pdl=flag)
+    launch = pdl.launch(h.device)
+    _step_kernel[(dim_v // STEP_COLUMNS, value_heads)](h, gate, beta, state, pre, y, tokens, channels, key_dim, value_heads, key_dim // dim_k, dim_k, dim_v, STEP_COLUMNS, True, num_warps=STEP_WARPS, **launch)
+    _out_norm_kernel[(tokens * value_heads,)](y, z, gamma, y if out is None else out, eps, dim_k, dim_v, Z_ROW=z.stride(0), HV=value_heads, num_warps=2, **launch)
     torch.autograd.graph.increment_version(state)
 
 
@@ -234,8 +234,8 @@ def step_replay(h, gate, beta, state, pre, tokens):
     _, value_heads, dim_k, dim_v = state.shape
     channels = h.shape[-1]
     key_dim = (channels - value_heads * dim_v) // 2
-    _step_kernel[(dim_v // STEP_COLUMNS, value_heads)](h, gate, beta, state, pre, None, tokens, channels, key_dim, value_heads, key_dim // dim_k, dim_k, dim_v, STEP_COLUMNS, False, PDL=pdl.enabled(h.device),
-                                                       num_warps=STEP_WARPS, launch_pdl=pdl.enabled(h.device))
+    _step_kernel[(dim_v // STEP_COLUMNS, value_heads)](h, gate, beta, state, pre, None, tokens, channels, key_dim, value_heads, key_dim // dim_k, dim_k, dim_v, STEP_COLUMNS, False,
+                                                       num_warps=STEP_WARPS, **pdl.launch(h.device))
     torch.autograd.graph.increment_version(state)
 
 

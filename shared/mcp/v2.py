@@ -470,7 +470,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 records = [{**core._compact_deepy_model_metadata(item), **({"specialities": [entry["name"] for entry in item["specialities"]]} if item.get("specialities") else {}),
                             **({"templates": templates[item["model_type"]]} if item["model_type"] in templates else {}), **({"missing_capabilities": missing[item["model_type"]]} if fewest else {})} for item in records]
                 if not filters["query"] and not specialities:  # browsing: identify models compactly
-                    records = [{key: item[key] for key in ("model_type", "name", "installed", "accelerated", "size", "specialities", "templates", "missing_capabilities", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in item} for item in records]
+                    records = [{key: item[key] for key in ("model_type", "name", "installed", "accelerated", "size", "specialities", "templates", "missing_capabilities", "max_duration_seconds", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in item} for item in records]
             if filters.get("resolution"):
                 metadata = {**(metadata or {}), "resolution_unknown_count": unknown_count}
         result = collection(["models", action, filters, installed, required, specialities, arguments.get("preferences", {})], records, arguments, "specialities" if action == "specialities" else "models", metadata=metadata)

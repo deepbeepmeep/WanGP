@@ -89,9 +89,17 @@ class WorkspaceSupport:
     def _workspace_choices(self, items, assigned):
         groups = {'users': 'Users', 'deepy': 'Deepy', 'mcp': 'MCP'}
         providers = get_workspace_providers()
+        history_groups = {}
+        images = {}
         for key, provider in providers.items():
             groups[key] = provider.label
-        images = {}
+            if provider.history_sessions:
+                owner = provider.app_name
+                name = owner + ' · ' + provider.label if owner and owner != provider.label else provider.label
+                history_groups[key] = {'name': name, 'icon': provider.icon or provider.plugin_icon}
+                if provider.picker_image:
+                    images[key] = provider.picker_image
+                    history_groups[key]['picker_icon'] = key
         # Keep catalog order, independent of which records represent each app.
         latest = {}
         for item in items:
@@ -121,7 +129,7 @@ class WorkspaceSupport:
             if key not in latest or priority > latest[key][0]:
                 latest[key] = priority, identity
         visible = {identity for _, identity in latest.values()}
-        return groups, [item['id'] for item in items if self._workspace_group(item) == 'users' or item['id'] in visible], images
+        return groups, [item['id'] for item in items if self._workspace_group(item) == 'users' or item['id'] in visible], images, history_groups
 
     def workspace_snapshot(self):
         if self.workspaces is None:
@@ -142,9 +150,9 @@ class WorkspaceSupport:
                 # Detached generations can outlive the MCP transport that submitted them.
                 if item['id'] in agents or not item.get('live_deepy') and background_gallery(self, item['id']) is not None:
                     item['live_mcp'] = True
-            groups, main, images = self._workspace_choices(items, assigned)
+            groups, main, images, history_groups = self._workspace_choices(items, assigned)
             return {'revision': self.workspace_revision, 'selected': self.workspace_id, 'items': items, 'session_workspace_id': assigned,
-                    'groups': groups, 'main': main, 'picker_icons': images,
+                    'groups': groups, 'main': main, 'picker_icons': images, 'history_groups': history_groups,
                     'deepy_locked': locked, 'deepy_selected': self.workspace_id if plugin else destination}
 
     def deepy_workspace_id(self):
@@ -152,8 +160,11 @@ class WorkspaceSupport:
         return owned['id'] if owned else self._session.gallery_workspace_id or self.workspace_id
 
     def media_workspace_id(self, from_chat):
-        # A chat attachment follows the conversation. Ordinary uploads follow the picker.
-        return self.deepy_workspace_id() if from_chat and self._session.plugin_agent_id else self.workspace_id
+        # Deepy's picker can point to a different workspace from the visible Gradio
+        # gallery. During a plugin job the picker stays on the user's gallery.
+        if not from_chat and (self._session.plugin_agent_id or self._idle_plugin_chat):
+            return self.workspace_id
+        return self.deepy_workspace_id()
 
     def save_background(self, workspace_id, gallery):
         with self._mutation_lock:
@@ -202,16 +213,19 @@ class WorkspaceSupport:
             return self.gallery.snapshot(self._web_gallery_cache[1])
 
     def prepare_media_workspace(self):
-        if self.workspaces is None or self._session.plugin_agent_id:
+        if self.workspaces is None or self._session.plugin_agent_id or self._idle_plugin_chat:
             return
+        # An import may create Deepy's workspace while a render owns the main
+        # gallery. Write to it in place and leave activation to the next turn.
+        activate = not (self.generation_running or self.conversation_busy)
         if not self._deepy_workspace_locked():
-            self.activate_workspace(self.deepy_workspace_id())
+            if activate:
+                self.activate_workspace(self.deepy_workspace_id())
             return
         controller, session = self._deps.controller, self._session
         owned = self.workspaces.for_session(session.storage_session_id)
-        if owned is not None and owned['id'] == self.workspace_id:
+        if owned is not None and (not activate or owned['id'] == self.workspace_id):
             return
-        self.require_idle()
         if owned is None and not controller.dedicated_workspace_enabled():
             raise DeepyBusy('Restart WanGP to activate dedicated workspaces before importing into Deepy.')
         if not session.storage_session_id:
@@ -219,7 +233,7 @@ class WorkspaceSupport:
             # workspace a provisional title, without starting the engine.
             session_store.ensure_session(session, '', controller.get_deepy_type(), session.gallery_media_mode, media_import=True)
             self.publish('chat', chat.build_sync_event(session))
-        self.ensure_session_workspace()
+        self.ensure_session_workspace(activate=activate)
 
     def _deepy_workspace_locked(self):
         # Follow the running mode; saved preferences may await Save or restart.
@@ -292,11 +306,11 @@ class WorkspaceSupport:
             self.publish_workspaces()
         self._session.gallery_workspace_id = self.workspace_id
 
-    def ensure_session_workspace(self):
+    def ensure_session_workspace(self, *, activate=True):
         session = self._session
         if session.plugin_agent_id:
             return  # the job already has its workspace, independent of either gallery picker
-        if not self._deepy_workspace_locked() and self.deepy_workspace_id() != self.workspace_id:
+        if activate and not self._deepy_workspace_locked() and self.deepy_workspace_id() != self.workspace_id:
             if self.generation_running:
                 raise DeepyBusy('Wait for the current generation before starting Deepy in another workspace.')
             self.activate_workspace(self.deepy_workspace_id(), execution=True)
@@ -323,15 +337,15 @@ class WorkspaceSupport:
             self.note_workspace_session(workspace_id)
             if workspace_id == self.workspace_id and session.gallery_workspace_id == workspace_id:
                 return
-            if workspace_id != self.workspace_id:
+            if activate and workspace_id != self.workspace_id:
                 if self.generation_running:
                     raise DeepyBusy('Wait for the current generation before starting Deepy in another workspace.')
                 self.save_workspace()
                 self._apply_workspace(workspace_id)
                 self._deps.callbacks.emit('save_workspace_choice', workspace_id)
                 self.publish('gallery', self.gallery_snapshot())
-                self.publish_workspaces()
             session.gallery_workspace_id = workspace_id
+            self.publish_workspaces()
             session_store.schedule_autosave(session)
 
     def rename_session_workspace(self, session_id, title):
@@ -378,7 +392,7 @@ class WorkspaceSupport:
         scope = json.dumps([record['id'], record['name'], provider_id, warning, targets])
         return {'warning': warning, 'confirmation': hashlib.sha256(scope.encode()).hexdigest()}, delete
 
-    def _remove_workspace(self, workspace_id, *, manager=False, session_id=None):
+    def _remove_workspace(self, workspace_id, *, manager=False, session_id=None, archive=False):
         before = self.workspace_snapshot()
         group = self._workspace_group(self.workspaces.records[workspace_id])
 
@@ -395,7 +409,12 @@ class WorkspaceSupport:
             index = previous.index(workspace_id)
         else:
             index = next(i for i, key in enumerate(previous) if self._workspace_group(self.workspaces.records[key]) == group)
-        self.workspaces.delete(workspace_id, deepy_session_id=session_id)
+        if archive:
+            self.workspaces.archive(workspace_id)
+            if not self.workspaces.records:
+                self.workspaces.create('Default')
+        else:
+            self.workspaces.delete(workspace_id, deepy_session_id=session_id)
         remaining = choices(self.workspace_snapshot())
         return remaining[min(index, len(remaining) - 1)]
 
@@ -405,12 +424,12 @@ class WorkspaceSupport:
             if owned is not None:
                 self._remove_linked_workspace(owned['id'], manager=manager, session_id=session_id)
 
-    def _remove_linked_workspace(self, workspace_id, *, manager=False, session_id=None):
-        replacement = self._remove_workspace(workspace_id, manager=manager, session_id=session_id)
+    def _remove_linked_workspace(self, workspace_id, *, manager=False, session_id=None, archive=False):
+        replacement = self._remove_workspace(workspace_id, manager=manager, session_id=session_id, archive=archive)
         # A different conversation in selectable mode may also have been using this gallery.
         if self._session.gallery_workspace_id == workspace_id:
             with self._session.turn_lock:
-                self._session.pending_chat_media.clear()
+                self._session.pending_chat_media[:] = [item for item in self._session.pending_chat_media if item.get('document')]
                 self._session.gallery_workspace_id = replacement if self.workspace_id == workspace_id else self.workspace_id
             session_store.schedule_autosave(self._session)
         if self.workspace_id == workspace_id:
@@ -472,7 +491,7 @@ class WorkspaceSupport:
                 associate = not plugin and (payload.get('context') == 'deepy' or self._session.gallery_workspace_id not in ('', *self.workspaces.records))
                 if associate and workspace_id != self.deepy_workspace_id() and not self.workspaces.for_session(self._session.storage_session_id):
                     with self._session.turn_lock:
-                        self._session.pending_chat_media.clear()
+                        self._session.pending_chat_media[:] = [item for item in self._session.pending_chat_media if item.get('document')]
                 self._apply_workspace(workspace_id, associate=associate)
                 self._deps.callbacks.emit('save_workspace_choice', self.workspace_id)
                 self.publish('gallery', self.gallery_snapshot())

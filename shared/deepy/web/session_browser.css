@@ -1,0 +1,136 @@
+/* Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) */
+.session-bar .deepy-history-open {
+    align-self: center; display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px;
+    color: #35617c; border: 0; border-radius: 8px; background: transparent; padding: 0; cursor: pointer;
+}
+.deepy-history-open[hidden] { display: none !important; }
+.session-bar .deepy-history-open:hover { background: #6997bb25; }
+.chat__settings-launchers .deepy-history-open { flex-direction: column; gap: 8px; color: #0f5375; }
+.chat__settings-launchers .deepy-history-open svg { flex: none; }
+@media (max-width: 900px) {
+    #assistant_chat_settings_launcher_host .deepy-history-open { flex-direction: row; padding: 5px 10px; }
+}
+.dark .deepy-history-open { color: #b7deef; }
+.deepy-browse-sessions { padding: 8px 12px; background: var(--button-secondary-background-fill, #e2edf6); color: var(--body-text-color, #164f70); border-radius: 8px; cursor: pointer; }
+.chat__pending-upload-link[data-media-kind=upload] small { display: block; font-size: 11px; }
+.chat__pending-upload-link[data-media-kind=upload] {
+    display: flex; align-items: center; gap: 5px; background: #649cc217; border-radius: 10px; padding-right: 10px;
+}
+.chat__pending-upload-link[data-media-kind=upload] .chat__attachment-title {
+    display: block; max-width: 13ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px;
+}
+dialog.deepy-history {
+    --dh-bg: #fff; --dh-muted: #557285; --dh-line: #d7e5ed; --dh-panel: #f5f9fc; --dh-ink: #193950;
+    --dh-active: #deeff9; --dh-accent: #08648c;
+    display: flex; flex-direction: column; position: fixed; inset: 0; padding: 0; margin: auto;
+    background: var(--dh-bg); color: var(--dh-ink); border: 1px solid var(--dh-line); border-radius: 17px;
+    width: min(1120px, 96vw); height: min(850px, 92dvh); max-width: none; max-height: none;
+    box-shadow: 0 22px 65px #001c3940; font: 14px/1.45 system-ui, sans-serif; overflow: hidden;
+}
+dialog.deepy-history.is-dark {
+    color-scheme: dark; --dh-bg: #182633; --dh-muted: #a4bdce; --dh-line: #384b5c; --dh-panel: #13202c;
+    --dh-ink: #edf5fa; --dh-active: #24465b; --dh-accent: #97d8fa;
+}
+dialog.deepy-history:not([open]) { display: none; }
+.deepy-history::backdrop { background: #091b2b70; }
+.deepy-history * { box-sizing: border-box; min-width: 0; }
+.deepy-history :where(header, footer, nav, .dh-tools, .dh-pages) { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: none; }
+.deepy-history header { padding: 12px 18px; border-bottom: 1px solid var(--dh-line); gap: 14px; flex-wrap: nowrap; }
+.deepy-history strong { font: 600 17px/1.4 system-ui; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.deepy-history header :is(.dh-archive, a) { margin-left: auto; white-space: nowrap; font-size: 14px; color: var(--dh-accent); }
+.deepy-history small { color: var(--dh-muted); font: 12px/1.4 system-ui; }
+.deepy-history :where(button, a) {
+    width: auto;
+    cursor: pointer; color: var(--dh-ink); font: 500 14px/1.4 system-ui; padding: 7px 11px;
+    background: transparent; border: 0; border-radius: 8px; box-shadow: none; text-align: left;
+}
+.deepy-history header button { font-size: 24px; padding: 0 8px; }
+.deepy-history header .dh-archive[hidden] + button { margin-left: auto; }
+.deepy-history :is(button, a):hover { background: var(--dh-panel); }
+.deepy-history button:is([aria-pressed=true], [aria-current=true]) { background: var(--dh-active); color: var(--dh-accent); }
+.deepy-history button:disabled { opacity: .58; cursor: default; }
+.deepy-history :focus-visible { outline: 2px solid var(--dh-accent); outline-offset: -2px; }
+.deepy-history .dh-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(210px, 26%) 1fr; }
+.deepy-history :is(aside, .dh-main, .dh-panel) { display: flex; flex-direction: column; min-height: 0; }
+.deepy-history aside { padding: 14px; background: var(--dh-panel); border-right: 1px solid var(--dh-line); }
+.deepy-history .dh-filters { display: flex; flex-direction: column; gap: 8px; }
+.deepy-history :is(input, select) { width: 100%; background: var(--dh-bg); color: var(--dh-ink); padding: 9px 10px; border: 1px solid var(--dh-line); border-radius: 8px; font: inherit; }
+.deepy-history [hidden] { display: none !important; }
+.deepy-history footer .dh-open-app { color: white; background: #105679; margin-left: auto; padding: 8px 16px; text-decoration: none; font-weight: 600; }
+.deepy-history footer .dh-open-app:hover { background: #074766; }
+.deepy-history .dh-list { overflow-y: auto; margin: 12px -4px 0; }
+.deepy-history .dh-list button { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; width: 100%; gap: 3px 8px; margin-bottom: 4px; padding: 10px; overflow-wrap: anywhere; }
+.deepy-history .dh-list .wangp-workspace-icon { grid-row: 1 / span 2; font-size: 17px; }
+.deepy-history .dh-list .wangp-workspace-icon + span { white-space: normal; }
+.deepy-history .dh-list button:hover:not([aria-current=true]) { background: var(--dh-bg); }
+.deepy-history .dh-main > strong { flex: none; padding: 16px 18px 10px; }
+.deepy-history nav { padding: 0 14px 12px; border-bottom: 1px solid var(--dh-line); }
+.deepy-history .dh-panel { flex: 1; overflow: auto; }
+.deepy-history .dh-chat { height: 100%; }
+.deepy-history iframe { border: none; display: block; width: 100%; height: 100%; }
+.deepy-history .dh-note { margin: auto; padding: 24px; color: var(--dh-muted); text-align: center; grid-column: 1/-1; }
+.deepy-history .dh-tools { padding: 10px 14px; }
+.deepy-history .dh-tools button { font-size: 13px; }
+.deepy-history .dh-tools small { margin-left: auto; overflow-wrap: anywhere; }
+.deepy-history :is(.dh-grid, .dh-files) { overflow: auto; display: grid; gap: 12px; padding: 8px 16px 16px; }
+.deepy-history .dh-grid { grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); }
+.deepy-history .dh-grid button { display: flex; flex-direction: column; gap: 4px; padding: 6px; border: 1px solid var(--dh-line); }
+.deepy-history .dh-grid :is(img, .media-audio-thumbnail) { width: 100%; aspect-ratio: 4/3; border-radius: 5px; object-fit: cover; background: var(--dh-panel); display: grid; place-items: center; font-size: 26px; }
+.deepy-history .dh-grid span { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.deepy-history .dh-files { gap: 0; }
+.deepy-history .dh-files button { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 10px; border-bottom: 1px solid var(--dh-line); overflow-wrap: anywhere; }
+.deepy-history .dh-files small { white-space: nowrap; }
+.deepy-history .dh-pages { justify-content: center; }
+.deepy-history footer { margin: 0; padding: 12px 16px; border-top: 1px solid var(--dh-line); }
+.deepy-history footer button { width: auto; text-align: center; }
+.deepy-history footer button:last-child { background: #105679; color: white; margin-left: auto; border-color: #105679; }
+.deepy-history footer button:last-child:hover { background: #074766; }
+.deepy-history footer button[data-operation=delete] { color: #a12630; border-color: #db999d; background: #fff3f3; }
+.deepy-history.is-dark footer button[data-operation=delete] { color: #ffbabe; border-color: #9c565c; background: #472c36; }
+.deepy-history footer button:enabled:hover, .dh-confirm button:hover { filter: brightness(.94); }
+.deepy-history header .dh-archive { padding: 6px 12px; background: var(--dh-panel); border: 1px solid var(--dh-line); }
+.deepy-history .dh-error:not(:empty) { padding: 8px 16px; }
+dialog.dh-confirm { height: fit-content; margin: auto; }
+.dh-confirm .wangp-workspace-actions button { width: auto; }
+.dh-confirm label { margin: 0; }
+dialog.deepy-history.dh-preview { width: min(870px, 94vw); height: fit-content; max-height: 87dvh; }
+.deepy-history.dh-preview section { overflow: auto; text-align: center; padding: 16px; }
+.deepy-history.dh-preview :is(img, .mesh-viewer) { max-width: 100%; max-height: 58dvh; margin: auto; }
+.deepy-history.dh-preview section button { max-width: 100%; cursor: zoom-in; }
+.deepy-history .dh-import { margin: 0; padding: 12px 16px; border-top: 1px solid var(--dh-line); flex-wrap: wrap; }
+.deepy-history .dh-import button:last-child { background: #105679; color: white; border-color: #105679; }
+.dh-transfer {
+    position: absolute; z-index: 1001; bottom: 14px; left: 50%; transform: translateX(-50%);
+    max-width: 92%; width: max-content; overflow-wrap: anywhere; pointer-events: none;
+    padding: 10px 15px; border-radius: 10px; background: #105679; color: white;
+    box-shadow: 0 4px 16px #071f303d; font: 600 14px/1.4 system-ui;
+}
+.dh-transfer.dh-failed { background: #922b39; }
+@media (max-width: 820px) {
+    .dh-media .wgp-mv-btn span { display: none; }
+    .dh-media .wgp-mv-action { padding: 0 8px; }
+}
+dialog.dh-media { width: 100%; height: 100%; max-height: none; max-width: none; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
+dialog.dh-media::backdrop { background: transparent; backdrop-filter: none; }
+.dh-media .wgp-mv-btn { width: auto; }
+.dh-media .wgp-mv:has(.dh-details) { overflow: auto; }
+.dh-media .dh-details { flex: none; padding: 8px; background: white; color: #24485d; border-radius: 8px; }
+.dh-media .dh-details iframe { display: block; width: 100%; height: min(220px, 30dvh); border: none; }
+.deepy-history.dh-preview .mesh-viewer { display: block; height: 52dvh; }
+.deepy-history.dh-preview iframe { margin-top: 12px; height: 220px; background: white; }
+.deepy-history.dh-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; font: 14px/1.55 ui-monospace, monospace; color: inherit; }
+@media (max-width: 680px) {
+    .deepy-history .dh-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+    .deepy-history aside { padding: 8px; border-right: none; border-bottom: 1px solid var(--dh-line); }
+    .deepy-history .dh-filters { flex-direction: row; }
+    .deepy-history .dh-filters select { flex: 0 0 min(60%, 205px); padding-inline: 6px; font-size: 13px; }
+    .deepy-history .dh-list { display: flex; gap: 4px; margin: 5px 0 0; overflow-x: auto; }
+    .deepy-history .dh-list button { flex: 0 0 180px; padding: 6px; margin: 0; }
+    .deepy-history .dh-list .wangp-workspace-icon + span, .deepy-history .dh-list small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .deepy-history .dh-main > strong { padding: 8px 12px; }
+    .deepy-history nav { padding: 0 6px 6px; }
+    .deepy-history nav button { padding: 6px; }
+    .deepy-history footer { padding: 8px; gap: 2px; }
+    .deepy-history footer button { padding: 7px; font-size: 13px; }
+    .deepy-history .dh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

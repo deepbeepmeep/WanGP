@@ -310,7 +310,13 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.post("/api/productions/{production_id}/upload")
     async def upload(production_id: str, file: UploadFile = File(...), role: str = Form("bin"), target: str | None = Form(None)):
-        production(production_id)
+        project = production(production_id)
+        if role == "document":
+            from shared.deepy import documents
+            from shared.utils.downloads import register_file_download
+            entry = await documents.receive(file, documents.save_plugin_upload, project.folder / 'documents')
+            download = register_file_download(entry['path'], 'application/octet-stream')
+            return {**download, "reference": documents.plugin_references([entry])}
         if role not in ("bin", "song", "source", "reference", "cast", "take", "shot", "painted", "track", "subtitles", "start", "end", "line", "audio"):
             raise HTTPException(400, "Unknown upload role.")
         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.filename or "").suffix) as handle:

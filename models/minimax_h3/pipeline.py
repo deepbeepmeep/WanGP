@@ -432,6 +432,7 @@ def _pil_to_video(image):
 
 class MiniMaxH3Pipeline:
     refinement_api = "masked_video_sigma_v1"
+    yimu = False
 
     def __init__(self, transformer, text_encoder, video_vae, audio_vae, latent_upscaler=None, reference_mode=False, audio_only=False, dtype=torch.bfloat16, fixed_prompt=None, image_model=None, remake_mode=None):
         self.dwd_lora = None  # pi-H3 DWD: the URL of its built-in LoRA (handler)
@@ -939,6 +940,13 @@ class MiniMaxH3Pipeline:
                  starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False,
                  custom_settings=None, duration_seconds=None, verbose_level=0, dialogue_segment=False, image_mode=0,
                  context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, offloadobj=None, **kwargs):
+        if self.yimu:
+            from .yimu import generate
+            self._set_interrupt_state()
+            self._check_abort()
+            self._configure_tiling(VAE_tile_size)
+            return generate(self, input_prompt, input_ref_images[0], audio_guide, frame_num, height, width, seed,
+                            custom_settings or {}, callback, set_progress_status)
         if self.world is not None and not world_segment:  # a world model: its prompt's segments, or an exploration (world.H3World)
             return self.world.generate(input_prompt, input_custom, world_output, image_start, frame_num, height, width, seed, callback,
                                        {"sampling_steps": sampling_steps, "VAE_tile_size": VAE_tile_size, "set_progress_status": set_progress_status, "attention_sparsity": attention_sparsity, "loras_slists": loras_slists,

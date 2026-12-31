@@ -1,0 +1,16 @@
+{
+    "model": {
+        "name": "Mundus Fast – Panorama to 3D",
+        "architecture": "mundus_fast_panorama",
+        "description": "Reconstruct a full 360° Gaussian splat scene from a 2:1 panorama with MoGe-3 and Orb. For local noncommercial evaluation.",
+        "group": "recon3d",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/moge3_vitl_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/3D/resolve/main/moge3_vitl_int8_convrot.safetensors"
+        ]
+    },
+    "prompt": "",
+    "video_prompt_type": "I",
+    "num_inference_steps": 1,
+    "batch_size": 1
+}

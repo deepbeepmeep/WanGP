@@ -305,7 +305,7 @@ class Attention(nn.Module):
                                               lambda query, key, group: _norm_rope_(query, key, self.qknorm, freqs),
                                               fused_quant=lambda query, key, group, core, settings: _norm_rope_quant(query, key, self.qknorm, freqs, core, settings),
                                               kv_heads=self.kvheads, attention_mask=None if mask is None else mask.transpose(1, 2),
-                                              sol3_prefix_tokens=txt_len or 0).flatten(2)
+                                              sage3_layout=("prefix", txt_len or 0), sol3_prefix_tokens=txt_len or 0).flatten(2)
             ops.sigmoid_gate_(out, [gate])
             del gate
             return self.wo(out)

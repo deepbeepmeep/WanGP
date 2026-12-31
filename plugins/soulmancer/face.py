@@ -22,6 +22,13 @@ FULL_BODY_DETAIL = True  # CPU detail recovery for a confidently matched, front-
 FULL_BODY_CANVAS = True  # False uses the conversation frame for both views
 
 
+def _frame_size(height, width):
+    """The refined frame is twice Vidu's backbone size on each axis."""
+    from models.vidu_s3.vidu_s3_model import backbone_preset, model_resolution
+    h, w = model_resolution(width, height, backbone_preset(width, height))
+    return 2 * h, 2 * w
+
+
 def _identity_mode(resolution):
     default = FULL_BODY_IDENTITY_480P if resolution == RESOLUTIONS["480p"] else FULL_BODY_IDENTITY
     override = os.environ.get("WANGP_SOULMANCER_BODY_IDENTITY", "").strip()
@@ -210,7 +217,7 @@ class Face:
         self.options = None
         self.model = self.offloadobj = self.model_type = self.config = self.profile = None
         self.lock = threading.Lock()
-        self._sizes = {}  # size(): (portrait, its date, resolution, model type, fit canvas) -> (height, width)
+        self._sizes = {}  # size(): portrait, settings and framing -> Solo and Group dimensions
         self._portrait_matches = {}
 
     def _body_focus(self, close, portrait, image, *, with_scale=False):
@@ -243,9 +250,8 @@ class Face:
             self.model_type, self.config, self.profile = model_type, config, profile
             offload_registry.register_offloadobj(REGISTRY_NAME, self.offloadobj, self.release)
 
-    def _fitted(self, portrait, resolution, model_type, size=None, *, full_body=False):
-        """The portrait fitted to the resolution as WanGP fits a Start Image: (image, height, width). size: (height, width) to crop it to
-        instead (a group's characters share one size)."""
+    def _fitted(self, portrait, resolution, model_type, size=None, *, full_body=False, solo=False):
+        """Return (image, height, width). Solo keeps the entire portrait, a group shares one crop size."""
         from PIL import Image, ImageOps
         from shared.utils.utils import calculate_dimensions_and_resize_image
         model_def = self.plugin.get_model_def(model_type)
@@ -255,50 +261,70 @@ class Face:
         if full_body and size is not None:
             # The shared canvas of a group can be wider than a standing portrait.
             return ImageOps.pad(image, (width, height), Image.Resampling.LANCZOS, color=image.getpixel((0, 0))), height, width
+        if solo and size is not None:
+            # The model's grid rarely matches the photograph exactly. Extend its
+            # edges to the grid without trimming the picture or stretching faces.
+            import numpy as np
+            scale = min(width / image.width, height / image.height)
+            w, h = (max(1, round(side * scale)) for side in image.size)
+            image = image.resize((w, h), Image.Resampling.LANCZOS)
+            dx, dy = width - w, height - h
+            if dx or dy:
+                pad = ((dy // 2, dy - dy // 2), (dx // 2, dx - dx // 2), (0, 0))
+                image = Image.fromarray(np.pad(np.asarray(image), pad, mode="edge"))
+            return image, height, width
         if size is not None and image.width / image.height < width / height:
             # For a tall portrait, take more of the extra height from below the shoulders.
             return ImageOps.fit(image, (width, height), Image.Resampling.LANCZOS, centering=(.5, .25)), height, width
         return calculate_dimensions_and_resize_image(image, height, width, fit_canvas, fit_canvas == 2, block_size=model_def.get("vae_block_size", 16))
 
-    def size(self, portrait, resolution, model_type, *, full_body=False):
-        """The (height, width) of a run of portrait at resolution: runs of one size are made in turns (they share the model's caches); the
-        page's card takes its shape. Kept per portrait file and settings."""
+    def size(self, portrait, resolution, model_type, *, full_body=False, solo=False):
+        """Return (height, width). The picker needs both shapes, so read the photo once for Solo and Group."""
+        from PIL import Image, ImageOps
+        from shared.utils.utils import calculate_new_dimensions
         body = full_body and FULL_BODY_CANVAS
-        key = (str(portrait), os.path.getmtime(portrait), resolution, model_type, self.plugin.server_config.get("fit_canvas", 0), body)
-        if body and key not in self._sizes:
-            from PIL import Image, ImageOps
+        fit_canvas = self.plugin.server_config.get("fit_canvas", 0)
+        key = (str(portrait), os.stat(portrait).st_mtime_ns, resolution, model_type, fit_canvas, body)
+        if key not in self._sizes:
             with Image.open(portrait) as source:
                 w, h = ImageOps.exif_transpose(source).size
-            # Use the body photo's proportions at the preset's pixel budget. Keep
-            # some lateral room for motion even in a very narrow standing portrait.
-            aspect = max(.54, min(1., w / h))
             width, height = map(int, resolution.split("x"))
-            side = round(math.sqrt(width * height) / 32)
-            self._sizes[key] = 32 * round(side / math.sqrt(aspect)), 32 * round(side * math.sqrt(aspect))
-        if key not in self._sizes:
-            height, width = self._fitted(portrait, resolution, model_type)[1:]
-            # One tall portrait used to force every speaker into a phone-shaped crop.
-            # Aim for at least 3:4 at the same pixel budget, on the backbone's 16px grid.
-            if width / height < .75:
-                w, h = map(int, resolution.split("x"))
-                side = math.sqrt(w * h)
-                height = 32 * round(side / math.sqrt(.75) / 32)
-                width = 32 * round(side * math.sqrt(.75) / 32)
-            self._sizes[key] = height, width
-        return self._sizes[key]
+            side = math.sqrt(width * height) / 32
 
-    def frame_aspect(self, portrait, resolution, model_type, *, full_body=False):
-        """The width / height of a run's frames: twice the backbone size the model takes for the fitted portrait (model_resolution)."""
-        from models.vidu_s3.vidu_s3_model import backbone_preset, model_resolution
-        height, width = self.size(portrait, resolution, model_type, full_body=full_body)
-        backbone_height, backbone_width = model_resolution(width, height, backbone_preset(width, height))
-        return backbone_width / backbone_height
+            def canvas(aspect, blocks):
+                return 32 * round(blocks / math.sqrt(aspect)), 32 * round(blocks * math.sqrt(aspect))
+
+            if body:
+                # Leave room for movement in a standing portrait.
+                single = group = canvas(max(.54, min(1., w / h)), round(side))
+            else:
+                # Use the actual video grid for edge padding. Vidu rounds the pixel
+                # budget as well as each side, which can move a side by one block.
+                single = _frame_size(*canvas(max(.5, min(2., w / h)), round(side)))
+                model_def = self.plugin.get_model_def(model_type)
+                if model_def.get("lock_resolutions", False):
+                    fit_canvas = 2
+                block = model_def.get("vae_block_size", 16)
+                gh, gw = calculate_new_dimensions(height, width, h, w, fit_canvas, block_size=block)
+                # Fitting an extreme panorama inside the preset can round its height to zero.
+                group = max(block, gh), gw
+                # A tall photo must not force every other speaker into a narrow crop.
+                if group[1] < .75 * group[0]:
+                    group = canvas(.75, side)
+            self._sizes[key] = single, group
+        single, group = self._sizes[key]
+        return single if solo else group
+
+    def frame_aspect(self, portrait, resolution, model_type, *, full_body=False, solo=False):
+        size = self.size(portrait, resolution, model_type, full_body=full_body, solo=solo)
+        height, width = _frame_size(*size)
+        return width / height
 
     def generate(self, portrait, audio, prompt, resolution, seed, frames, kv_cache, upscale, idle_kv=None, size=None, references=(), spatial_handoff=None,
                  dlss_stabilize=False, identity_portrait=None, prepare_during_opening=False, full_body=False, close_portrait=None,
-                 replace_background=False, preview_feed=None):
-        """A run: returns when its audio (a LiveFeed's address) ends. The portrait is fitted to the resolution as WanGP fits a Start Image,
-        or cropped to size (height, width); kv_cache: the model's KV Cache setting; upscale: the spatial upsampling value the model applies to
+                 replace_background=False, preview_feed=None, solo=False):
+        """A run: returns when its audio (a LiveFeed's address) ends. The portrait is fitted to size (height, width);
+        kv_cache: the model's KV Cache setting; upscale: the spatial upsampling value the model applies to
         its frames ("": none), its files downloaded the first time; references: the stream's first reference images (PIL), <Image1>... of
         prompt."""
         from postprocessing import spatial_upsamplers
@@ -307,10 +333,10 @@ class Face:
         from shared.utils.download import process_files_def
         from shared.utils.utils import convert_image_to_tensor
         model_def = self.plugin.get_model_def(self.model_type)
-        image, height, width = self._fitted(portrait, resolution, self.model_type, size, full_body=full_body)
+        image, height, width = self._fitted(portrait, resolution, self.model_type, size, full_body=full_body, solo=solo)
         body_path = portrait if identity_portrait is None else identity_portrait
         if identity_portrait is not None:
-            identity_portrait = self._fitted(identity_portrait, resolution, self.model_type, size, full_body=full_body)[0]
+            identity_portrait = self._fitted(identity_portrait, resolution, self.model_type, size, full_body=full_body, solo=solo)[0]
         if upscale:
             spatial_upsamplers.download_for_value(upscale, process_files_def)
         upsampling = {"spatial": upscale, "temporal": "", "spatial_parameters": {}, "temporal_parameters": {}} if upscale else None
@@ -357,6 +383,19 @@ class Face:
         with torch.no_grad(), attention_shared_state():
             call_with_default_device(self.plugin.get_model_def(self.model_type), self.model_type, model.text_encoder_cache.encode, model.text_encoder.encode,
                                      list(dict.fromkeys(captions)), device=model.device, parallel=True)
+
+    def preview_video(self, prepare, *args):
+        """Borrow an idle run on Deepy's worker under the same GPU turn as the voice."""
+        from shared.attention import attention_shared_state
+        from shared.utils.default_device import call_with_default_device
+        with torch.no_grad(), attention_shared_state():
+            try:
+                return call_with_default_device(self.plugin.get_model_def(self.model_type), self.model_type, prepare, *args)
+            finally:
+                # The worker may rewind Deepy immediately. Finish provisional writes
+                # and return any borrowed blocks before releasing the speaker turn.
+                torch.cuda.current_stream(self.model.device).synchronize()
+                self.offloadobj.park()
 
     def prepare_voice(self):
         """Offer video blocks to the speech thread and report whether video can run between audio chunks."""

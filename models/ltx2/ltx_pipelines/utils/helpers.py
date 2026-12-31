@@ -11,8 +11,10 @@ import torch
 import torch.nn.functional as F
 
 from mmgp import offload, runtime
+from shared import attention_kit
+from shared.kernels import kernel_policy
 
-from ...ltx_core.components.diffusion_steps import Res2sDiffusionStep
+from ...ltx_core.components.diffusion_steps import EulerDiffusionStep, Res2sDiffusionStep
 from ...ltx_core.components.noisers import Noiser
 from ...ltx_core.components.protocols import DiffusionStepProtocol, GuiderProtocol
 from ...ltx_core.conditioning import (
@@ -735,12 +737,16 @@ def euler_denoising_loop(
     if callable(prewarm):
         prewarm(video_state, audio_state, sigmas)
 
+    owner = getattr(transformer, "velocity_model", transformer)
+
     def advance(state: LatentState, denoised: torch.Tensor, step_idx: int, unconditional_denoised: torch.Tensor | None = None) -> torch.Tensor:
         if getattr(stepper, "uses_unconditional", False):
             if unconditional_denoised is None:
                 raise RuntimeError("CFG++ diffusion requires an unconditional denoised prediction")
             return stepper.step(state.latent, denoised, sigmas, step_idx, unconditional_denoised_sample=unconditional_denoised)
         if ancestral_noise_generator is None:
+            if state is video_state and type(stepper) is EulerDiffusionStep:
+                return attention_kit.pooled_update(owner, stepper.step, state.latent, denoised, sigmas, step_idx)
             return stepper.step(state.latent, denoised, sigmas, step_idx)
         noise = torch.randn(state.latent.shape, generator=ancestral_noise_generator, device=state.latent.device, dtype=state.latent.dtype)
         latent = stepper.step(state.latent, denoised, sigmas, step_idx, noise=noise)
@@ -757,7 +763,7 @@ def euler_denoising_loop(
             if denoised_video is None or (audio_state is not None and denoised_audio is None):
                 return None, None
 
-            denoised_video = post_process_latent(denoised_video, video_state.denoise_mask, video_state.clean_latent)
+            denoised_video = attention_kit.pooled_update(owner, post_process_latent, denoised_video, video_state.denoise_mask, video_state.clean_latent)
             if audio_state is not None:
                 denoised_audio = post_process_latent(denoised_audio, audio_state.denoise_mask, audio_state.clean_latent)
             unconditional_video = unconditional_audio = None
@@ -1262,7 +1268,15 @@ def build_timestep_compression_plan(
     denoise_mask: torch.Tensor,
     positions: torch.Tensor | None = None,
 ) -> TimestepCompressionPlan:
-    if positions is None or positions.ndim < 4 or positions.shape[1] != 3:
+    if positions is None or positions.ndim < 4:
+        return TimestepCompressionPlan()
+    # Even identical inputs can select different projection kernels at smaller row counts.
+    compact = kernel_policy.allow_approximate()
+    if positions.shape[1] == 1:  # Audio has no video frame indices. Only collapse a uniform clip.
+        if compact and denoise_mask.shape[1] > 1 and torch.equal(denoise_mask, denoise_mask[:, :1].expand_as(denoise_mask)):
+            return TimestepCompressionPlan(modulation_rows=torch.zeros(1, dtype=torch.long, device=denoise_mask.device))
+        return TimestepCompressionPlan()
+    if positions.shape[1] != 3:
         return TimestepCompressionPlan()
 
     token_mask = denoise_mask
@@ -1271,40 +1285,33 @@ def build_timestep_compression_plan(
 
     batch_size = token_mask.shape[0]
     frame_times = positions[:, 0, :, 0]
-    run_lengths = None
-    quantum = 0
-    frame_masks = []
-    frame_indices = []
     token_count = frame_times.shape[1]
-    for b in range(batch_size):
-        changes = torch.nonzero(frame_times[b, 1:] != frame_times[b, :-1]).flatten() + 1
-        bounds = torch.cat([changes.new_zeros(1), changes, changes.new_full((1,), token_count)])
-        lengths = (bounds[1:] - bounds[:-1]).tolist()
-        if run_lengths is None:
-            run_lengths = lengths
-            quantum = run_lengths[0]
-            for length in run_lengths[1:]:
-                quantum = math.gcd(quantum, length)
-        elif lengths != run_lengths:
-            return TimestepCompressionPlan()
-
-        group_values = []
-        group_indices = []
-        group_idx = 0
-        for start, end, length in zip(bounds[:-1].tolist(), bounds[1:].tolist(), run_lengths):
-            run_mask = token_mask[b, start:end]
-            if not torch.allclose(run_mask, run_mask[:1], atol=1e-6):
-                return TimestepCompressionPlan()
-            repeat = length // quantum
-            group_values.append(run_mask[:1].expand(repeat))
-            group_indices.append(
-                torch.arange(group_idx, group_idx + repeat, device=token_mask.device).repeat_interleave(quantum)
-            )
-            group_idx += repeat
-        frame_masks.append(torch.cat(group_values))
-        frame_indices.append(torch.cat(group_indices))
-
-    return TimestepCompressionPlan(frame_mask=torch.stack(frame_masks, dim=0), frame_indices=torch.stack(frame_indices, dim=0))
+    if not batch_size or not token_count or token_mask.shape != frame_times.shape:
+        return TimestepCompressionPlan()
+    # Check every run together, including the seam between the target and a guide.
+    # A mask change inside a frame requires the original per-token computation.
+    boundaries = frame_times[:, 1:] != frame_times[:, :-1]
+    changed = token_mask[:, 1:] != token_mask[:, :-1]
+    if ((changed & ~boundaries) | (boundaries != boundaries[:1])).any():
+        return TimestepCompressionPlan()
+    # The GCD of the boundaries and the total is the GCD of all run lengths.
+    # A downscaled reference can have fewer tokens per frame than the target.
+    offsets = (boundaries[0].nonzero().flatten() + 1).tolist()
+    quantum = math.gcd(token_count, *offsets)
+    mask = token_mask[:, ::quantum].contiguous()
+    indices = torch.arange(mask.shape[1], device=token_mask.device).repeat_interleave(quantum)
+    indices = indices.expand(batch_size, -1).contiguous()
+    if not compact or mask.shape[1] == 1:
+        return TimestepCompressionPlan(mask, indices)
+    # Segment the final mask, after applying guides and appending any conditioning tokens.
+    # A boundary in any batch item splits the run for everyone. Never infer runs from sigma.
+    changes = (mask[:, 1:] != mask[:, :-1]).any(dim=0)
+    starts = torch.cat((changes.new_ones(1), changes))
+    rows = starts.nonzero().flatten()
+    if rows.numel() == mask.shape[1]:
+        return TimestepCompressionPlan(mask, indices)
+    inverse = starts.cumsum(0) - 1 if rows.numel() > 1 else None
+    return TimestepCompressionPlan(mask, indices, rows, inverse)
 
 
 def timesteps_from_mask(
@@ -2415,13 +2422,14 @@ def denoise_audio_video(  # noqa: PLR0913
     audio_conditionings: list[ConditioningItem] | None = None,
     noise_scale: float = 1.0,
     audio_noise_scale: float | None = None,
-    initial_video_latent: torch.Tensor | None = None,
+    initial_video_latent: torch.Tensor | list[torch.Tensor] | None = None,
     initial_audio_latent: torch.Tensor | None = None,
     mask_context: MaskInjection | None = None,
     freeze_audio: bool = False,
     skip_audio: bool = False,
     video_position_offset: float = 0.0,
 ) -> tuple[LatentState | None, LatentState | None]:
+    # A single-element list transfers ownership. A tensor is borrowed as before.
     video_state, video_tools = noise_video_state(
         output_shape=output_shape,
         noiser=noiser,
@@ -2430,7 +2438,7 @@ def denoise_audio_video(  # noqa: PLR0913
         dtype=dtype,
         device=device,
         noise_scale=noise_scale,
-        initial_latent=initial_video_latent,
+        initial_latent=initial_video_latent.pop() if isinstance(initial_video_latent, list) else initial_video_latent,
     )
     audio_state = audio_tools = None
     if not skip_audio:

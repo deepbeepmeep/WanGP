@@ -8,7 +8,7 @@ import triton.language as tl
 
 
 @triton.jit(do_not_specialize=["ROWS", "XR", "OR"])
-def _segment_rope(X, OUT, COS, SIN, PARTNER, ROWS, XR, OR, BLOCK: tl.constexpr, IN_PLACE: tl.constexpr):
+def _segment_rope(X, OUT, COS, SIN, PARTNER, ROWS, XR, OR, BLOCK: tl.constexpr, IN_PLACE: tl.constexpr, ROUND_PRODUCTS: tl.constexpr):
     """BLOCK rows of 128 channels: out[c] = round(round(x[c] cos[c]) + round(x[partner[c]] sin[c])), COS / SIN the cosine and the signed
     sine of each channel's pair (FP32), rows at strides XR / OR. IN_PLACE (OUT is X): every value of the program's rows read before any is
     written (one program owns its rows)."""
@@ -21,18 +21,23 @@ def _segment_rope(X, OUT, COS, SIN, PARTNER, ROWS, XR, OR, BLOCK: tl.constexpr, 
     if IN_PLACE:
         tl.debug_barrier()
     dtype = OUT.dtype.element_ty
-    first = (value * tl.load(COS + channel)[None, :]).to(dtype).to(tl.float32)
-    second = (other * tl.load(SIN + channel)[None, :]).to(dtype).to(tl.float32)
+    first = value * tl.load(COS + channel)[None, :]
+    second = other * tl.load(SIN + channel)[None, :]
+    if ROUND_PRODUCTS:  # Editing rounds twice, Avatar pose conditioning rounds the sum only.
+        first = first.to(dtype).to(tl.float32)
+        second = second.to(dtype).to(tl.float32)
     tl.store(OUT + row[:, None] * OR + channel[None, :], (first + second).to(dtype), mask)
 
 
-def segment_rope(x, out, cos, sin, partner):
+def segment_rope(x, out, cos, sin, partner, low_precision=True):
     """out (tokens, heads, 128) = the segment rotation of x (same shape, rows of 128 contiguous channels): out is x (in place) or does not
     overlap it."""
     source, target = x.reshape(-1, 128), out.view(-1, 128)
     rows = source.shape[0]
     _segment_rope[(triton.cdiv(rows, 32),)](source, target, cos, sin, partner, rows, source.stride(0), target.stride(0), 32, source.data_ptr() == target.data_ptr(),
-                                            num_warps=4, enable_fp_fusion=False)
+                                            low_precision, num_warps=4, enable_fp_fusion=False)
+    if not out.is_inference():
+        torch.autograd.graph.increment_version(out)
     return out
 
 

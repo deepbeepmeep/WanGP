@@ -1,0 +1,23 @@
+YiMu v1
+
+Derived from FastVideo.
+FastVideo: https://github.com/hao-ai-lab/FastVideo
+Original Apache-2.0 notices and third-party licenses are retained.
+
+This inference distribution includes modified loaders and a reduced FastVideo runtime.
+Model weights are downloaded separately.
+
+MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights Reserved.
+https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/42ed227ee7df40d41602854ae760620d6eb651fe/LICENSE
+
+Pika H3 Flex Ref2VA adapter
+Copyright © 2026 Mellis, Inc.
+https://huggingface.co/Pika-Labs/Pika-H3-Flex/tree/main/ref2va
+The original modification and copyright notices are preserved in
+weights/Pika-H3-Flex/ref2va/manifest.json.
+
+Adapted from https://github.com/YiMu-VidGen/YiMu (generate_prompt.py and
+fastvideo/pipelines/basic/minimax_h3/ar_{packing,sampling,kv_cache}.py).
+WanGP uses its H3 modules, local shot planning and streamed attention history.
+The YiMu and Pika adapters remain separate from the H3 base checkpoint.
+See also PIKA_NOTICE and YIMU_LICENSE.

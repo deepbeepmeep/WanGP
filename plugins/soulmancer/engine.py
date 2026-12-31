@@ -5,6 +5,7 @@ queue: its runs read a LiveFeed this session fills with the voice's speech, the 
 (Whisper) kept loaded beside it. The queue stays free for generations using face.GUEST_PROFILE."""
 import base64
 import collections
+import copy
 from contextlib import nullcontext
 import datetime
 import functools
@@ -29,18 +30,19 @@ from tqdm import tqdm
 
 from shared.deepy.assets import TRANSCRIBER_REGISTRY_NAMES
 from shared.deepy.model_downloads import template_models
+from shared.deepy.reply_preview import ReplyPreview
 
 from . import presets
 from .activity import Activity
 from .checkpoints import Checkpoints, playback_state
-from .face import FULL_BODY_CANVAS, GUEST_PROFILE, REGISTRY_NAME as FACE_REGISTRY, Face, GpuHolds, dlss_intensity
+from .face import GUEST_PROFILE, REGISTRY_NAME as FACE_REGISTRY, Face, GpuHolds, dlss_intensity
 from .presets import CAST_VIDEO_GUIDANCE, GROUP_BATCH, INSTRUCTIONS, LISTENING, LISTENING_BLINK, LISTENING_POSES, LISTENING_SILENT, LISTENING_STILL, MEMORY_RULES, REPLY_LENGTHS, SPEAKING, UNHEARD, UNHEARD_NOTE, USER_VOICES, VIDEO_DURATION_GUIDANCE, VIDEO_OFF, VIDEO_ON, VOICE_GROUP_BATCH, VOICE_INSTRUCTIONS, VOICE_TOOLS, VOICES, cast_brief, cast_persona
 from .recorder import Recorder
 from .presets import PORTRAIT_FEATURES
 from .residency import VideoResidency
 from .playback import Playback, SPEECH_RATE
 from .store import DEEPY_ENGINES, MAX_GROUP, PDD_WEIGHTS, RENDER_MODES, RESOLUTIONS, TEXT_ENCODERS, UPSCALERS, VOICE_WEIGHTS, WEIGHTS, require_portrait, saved_upscaling, saved_weights
-from .tts import AVATAR_RATE, REGISTRY_NAME as VOICE_REGISTRY, Transcriber, Voice, VoiceDelivery, voice_cues
+from .tts import AVATAR_RATE, REGISTRY_NAME as VOICE_REGISTRY, SpeechDraft, Transcriber, Voice, VoiceDelivery, voice_cues
 
 FPS = 24
 HEAD_SECONDS = 1 / FPS  # the avatar's soundtrack starts after its head frame
@@ -1707,7 +1709,8 @@ class AvatarRun:
         try:
             if not session.video:
                 from . import still
-                portrait = face._fitted(self.avatar["portrait"], self.resolution, self.model_spec[0], tuple(2 * side for side in self.shape[0]))[0]
+                portrait = face._fitted(self.avatar["portrait"], self.resolution, self.model_spec[0], tuple(2 * side for side in self.shape[0]),
+                                        solo=len(session.avatars) == 1)[0]
                 still.show(self.feed, portrait, FPS, CHUNK_FRAMES, self._opened)
                 return
             with self.turn.hold():
@@ -1733,7 +1736,7 @@ class AvatarRun:
                               size=size, references=[Image.open(path).convert("RGB") for path, _, _ in self.look],
                               spatial_handoff=self.spatial_handoff, dlss_stabilize=stabilize,
                               identity_portrait=self.avatar["portrait"] if self.resume else None,
-                              full_body=self.avatar.get("framing") == "body",
+                              full_body=self.avatar.get("framing") == "body", solo=len(session.avatars) == 1,
                               close_portrait=session.store._portrait_path(self.avatar) if self.avatar.get("framing") == "body" and (not first or self.resume) else None,
                               preview_feed=self.feed,
                               replace_background=bool((self.initial_look or {}).get("background") or any(use == "background" for _, _, use in self.look)),
@@ -2289,6 +2292,8 @@ class LiveSession:
         self.table = self.store.table(conversation_id)  # avatar id -> the media its character put on its table for the user (put_on_table)
         self.looks = self.store.looks(conversation_id)  # each speaker's outfit, setting and any persistent image references
         self.inbox = queue.Queue()
+        self.reply_preview = ReplyPreview()
+        self._voice_candidate = None
         self.job = self.run = None  # self.run: the run of the character speaking, or who spoke last
         # every character's run, kept between its lines (its video and its cache go on where they were: no warmup when it speaks again);
         # they share one GPU turn with the voice, the model making their chunks in turns
@@ -2636,7 +2641,7 @@ class LiveSession:
         workspace = self.plugin.deepy.ensure_workspace(title[:120], str(folder))
         references = self.playback.photos.attachments(folder)
         if self.replay_request:
-            references.extend(item["path"] for item in self.replay_request["media"])
+            references.extend(item["path"] for item in self.replay_request["media"] if item["kind"] != "document")
             self.replay_request = None
         shared_memory = self._shared_memory()
         options = {"on_prompt_checkpoint": self._remember_prompt}
@@ -2645,8 +2650,11 @@ class LiveSession:
         tools = None if self.video else VOICE_TOOLS
         if self.residency is not None:
             tools = {"soulmancer_say": {"pause_reason": self._speech_pause}}
+        if not self.remote and not self.theater and not self.performance:
+            tools = {**(tools or {}), "soulmancer_listen": {"reply_preview": self.reply_preview}}
         with self._job_lock:
             self.job = self.plugin.deepy.run(request, media=references, session_dir=self.deepy_dir, workspace=workspace, title=title[:120],
+                                             documents=self.session_dir / "documents",
                                              generation_skill=True, plugin_toolboxes=False, required_models=template_models("edit_image", "gen_video_with_refs"),
                                              instructions=(INSTRUCTIONS if self.video else VOICE_INSTRUCTIONS) + (MEMORY_RULES if shared_memory else ""),
                                              tool_overrides=tools, assistant=assistant, thinking=THINKING,
@@ -2848,6 +2856,7 @@ class LiveSession:
         if self.paused or self.stopping.is_set():
             return
         self.paused, self._silence, self._go_on = True, None, False
+        self.reply_preview.cancel()
         self._publish_pause()
         self.status("paused", "")
 
@@ -2878,6 +2887,7 @@ class LiveSession:
         if self.stopping.is_set():
             return
         self.stopping.set()
+        self.reply_preview.cancel()
         if self.theater:
             self.theater.wake.set()
         self.inbox.put(None)
@@ -2934,14 +2944,14 @@ class LiveSession:
         return spec
 
     def _shape(self, avatar, config):
-        """A solo performance uses the body photo. A group's characters share one size, the narrowest fitted portrait's
+        """A solo performance follows the photo. A group's characters share one size, the narrowest fitted portrait's
         (with a roughly 3:4 minimum aspect). Runs of one size share the model's caches, so they all warm up at launch and keep their
         runs between turns, where characters of different sizes would end each other's runs at every change of speaker."""
         server_config = self.service.render_config
         resolution, upscale = render_plan(config, server_config)
         face, model_type = self.service.face, face_model(config, server_config)[0]
-        if FULL_BODY_CANVAS and avatar.get("framing") == "body" and len(self.avatars) == 1 and self.video:
-            size = face.size(avatar["portrait"], resolution, model_type, full_body=True)
+        if len(self.avatars) == 1:
+            size = face.size(avatar["portrait"], resolution, model_type, solo=True, full_body=self.video and avatar.get("framing") == "body")
         else:
             size = min((face.size(other["portrait"], resolution, model_type) for other in self.avatars), key=lambda size: size[1] / size[0])
         stabilize = dlss_intensity(upscale) is not None and config.get("dlss_stabilize", True)
@@ -2974,7 +2984,7 @@ class LiveSession:
     def _stage_aspect(self, config):
         resolution = render_plan(config, self.service.render_config)[0]
         model_type = face_model(config, self.service.render_config)[0]
-        aspect = min(self.service.face.frame_aspect(a["portrait"], resolution, model_type) for a in self.avatars)
+        aspect = min(self.service.face.frame_aspect(a["portrait"], resolution, model_type, solo=len(self.avatars) == 1) for a in self.avatars)
         for actor in self.theater.cast:
             actor["aspect"] = aspect
 
@@ -3194,6 +3204,7 @@ class LiveSession:
             if marks.get("thinking_parts"):
                 marks["response_ms"]["thinking"] = {k: round(v["seconds"] * 1000) for k, v in marks["thinking_parts"].items()}
             self.service.publish({"type": "timing", "parts": parts, "face_parts": _face_parts(marks), "thinking_parts": marks.get("thinking_parts", {}),
+                                  "drafts": [dict(d) for d in marks.get("drafts", ()) if "seconds" in d and ("accepted" in d or "rewind" in d)],
                                   "preparation_parts": preparation, "direction_io": marks.get("direction_io"),
                                   "diagnostic_id": getattr(marks.get("diagnostic"), "id", None),
                                   "total": elapsed, "lead": lead, "line": marks.get("timed_line"),
@@ -3224,7 +3235,7 @@ class LiveSession:
                         return next(entries, None) is self._last_voice
             return False
 
-    def user_input(self, text, media=(), source="text", started=None, recording=None, client_started=None, playback=None, delivery="", preferences="", thinking_grace_ms=None):
+    def user_input(self, text, media=(), source="text", started=None, recording=None, client_started=None, playback=None, delivery="", preferences="", thinking_grace_ms=None, live=None):
         text = " ".join(str(text or "").split())
         if not text and not media:
             return
@@ -3233,19 +3244,94 @@ class LiveSession:
         with self.playback.lock if playback or source == "voice" else _nullcontext():
             if playback:
                 self.playback.interrupt(playback)
-            self._receive_input(text, media, source, started, recording, client_started, delivery, preferences, thinking_grace_ms)
+            self._receive_input(text, media, source, started, recording, client_started, delivery, preferences, thinking_grace_ms, live)
 
-    def _receive_input(self, text, media, source, started, recording, client_started, delivery, preferences, thinking_grace_ms):
+    def preview_voice(self, text, samples, preferences, deadline=0):
+        if (not self.reply_preview.waiting or self.stopping.is_set() or self.paused or not self._speech_done.is_set()
+                or not self.inbox.empty() or self._awaiting_voice_reply() or self.playback.feedback):
+            return None
+        text = " ".join(text.split())
+        delivery = ""
+        if self.store.config()["voice_delivery"] and len(self.delivery.recent) >= 3:
+            delivery = copy.deepcopy(self.delivery).observe(text, samples.float().cpu().numpy())
+        note = self._input_note(text, "voice", [], False, delivery, preferences, preview=True)
+        return self.reply_preview.offer({"user": text, "turn": self.user_turn + 1, "note": note},
+                                        prepare_audio=lambda calls, finished, timing: self._preview_audio(calls, finished, timing, deadline))
+
+    def _preview_audio(self, calls, finished, timing, deadline):
+        """Only synthesize an explicit first say. The real call still plans the line and checks it before use."""
+        if not calls or calls[0].get("name") != "soulmancer_say" or deadline - time.monotonic() < .06:
+            return None
+        args = calls[0]["arguments"]
+        lines = args.get("lines") or [args]
+        if not isinstance(lines, list) or not all(isinstance(line, dict) for line in lines):
+            return None
+        if any(line.get("animation") for line in lines):
+            return None
+        line = merge_lines(lines)[0]
+        avatar, voiced, speech = self._spoken_line(line)
+        voice = self.service.voice
+        if not speech or voice.pipeline is None or voice.speaking.locked():
+            return None
+        from mmgp import runtime
+        # Keep Deepy's live checkpoint intact. Only use room left over for the warmed voice.
+        if runtime.free_vram() < 2 * 2**30:
+            return None
+
+        def cancelled():
+            return finished() or self.paused or self.stopping.is_set() or time.monotonic() >= deadline
+
+        if not cancelled():
+            draft = SpeechDraft(avatar, voiced, timing).synthesize(voice, self.turn, cancelled)
+            if draft is not None and self.video and not cancelled() and deadline - time.monotonic() >= .025:
+                try:
+                    self._preview_video(draft, line, cancelled)
+                except Exception as exc:
+                    tqdm.write(f"[Soulmancer] Skipping speculative video: {exc}")
+            return draft
+
+    def _preview_video(self, draft, line, cancelled):
+        """Use a warm speaker only. A preview must not switch shots, apply looks or wake another run."""
+        from mmgp import runtime
+        if not self.residency or not self.residency.enabled or self.performance or self.theater or runtime.free_vram() < 4 * 2**30:
+            return
+        planned = self._planned_lines([line])
+        if not planned:
+            return
+        avatar, _, _, action, look, changed = planned[0]
+        aid = avatar["id"]
+        run = self.runs.get(aid)
+        if (run is None or changed or self.refs.get(aid) or look != self.looks.get(aid, {})
+                or _switching_view(run, avatar) or not run.drained.is_set() or not run.idle):
+            return
+        # With suspension, starting the transformer beside Deepy makes MMGP
+        # stream the blocks again on subsequent passes. Only warm the video
+        # inputs and decoder until the ordinary handoff frees the weights.
+        caption = run._caption(action, (), DIRECTION_SECONDS) if self.residency.sharing else None
+        with self.turn.hold():
+            prepare = run.feed.preview_chunk
+            if prepare is None or run.closing or run.ended.is_set() or not run.idle or cancelled():
+                return
+            started = time.perf_counter()
+            try:
+                draft.video = self.service.face.preview_video(prepare, draft.chunks, caption, run._opening_changes(), draft.timing, cancelled)
+            finally:
+                draft.timing["video_seconds"] = time.perf_counter() - started
+
+    def _receive_input(self, text, media, source, started, recording, client_started, delivery, preferences, thinking_grace_ms, live=None):
         if self.paused:  # the user's words resume a paused conversation
             self.paused = False
             self._publish_pause()
         if previous := self.marks.get("diagnostic"):
             previous.finish("cancelled", "Interrupted by a new message")
         self.marks = {"input": started if started is not None else time.perf_counter(), "client_started": client_started}
+        self._voice_candidate = live.confirmed if live is not None else None
+        if live is not None and live.draft_timings:
+            self.marks["drafts"] = live.draft_timings
         _TRACE["t0"] = time.perf_counter()
         _trace_encoder()
         trace("user input")
-        self.media.update({item["id"]: item["path"] for item in media})
+        self.media.update({item["id"]: item["path"] for item in media if item["kind"] != "document"})
         self.marks["heard"] = time.perf_counter()
         from .diagnostics import begin
         begin(self, self.marks)
@@ -3261,8 +3347,18 @@ class LiveSession:
         if continued:
             text = self.last_user_text + "\n" + text
         self.last_user_text = text
+        documents = [item for item in media if item["kind"] == "document"]
+        if documents:
+            from shared.deepy.documents import plugin_references
+            text = "\n".join(filter(None, (text, plugin_references(documents))))
+            media = [item for item in media if item["kind"] != "document"]
         images = [item["id"] for item in media if item["kind"] == "image"]
-        note = reply_brief(self.run, preferences, self.avatars, self.video) + delivery + self.playback.photos.take_note()
+        note = self._input_note(text, source, images, continued, delivery, preferences)
+        self._submit_input(text, media, voice, continued, note, thinking_grace_ms)
+
+    def _input_note(self, text, source, images, continued, delivery, preferences, *, preview=False):
+        photos = self.playback.photos
+        note = reply_brief(self.run, preferences, self.avatars, self.video) + delivery + (photos.take_note(preview=True) if preview else photos.take_note())
         if continued:
             note += " The user continued speaking before hearing an answer. These lines form one request. Address all parts together, applying any corrections."
         if source == "replay":
@@ -3292,6 +3388,9 @@ class LiveSession:
             note += " For a separate recording of a character, get their voice_refs with soulmancer_photos(voices_only=true)."
         if images and self.video:
             note += f' For a live interaction with {images}, use soulmancer_show with each image id, description and use, then soulmancer_say. A photo can supply the actual object or creature in the scene.'
+        return note
+
+    def _submit_input(self, text, media, voice, continued, note, thinking_grace_ms):
         # A held Deepy job can receive the same words on successive turns. Distinguish those real inputs so
         # soulmancer_listen is not mistaken for a tool repeating the same result within one answer.
         self.user_turn += 1
@@ -3353,7 +3452,7 @@ class LiveSession:
     def ears_turn(self):
         """The GPU for the transcriber, between two chunks of the avatar's video."""
         run = self.run
-        return run.turn.hold() if run is not None and not run.ended.is_set() else _nullcontext()
+        return run.turn.hold() if run is not None and not run.ended.is_set() else self.turn.hold()
 
     def hear(self, path, started=None, client_started=None, preferences="", held=False, live=None, samples=0, thinking_grace_ms=None, pause_revision=None, playback=None):
         """Transcribe one manual or hands-free utterance between video chunks. After a recording the user held the button for (held) without
@@ -3397,8 +3496,11 @@ class LiveSession:
             elif live is not None and live.no_voice:
                 return {"text": "", "ignored": True}
             return ""
+        if live is not None and not held and playback is None:
+            live.confirm(samples)
         self.user_input(text, source="voice", started=started, recording=path, client_started=client_started,
-                        playback=playback, delivery=delivery, preferences=preferences, thinking_grace_ms=thinking_grace_ms)
+                        playback=playback, delivery=delivery, preferences=preferences, thinking_grace_ms=thinking_grace_ms,
+                        live=live)
         return text
 
     # ------------------------------------------------------------------------------------------------------------------------ Deepy's turns
@@ -3542,6 +3644,13 @@ class LiveSession:
             self._unread_reply = True
             return message
 
+    def _spoken_line(self, line):
+        avatar = self.by_name.get(str(line.get("speaker", "")).strip().lower()) or self.avatars[0]
+        if (self.performance or self.theater) and line.get("recorded"):
+            return avatar, "", line["speech"] or "Recorded audio"
+        text = " ".join(EMOJI.sub("", str(line.get("speech", ""))).split())
+        return avatar, *voice_cues(text, emphasize=self.performance is None)
+
     def _planned_lines(self, lines, *, initial_looks=None, stage_lines=None):
         """The lines to speak: (avatar, voiced text with its emotion cues, text shown, direction, look, refresh). A show's direction lasts through its
         avatar's next line unless that line names images itself."""
@@ -3549,12 +3658,7 @@ class LiveSession:
         if not self.video:  # (the characters' saved looks stay as they are for their next conversation with video)
             lines = [{key: value for key, value in line.items() if key not in VISUAL_KEYS} for line in lines]
         for line in (lines if self.performance or self.theater else merge_lines(lines)):
-            avatar = self.by_name.get(str(line.get("speaker", "")).strip().lower()) or self.avatars[0]
-            if (self.performance or self.theater) and line.get("recorded"):
-                voiced, speech = "", line["speech"] or "Recorded audio"
-            else:
-                text = " ".join(EMOJI.sub("", str(line.get("speech", ""))).split())
-                voiced, speech = voice_cues(text, emphasize=self.performance is None)
+            avatar, voiced, speech = self._spoken_line(line)
             parts = animation_segments(line, avatar["name"]) if self.video and not (self.performance or self.theater) else []
             if parts and avatar.get("framing") == "auto" and _needs_full_body(line):
                 body = self.store._body_path(avatar)
@@ -3738,6 +3842,8 @@ class LiveSession:
 
     def _speak_lines(self, lines, cancelled=lambda: False, recording=None, line_numbers=None):
         marks = self.marks
+        candidate, self._voice_candidate = self._voice_candidate, None
+        draft = candidate.audio if candidate is not None and not candidate.cancelled.is_set() else None
         if "said" not in marks:
             self.mark_script(marks, self.job)
         with self._warming:  # (the cast warming up at launch)
@@ -3831,10 +3937,16 @@ class LiveSession:
                 self.status("speaking", avatar["name"])
                 # A fresh token on every line, including a retry of an interrupted sentence.
                 token = object()
+                video = None
 
                 def sink(audio, run=run):
+                    nonlocal video
                     marks.setdefault("voiced", time.perf_counter())
-                    run.feed.push(audio, line=token)
+                    if video is not None:
+                        run.feed.push(audio, line=token, prepared=video)
+                        video = None
+                    else:
+                        run.feed.push(audio, line=token)
                 turn = run.turn
                 if "synthesis" not in marks:
                     marks["timed_line"] = entry["id"]
@@ -3845,6 +3957,10 @@ class LiveSession:
                 try:
                     if animation and animation.silent:
                         seconds = 0
+                    elif index == 0 and recording is None and draft is not None and draft.matches(avatar, voiced):
+                        video, draft.video = draft.video, None
+                        seconds = draft.play(self.service.voice, run, sink, on_reading,
+                                             lambda: run.closing or self._interrupted() or self.stopping.is_set() or cancelled())
                     elif recording is None:
                         following = lines[index + 1].action if index + 1 < len(lines) else None
                         rest_voice = following is None or (isinstance(following, _Animation) and following.silent)

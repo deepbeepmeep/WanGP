@@ -72,6 +72,7 @@ class _Recording:
         self.last_stack = 0.0
         self.origin_ids, self.origin_keys = {}, []  # (module, tag, stack id) <-> origin id
         self.stack_ids, self.stack_frames = {}, []  # raw frames <-> stack id
+        self.pooled_fallbacks = {}  # stack id -> why the stage used ordinary memory
         self.phase_ids, self.phase_names = {}, []
         self.phase = None
         self.tags_by_seq = {}
@@ -128,10 +129,14 @@ def _origin(size, device):  # called by the allocator for each allocation of the
                     frame = frame.f_back
                 del frame
                 frames = tuple(frames)
-                stack_id = rec.stack_ids.get(frames)
+                reason = getattr(_local, "pooled_fallback", None)
+                stack_key = frames if reason is None else (frames, reason)
+                stack_id = rec.stack_ids.get(stack_key)
                 if stack_id is None:
-                    stack_id = rec.stack_ids[frames] = len(rec.stack_frames)
+                    stack_id = rec.stack_ids[stack_key] = len(rec.stack_frames)
                     rec.stack_frames.append(frames)
+                    if reason is not None:
+                        rec.pooled_fallbacks[stack_id] = reason
         key = (modules[-1] if modules else "", tags[-1] if tags else "", stack_id)
         origin = rec.origin_ids.get(key)
         if origin is None:
@@ -310,6 +315,21 @@ def active():
     return _rec is not None
 
 
+def watching_graphs():
+    return _rec is not None or _monitor is not None
+
+
+@contextlib.contextmanager
+def pooled_fallback(reason):
+    """Keep the decision with the allocations it affected, independently of user tags."""
+    previous = getattr(_local, "pooled_fallback", None)
+    _local.pooled_fallback = reason
+    try:
+        yield
+    finally:
+        _local.pooled_fallback = previous
+
+
 _RANGE_COUNTERS = ("created", "created_bytes", "reserve_us", "reused", "released", "unmapped", "unmap_us")
 
 
@@ -437,7 +457,8 @@ _WEIGHT_LOADERS = {"to_gpu", "_take_slot", "_move_block", "copy_block", "cpu_to_
 
 
 def _where(rec, stack_id):  # the innermost frame of the application's own code, or mmgp's when it loads model weights
-    if stack_id < 0:
+    # Native worker threads can record an allocation without a Python caller.
+    if stack_id < 0 or not rec.stack_frames[stack_id]:
         return ""
     for code, line in rec.stack_frames[stack_id]:  # library frames may come first (e.g. PyTorch's default device mode)
         if code.co_name in _WEIGHT_LOADERS and code.co_filename.endswith(os.path.join("mmgp", "offload.py")):
@@ -461,6 +482,8 @@ def _groups(rec, entries, now, alive=None):  # entries grouped by origin, the la
         if group is None:
             group = groups[key] = {"mb": 0.0, "count": 0, "sizes_mb": [], "module": key[0], "tag": region, "tensor_tag": name, "stack": stack_id,
                                    "where": _where(rec, stack_id), "kinds": set(), "age_ms": [], "modules": set()}
+            if stack_id in rec.pooled_fallbacks:
+                group["pooled_reason"] = rec.pooled_fallbacks[stack_id]
         group["mb"] += entry.size / MB
         group["count"] += 1
         group["sizes_mb"].append(round(entry.size / MB, 1))
@@ -500,9 +523,9 @@ def _live_entries():
     return buffer[:min(count, lib.vmm_debug_live(_device(), buffer, count))]
 
 
-def allocation_sites(pointers):
+def allocation_sites(pointers, *, stacks=False):
     """Origins of live allocations recorded by the VRAM debugger. Never retain a tensor or a frame."""
-    rec = _rec
+    rec = _rec or (_monitor if stacks else None)
     if rec is None or not pointers:
         return {}
     sites = {}
@@ -510,6 +533,10 @@ def allocation_sites(pointers):
         if entry.ptr in pointers and 0 <= entry.origin < len(rec.origin_keys):
             module, region, stack = rec.origin_keys[entry.origin]
             sites[entry.ptr] = {"module": module, "tag": region, "where": _where(rec, stack)}
+            if stacks and stack >= 0:
+                sites[entry.ptr]["stack"] = [_frame_text(code, line) for code, line in rec.stack_frames[stack][:40]]
+            if len(sites) == len(pointers):
+                break
     return sites
 
 

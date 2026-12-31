@@ -1,41 +1,6 @@
-# Manual Installation Guide For Windows & Linux
+# Manual Installation Guide for Windows & Linux
 
-This guide covers manual installation for different GPU generations and operating systems. The [README's four guided installation methods](../README.md#-quick-start) also cover the Bat/SH scripts, Pinokio, Wan2GP Desktop and **WanGP Manager (Experimental, Windows x64)**.
-
-WanGP Manager installs Python and dependencies, launches WanGP in an app window or browser, and manages updates and rollback. Choose the latest release for your platform.
-
-- **Windows x64** — Download and run [WanGPManager.exe](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe). See the [Windows instructions](../README.md#wangp-manager-experimental-windows).
-- **Linux x86_64** — Download [WanGPManager-x86_64.AppImage](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager-x86_64.AppImage), make it executable with `chmod +x WanGPManager-x86_64.AppImage`, then run `./WanGPManager-x86_64.AppImage`.
-
-For an existing installation, choose **Install / Add → Use existing installation** at the top of the page. Browse to the WanGP folder: Manager detects its saved environment and local `env_uv`, `venv`, `.venv` or `env` folders. A single compatible environment is selected automatically. Under **Choose another Conda environment or Python**, you can pick a discovered Conda environment or browse to Python. Discovery and registration leave packages unchanged.
-
-Under **Preferences → Appearance**, choose **System** (default), **Light** or **Dark** and save. The sun or moon in the header switches Manager between light and dark immediately. **Open in App** uses the saved theme for new windows. If the WanGP window is already open, close it and choose **Open in App** again. The server keeps running.
-
-**Apply theme to WanGP in browser** is on by default. When you choose **Open in Browser**, Light or Dark forces that mode on the new WanGP page. System lets the page follow the browser’s color scheme. Turn the option off to open WanGP without a theme override. Existing tabs, browser settings and WanGP’s color palette stay unchanged.
-
-**Overview** checks for WanGP and Manager updates separately in the background. To check manually, turn off **Preferences → Updates → Check for updates on startup** and save. Each product has its own check button on Overview. You can start the installed version while the check runs or when offline. **WanGP release notes** shows recent entries from the README’s **Latest Updates** section under their published version numbers. A newer build may have no separate release notes. Open **Build history** to compare commit IDs, dates and messages, including builds with the same version number. **System information** and **Console & logs** expand on demand. The console also opens during launch and if WanGP fails to start.
-
-Choose **Update & Start** to prepare the displayed WanGP build and launch it after a successful update. A source-only update to a recognized installation can proceed immediately. Manager pauses for confirmation before replacing kernels, creating an environment or adopting an existing checkout. To review an update without launching, choose **Update WanGP → Review update**. Manager checks the environment against the selected version, optional kernels and installed plugins. **Choose another version or change dependencies** lets you select an older build.
-
-**Preferences → Updates → Update compatible WanGP kernels in place** is on by default. When only WGPKernels, SageGP, SparseGP or the WanGP GGUF kernels need an upgrade, **Automatic** can reuse a private environment that Manager created. The preview lists each version change. The major version, Python, Torch, GPU build and wheel compatibility tags must stay the same. Manager saves only the replaced kernel files and package metadata for rollback. Other package changes, including changes to an imported original or an environment shared with another installation, use a separate Conda clone or a new virtual environment. Turn off this preference to use separate environments for all package changes.
-
-Under **Saved versions and rollback**, use **Preview restore** to return to a saved source and environment pair. This restores saved kernel versions by default. When the current kernels are compatible upgrades, choose **Keep newer kernels** in the preview to leave them in place. Use **Remove** to discard a rollback version. Manager reclaims saved kernel files and environments it created after their last reference is removed. It preserves imported environments and environments used by another saved version, the active installation or another registered installation.
-
-**Pin** protects the current or a saved version from removal. A pin on the current version follows it into the rollback history when you update. Choose **Unpin** to allow removal. By default, Manager keeps all rollback points. To limit them for one installation, open **Update WanGP → Saved versions and rollback**, enable automatic removal, choose how many unpinned versions to keep (at least one) and choose **Save rule**. The rule takes effect after the next successful update. Pinned versions are kept in addition to that number. Restoring a version or saving a rule never triggers cleanup.
-
-Open **Storage → Scan disk usage** to check Manager's folders and the selected installation. Manager prepares plans under `.manager/previews` and uses `.manager/cache/uv` on the installation drive for dependency resolution and package installation. Preferences, small plan references, logs and shared Python runtimes remain in Manager's data folder. **Preferences → Manager information** shows its location.
-
-Manager removes a successfully applied plan immediately. When you prepare another plan, it also removes unused previews older than seven days for that installation and from earlier Manager versions. **Remove old previews** runs this cleanup for the selected folder. **Prune cache** asks uv to remove dangling cache entries and cached build environments. The size of a folder can exceed the space cleanup frees. For temporary media, open WanGP and choose **Configuration → Outputs → Gradio Media Cache → Check Cache Size**.
-
-If you permanently removed an installation, open **Storage → Registered installations**, check its full path and confirm **Forget installation**. This only changes Manager's list. Future cleanup will no longer check that installation for shared environments. Reconnect temporarily offline drives before cleanup. To restore a registration, use **Install / Add → Use existing installation**.
-
-Open **Update WanGP → Manage environments → Show environments** to see which registered WanGP installations share each environment. Each installation has its own row with its folder, active release, saved releases and named command-line environments. **Scan disk usage** measures environments and saved kernel packages on demand. Each version shows its footprint including shared files. The reclaimable amount estimates what removing that version alone would free. It can be zero when other versions still need the same files. Models, outputs and source caches are excluded.
-
-Select saved releases under the current installation and choose **Remove selected versions**, or use **Remove unused environments** for unreferenced folders that Manager can verify it created. This can include partial builds left by failed updates. Review the folders Manager will keep or delete and the estimated space recovered before confirming. The estimate includes unused kernel backups and excludes files still linked elsewhere. Removing a saved release permanently discards its rollback point. Register any other copies of WanGP using these environments first so Manager can check them.
-
-Existing-installation updates require Git and a WanGP Git checkout with no pending tracked source edits; Conda installations also require Conda. Stop WanGP and save or stash those edits first. Allow disk space for another environment; retained environments are kept for rollback. Launch through Manager or WanGP's installation scripts to use the selected environment: activating the original Conda environment by its old name still selects the unchanged original. Manager keeps the chosen source revision separate from your Git branches. Installations without a Git checkout or virtual environment can be launched, but cannot be updated through this workflow.
-
-To update **Manager itself**, use **Preferences → Check for Manager updates**, download the latest installer, close Manager and run it. The installer defaults to **Update in place** when upgrading and preserves your installation list and preferences; uninstalling first is unnecessary. The permanent download URL stays the same across releases.
+Use this guide to set up Python, PyTorch and optional GPU kernels yourself. For guided setup, updates and rollback, see the [WanGP Manager guide](WANGP_MANAGER.md).
 
 It is recommended to use Python 3.10.9, PyTorch 2.7.1 with Cuda 12.6 for GTX 10XX and Python 3.11.14, PyTorch 2.10 with Cuda 13.0/13.1 for RTX 20XX - RTX 50XX. RTX 20XX requires Triton 3.2.
 
@@ -93,7 +58,7 @@ Comfy Kitchen is installed with `requirements.txt`; its prebuilt CUDA kernels re
 
 ### WGPKernels Installation
 
-The Windows and Linux install scripts include WGPKernels for RTX 20XX, 30XX, 40XX and 50XX, choosing the wheel for the selected CUDA stack. AMD RDNA4 targets (`gfx1200`, `gfx1201`) receive the experimental ROCm 10 wheel. For an existing installation, choose **Upgrade** in the update script; **Update** only refreshes code and requirements.
+WGPKernels provides CUDA wheels for RTX 20XX through RTX 50XX and an experimental ROCm 10 wheel for AMD RDNA4 (`gfx1200`, `gfx1201`).
 
 WGPKernels 1.6.0 adds kernels for the language models behind Deepy and the Prompt Enhancer, so that they write their answers faster. Nothing needs to be set: WanGP uses them when the installed wheel provides them for your GPU.
 
@@ -107,9 +72,9 @@ This version also shortens the pauses between the small INT8 operations of a lan
 
 WGPKernels tunes silently at WanGP's default verbosity. Start WanGP with `--verbose 2` to see each tuning search and its selected configuration. Cache-write warnings appear at every level.
 
-**WGPKernels 1.9.0** adds W4A4 ConvRot acceleration to the Windows and Linux wheels for CUDA 12.8 and 13.0. Turing GPUs with Tensor Cores, Ampere and Ada use signed INT4 instructions. On newer GPUs, including Blackwell, the kernel expands packed values in registers for INT8 Tensor Core operations. WanGP still prefers NVFP4 on Blackwell when available.
+**WGPKernels 1.10.0** includes W4A4 ConvRot acceleration in the Windows and Linux wheels for CUDA 12.8 and 13.0. Turing GPUs with Tensor Cores, Ampere and Ada use signed INT4 instructions. Signed INT4 checkpoints support H64 and H256 rotations with one or two INT4 activation terms. On GPUs with compute capability 9.0 or later, the same weights can use INT8 activations. WanGP still prefers NVFP4 on Blackwell when available.
 
-Both CUDA wheels keep W4A8 acceleration. The CUDA 13 wheel also keeps the reduced temporary VRAM use for long prompts with NVFP4 or MXFP8 routed experts on GPUs with compute capability 12.0 or 12.1. ROCm 10 stays on **1.8.0**.
+Both CUDA wheels support W4A8 codebook expansion for linear layers and routed experts. They also decode QTIP 2-bit and 1.5-bit expert weights and run the supported SwiGLU7 experts with INT8 matrix multiplication. On GPUs with compute capability 12.0 or 12.1, the CUDA 13 wheel reduces temporary VRAM use for long prompts with NVFP4 or MXFP8 routed experts. The tiled NVFP4 expert kernels support both single-term activations and optional two-term correction. Streamed expert batches can reuse packed activations.
 
 If you installed the separate INT4 preview, run `python -m pip uninstall wgpkernels-int4-preview` in your WanGP environment before upgrading WGPKernels. The preview and the new wheels share files.
 
@@ -119,30 +84,30 @@ For **PyTorch 2.10 / CUDA 13** (NVIDIA R580+ driver):
 
 ```bash
 # Windows
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu130-py3-none-win_amd64.whl
 # Linux (glibc 2.34+)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu130-py3-none-linux_x86_64.whl
 ```
 
 For **PyTorch 2.7.1 / CUDA 12.8** (NVIDIA R570+ driver):
 
 ```bash
 # Windows
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu128-py3-none-win_amd64.whl
 # Linux (glibc 2.34+)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu128-py3-none-linux_x86_64.whl
 ```
 
 For **AMD RDNA4 (`gfx1200`, `gfx1201`) with PyTorch 2.13.0 / ROCm 10.0** (experimental):
 
 ```bash
 # Windows
-python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Brocm100-py3-none-win_amd64.whl
+python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Brocm100-py3-none-win_amd64.whl
 # Linux
-python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Brocm100-py3-none-linux_x86_64.whl
+python -m pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Brocm100-py3-none-linux_x86_64.whl
 ```
 
-The AMD wheel provides INT8 linear kernels; the language-model kernels are for NVIDIA GPUs only. Native AdaLN, PixelNorm + SiLU and Conv3D remain CUDA-only; AMD retains the independent supported backends for those operations. AMD packages pass installation and library-loading checks, but kernel execution on AMD hardware remains unvalidated.
+The AMD wheel provides INT8 and FP8 linear kernels. The native language-model, AdaLN, PixelNorm + SiLU and Conv3D kernels require CUDA. WanGP uses its other supported backends for these operations on AMD. Both ROCm wheels passed installation, library loading and ABI checks. GPU execution on RDNA4 remains unverified.
 
 ### CUDA Kernels Optimized Ops Precision (When Available)
 
@@ -161,7 +126,7 @@ With [SageGP](#sage-attention) installed on an RTX 50-series GPU, **Attention Ty
 
 - **sage2 gp** (recommended) keeps SageAttention 2's precision with WanGP's INT8 attention path, including in-place query packing where supported. Long video attention (more than 8,192 tokens) uses SageGP's INT8 kernel, about 8% faster than SageAttention 2's at about the same error.
 - **sage 2/3 adaptative gp** chooses, for each head, how much of the score and value calculation can use cheaper formats, by comparing candidate outputs on samples of the current activations. Its speed therefore depends on the model and the content: large on blocks whose attention is easy to compress, small on the others. It is less precise than sage2 gp.
-- **sage3 gp** computes every score in FP4 on the RTX 50 series' FP4 tensor cores and keeps the values in FP8. It runs at about the speed of SageAttention 3 on every block, with roughly half of its error. It changes fine detail more than the adaptative mode; with few-step (distilled) models the video can follow a somewhat different path at the same seed.
+- **sage3 gp** uses dense FP4 attention with [SageGP 1.0.9](#sage-attention) on eligible RTX 50-series GPUs. All keys contribute.
 
 **Use Precise Attention for the First Denoising Step and First Block** is enabled by default. Sol3, SageGP Adaptive and SageGP Fast use the available default dense attention throughout the first denoising step and in the first transformer block of each subsequent step.
 
@@ -177,7 +142,7 @@ The **pi-H3 DWD** models have no Video VAE choice, since they draw their frames 
 
 ## Optional DLSS 5 upsamplers
 
-WanGP can expose NVIDIA DLSS 5 Neural Rendering as a native-resolution refiner or spatial upsampler, and DLSS Frame Generation as a temporal upsampler. These optional Windows components are not installed by the normal WanGP installer and include closed-source third-party binaries with separate licenses and security implications. Close WanGP and run `scripts\install_dlss5.bat` for the checksum-verified automatic installation.
+WanGP can expose NVIDIA DLSS 5 Neural Rendering as a native-resolution refiner or spatial upsampler, and DLSS Frame Generation as a temporal upsampler. These optional Windows components require a separate installation and include closed-source third-party binaries with separate licenses and security implications. Close WanGP and run `scripts\install_dlss5.bat` for the checksum-verified automatic installation.
 
 Read the full **[DLSS 5 runtime installation, directory layout, copyright, and safety instructions](DLSS5.md)** before downloading or running them. The WanGP worker release ZIP is extracted into the root `dlss5` folder; the guide provides version-pinned downloads for the tested community components and identifies which files are modified, unsigned, or unavailable from NVIDIA's public SDK.
 
@@ -193,7 +158,7 @@ For the recommended **Python 3.11 / PyTorch 2.10** environment, new installation
 python -m pip install -U "triton-windows>=3.7.0.post26,<=3.7.1.post27"
 ```
 
-**Existing installations do not need to upgrade.** Triton 3.6 continues to work as before and remains available in the installer's manual selection. Run the command above in your WanGP environment only if you want to upgrade, for example when antivirus software blocks Triton's generated CUDA helper.
+**Existing installations do not need to upgrade.** Triton 3.6 continues to work. Run the command above in your WanGP environment only if you want to upgrade, for example when antivirus software blocks Triton's generated CUDA helper.
 
 WanGP includes a small prebuilt CUDA helper for **3.7.0.post26 and 3.7.1.post27**, enabled automatically on 64-bit Windows with Python 3.11. No separate helper installation, Visual Studio or antivirus exclusion is needed. Triton acceleration remains enabled, including GPU kernel compilation on first use. Other Python/Triton versions keep their existing behavior.
 
@@ -235,11 +200,15 @@ Sage Attention accelerates Video / Image Generation up to x2 with very little qu
 Use the version matching your GPU generation:
 
 - **RTX 20XX (Turing):** SageAttention 1.0.6. SageAttention 2 is not supported.
-- **RTX 30XX or newer (Ampere, Ada, and Blackwell):** [SageGP](https://github.com/deepbeepmeep/SageGP) with PyTorch 2.10 (SageAttention 2.2.0 with PyTorch 2.7.1). SageGP is SageAttention 2.2 for every GPU plus WanGP's RTX 50XX kernels: the faster **sage2 gp** kernel and the **sage 2/3 adaptative gp** and **sage3 gp** modes (see [SageGP Attention Modes](#sagegp-attention-modes-rtx-50xx)).
+- **RTX 30XX or newer (Ampere, Ada, and Blackwell)** users can install [SageGP 1.0.9](https://github.com/deepbeepmeep/SageGP/releases/tag/v1.0.9) with PyTorch 2.10 or later on CUDA 13. It includes SageAttention 2.2 and the [RTX 50XX attention modes](#sagegp-attention-modes-rtx-50xx). For PyTorch 2.7.1 on CUDA 12.8, use SageAttention 2.2.0 instead.
+
+**SageGP 1.0.9 includes the dense Sage3 GP kernels for RTX 50XX.** Install [Triton](#triton-installation) and the SageGP wheel for your operating system. Select **Configuration → Performance → Attention Type → sage3 gp** and save. Choose **sage2 gp** when precision matters most.
+
+SageGP also supports right-padded sequences, including CUDA graph replay when sequence lengths change. It includes native FP8 attention for data-center Blackwell (SM100 and SM103) and an FP8 padding kernel for Hopper (SM90).
 
 On RTX 20XX (Sage1) and RTX 30XX (Sage2), WanGP can pack an owned FP16 or BF16 query into its own rows using Triton. Each eligible projection saves one temporary INT8 buffer, one byte per query element. The attention kernel can then write its output into those rows. Borrowed queries and incompatible strides use separate storage. These cards keep their existing per-block INT8 attention and 16-bit values.
 
-On GeForce RTX 50XX with SageGP, **sage 2/3 adaptative gp** and **sage3 gp** automatically select the wide-head kernel for eligible dense BF16 self-attention with 256 channels per head, including Ideogram 4. The selector reads the tensor dimensions. The kernel checks the channel ranges while preparing each head and uses all 256 score channels wherever the compact calculation exceeds its bounds. **sage2 gp** uses the optimized INT8 path for these wide heads. Dense 128-channel attention, including LTX2 and MiniMax H3, uses its own preset-dependent routing.
+On RTX 50XX, **sage 2/3 adaptative gp** and **sage3 gp** select the wide-head kernel for eligible dense BF16 self-attention with 256 channels per head. The kernel uses all 256 score channels when the compact calculation exceeds its bounds. **sage2 gp** uses the optimized INT8 path for these heads.
 
 #### Windows: Install SageAttention 1 for RTX 20XX
 ```
@@ -249,8 +218,8 @@ pip install sageattention==1.0.6
 #### Windows: Install SageGP for RTX 30XX-50XX
 For the recommended PyTorch 2.10 environment (any Python from 3.10). SageGP replaces SageAttention, so remove it first:
 ```
-pip uninstall -y sageattention
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
+python -m pip uninstall -y sageattention
+python -m pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.9/sagegp-1.0.9+cu130torch2.10.0andhigher-cp310-abi3-win_amd64.whl
 ```
 SageGP keeps SageAttention's fastest kernels in the **CUDA Graph** compilation mode on RTX 40XX/50XX.
 
@@ -264,10 +233,10 @@ Prebuilt wheels, no compilation needed. They keep SageAttention's fastest kernel
 
 For the recommended PyTorch 2.10 / CUDA 13 environment (any Python from 3.10). SageGP replaces SageAttention, so remove it first:
 ```
-pip uninstall -y sageattention
-pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.6/sagegp-1.0.6+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
+python -m pip uninstall -y sageattention
+python -m pip install https://github.com/deepbeepmeep/SageGP/releases/download/v1.0.9/sagegp-1.0.9+cu130torch2.10.0andhigher-cp310-abi3-linux_x86_64.whl
 ```
-The wheel needs a Linux distribution from 2018 or later (glibc 2.28). The 1 click installer picks the right wheel automatically.
+The wheel needs a Linux distribution from 2018 or later (glibc 2.28).
 
 For PyTorch 2.7.1, use the SageAttention 2.2.0 wheels of the [older release](https://github.com/deepbeepmeep/SageGP/releases/tag/v2.2.0-linux.cg1) (`cu128torch2.7.1`; the SageGP modes need PyTorch 2.10). For another PyTorch version, compile SageGP instead (this takes a while):
 ```
@@ -279,14 +248,24 @@ pip install --no-build-isolation -e .
 
 ## Sparge Attention
 
-[SparseGP](https://github.com/deepbeepmeep/SparseGP) supplies **Sol3** for the Attention Type dropdown and block-sparse Sparge attention for FlashVSR. The installer offers SparseGP on RTX 20, 30, 40 and 50 series and AMD. The same wheel contains precompiled CUDA and Radeon RDNA 3/4 device images for Windows and Linux x86-64. WanGP stages Sol and Sparge projections in its shared attention kit. SparseGP ships upstream Sparge CUDA tensor-core kernels for standard block maps on Ampere and newer, dedicated compiled block-list kernels for other targets and geometries, and compiled Sol3 mixed-block attention. The packed Ada/Blackwell Sol kernels and their router load cubins directly. Version 1.2.0 adds grouped-query Sol3. On Krea 2 it packs 12 K/V heads and routes all 48 query heads independently. Version 1.2.1 adds the packed Sol3 kernels for DGX Spark and RTX Spark GPUs (compute capability 12.1), which previously used the slower Triton kernels. Version 1.2.2 fixes the Sol3 kernels on RTX 40 series GPUs: long generations could return black frames. Sol3 can also run with WanGP's bundled mixed-block Triton kernels when the wheel is absent. In Auto mode, FlashVSR uses the shared Sparge core. It selects SparseGP machine code first, then the original SpargeAttention CUDA extension if available. When neither native backend can serve the GPU, it uses compatible SparseGP or bundled WanGP Triton kernels. FlashVSR's explicit Triton setting selects the bundled kernels for that processor.
+[SparseGP 1.2.2](https://github.com/deepbeepmeep/SparseGP/releases/tag/v1.2.2) provides **Sol3** for generation and block-sparse Sparge attention for FlashVSR. The same wheel works on Windows and Linux x86-64. It includes precompiled kernels for RTX 20–50 series and Radeon RDNA 3/4 GPUs.
 
-For a manual install, activate the WanGP environment with the appropriate PyTorch build. If migrating from the previous SpargeAttention distribution, uninstall it first because both provide the `spas_sage_attn` import.
+Sol3 can run with WanGP's bundled Triton kernels when SparseGP is absent.
+
+Sol3 supports grouped-query attention, including Krea 2 with 12 key/value heads and 48 query heads. The wheel includes packed Sol3 kernels for DGX Spark and RTX Spark (compute capability 12.1) and the fix for black frames on RTX 40-series GPUs during long generations.
+
+In Auto mode, FlashVSR tries SparseGP machine code first, then the original SpargeAttention CUDA extension if available, followed by compatible SparseGP or bundled WanGP Triton kernels. Choosing Triton explicitly uses the bundled kernels for that processor.
+
+### Install SparseGP
+
+Activate the WanGP environment with the appropriate PyTorch build. If migrating from the previous SpargeAttention distribution, uninstall it first because both provide the `spas_sage_attn` import.
 
 ```shell
 python -m pip uninstall -y spas-sage-attn
 python -m pip install https://github.com/deepbeepmeep/SparseGP/releases/download/v1.2.2/sparsegp-1.2.2-py3-none-any.whl
 ```
+
+### Use Sol3
 
 Select **Sol3** in **Configuration → Performance → Attention Type** or under generation overrides. Eligible bidirectional self-attention uses INT8 mixed-block routing. When Sol3 is selected, **Settings → Configs → Sol3 Tau** sets its routing threshold (default 0.8). Conditioning, VAE decoding, cross-attention, masked calls and short sequences use a compatible dense backend. The same seed can give visibly different results from Sage2. In the SparseGP clip comparison, MiniMax H3 changed more than Wan 2.2. The first-step precision checkbox also protects the first transformer block in later steps. See the [SparseGP README](https://github.com/deepbeepmeep/SparseGP#attention-modes) for kernel coverage.
 
@@ -365,7 +344,7 @@ The CUDA 13 builds contain native GPU code for SM75 through the architectures su
 
 ### Experimental AMD HIP wheel: Python 3.12 / PyTorch 2.13 / ROCm 10
 
-For RDNA3 GPUs (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`: RX 7600 to 7900 series, Radeon 780M / 760M) and RDNA4 GPUs (`gfx1200`, `gfx1201`, RX 9060/9070 series), the WanGP installer adds this wheel to its AMD environment (Python 3.12, PyTorch 2.13.0+rocm10.0.0). To install it manually in that environment:
+For RDNA3 GPUs (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`: RX 7600 to 7900 series, Radeon 780M / 760M) and RDNA4 GPUs (`gfx1200`, `gfx1201`, RX 9060/9070 series), use the following wheel with Python 3.12 and PyTorch 2.13.0+rocm10.0.0.
 
 Windows:
 ```bash
@@ -435,4 +414,4 @@ pip install bitsandbytes==0.49.2
 
 ---
 
-> Applies to: Manual installation and dependencies on Windows and Linux. Requirements vary by operating system and GPU; the commands in this guide concern installation and launch.
+> Applies to: Manual WanGP installation on Windows and Linux, including Python, PyTorch, GPU compatibility, optional kernels and attention backends.

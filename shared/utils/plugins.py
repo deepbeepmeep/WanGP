@@ -11,6 +11,7 @@ import re
 import datetime
 from typing import Callable, Dict, Any, Optional, List, Union, Set
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 import gradio as gr
 import traceback
 import subprocess
@@ -159,6 +160,16 @@ def plugin_navigation(plugin_id, plugin, config=None):
 
 
 @dataclass(frozen=True)
+class WorkspaceSession:
+    """A saved Deepy conversation owned by a plugin. Only the app-relative query or fragment reaches the browser."""
+    folder: Path
+    directory: Path
+    location: str = ""
+    title: str = ""
+    documents: Optional[Path] = None
+
+
+@dataclass(frozen=True)
 class WorkspaceProvider:
     label: str
     owns_folder: Callable
@@ -168,6 +179,9 @@ class WorkspaceProvider:
     plugin_icon: Optional[str] = None
     picker_image: Optional[str] = None
     legacy_icon: Optional[Callable] = None
+    history_sessions: Optional[Callable] = None
+    app_name: str = ""
+    app_path: str = ""
 
 
 _ACTIVE_WORKSPACE_PROVIDERS: Dict[str, WorkspaceProvider] = {}
@@ -662,8 +676,8 @@ class WAN2GPPlugin:
         return definition.function
 
     def register_workspace_provider(self, owns_folder, prepare_delete, *, group="default", label=None, legacy_title=None,
-                                    icon=None, picker_svg=None, legacy_icon=None):
-        """Register a manager filter. prepare_delete(Path) returns (warning, stable target ids, delete callback)."""
+                                    icon=None, picker_svg=None, legacy_icon=None, history_sessions=None):
+        """Register a manager filter. history_sessions(folders) yields WorkspaceSession entries for the supplied gallery folders."""
         if not re.fullmatch(r"[a-z0-9_-]+", group) or group in self._workspace_providers:
             raise ValueError("Choose a unique workspace group for this plugin.")
         if not callable(owns_folder) or not callable(prepare_delete):
@@ -672,6 +686,8 @@ class WAN2GPPlugin:
             raise ValueError("The legacy workspace title callback must be callable.")
         if legacy_icon is not None and not callable(legacy_icon):
             raise ValueError("The legacy workspace icon callback must be callable.")
+        if history_sessions is not None and not callable(history_sessions):
+            raise ValueError("The workspace session history callback must be callable.")
         if (picker_svg or legacy_icon) and not icon:
             raise ValueError("Provide a workspace emoji for native dropdowns.")
         if icon is not None:
@@ -680,7 +696,8 @@ class WAN2GPPlugin:
         image = "data:image/svg+xml;base64," + base64.b64encode(picker_svg.encode("utf-8")).decode("ascii") if picker_svg else None
         self._workspace_providers[group] = WorkspaceProvider(label or self.name, owns_folder, prepare_delete, legacy_title,
                                                             icon=icon, plugin_icon=self.deepy_workspace_icon,
-                                                            picker_image=image, legacy_icon=legacy_icon)
+                                                            picker_image=image, legacy_icon=legacy_icon,
+                                                            history_sessions=history_sessions, app_name=self.name)
 
     def register_deepy_prime_instructions(self, instructions: str) -> None:
         """Append standing rules for this plugin's Prime jobs, before each run's own instructions."""
@@ -1942,6 +1959,11 @@ class PluginManager:
         if navigation:
             _ACTIVE_APP_NAVIGATION[plugin_id] = navigation
         for group, provider in plugin._workspace_providers.items():
+            if provider.history_sessions:
+                path = next((app.path for app in plugin._web_apps if app.path == plugin.app_url), None)
+                if path is None and len(plugin._web_apps) == 1:
+                    path = plugin._web_apps[0].path
+                provider = replace(provider, app_path=path or "")
             _ACTIVE_WORKSPACE_PROVIDERS[f"{plugin_id}:{group}"] = provider
         toolbox = plugin._deepy_toolbox
         if toolbox is None:
@@ -2126,20 +2148,39 @@ class PluginManager:
         return data
         
     def run_component_insertion_and_setup(self, all_components: Dict[str, Any]):
+        # Older extensions listen for changes here and insert a panel after the last custom settings row.
+        # The host now updates those rows directly. Only create the legacy event when requested.
+        trigger_id = "custom_settings_visibility_trigger"
+        rows = all_components.get("custom_settings_rows")
+        if rows and trigger_id not in all_components and any(trigger_id in plugin.component_requests for plugin in self.plugins.values()):
+            video, audio, mode = all_components["custom_visibility_inputs"]
+            with rows[-1].parent as parent:
+                trigger = gr.JSON(visible=False)
+            parent.children.remove(trigger)
+            parent.children.insert(parent.children.index(rows[-1]) + 1, trigger)
+            gr.on([video.change, audio.change, mode.input], fn=None, inputs=[video, audio, mode], outputs=trigger,
+                  js="(video, audio, mode) => ({video, audio, mode})", queue=False, show_progress="hidden", api_name=False)
+            all_components[trigger_id] = trigger
+
         all_insert_requests: List[InsertAfterRequest] = []
 
         for plugin_id, plugin in self.plugins.items():
             try:
-                for comp_id in plugin.component_requests:
-                    if comp_id in all_components and (not hasattr(plugin, comp_id) or getattr(plugin, comp_id) is None):
-                        setattr(plugin, comp_id, all_components[comp_id])
-
                 requested_components = {
                     comp_id: all_components[comp_id]
                     for comp_id in plugin.component_requests
                     if comp_id in all_components
                 }
-                
+                # The Edit form has its own controls. Legacy callbacks close over self, so keep
+                # Generate's bindings intact and give Edit its own view of the same plugin.
+                legacy_edit = trigger_id in requested_components and all_components.get("edit_mode", False)
+                if legacy_edit:
+                    plugin = copy.copy(plugin)
+                    plugin._insert_after_requests = []
+                for comp_id, component in requested_components.items():
+                    if legacy_edit or getattr(plugin, comp_id, None) is None:
+                        setattr(plugin, comp_id, component)
+
                 plugin.post_ui_setup(requested_components)
                 
                 insert_requests = getattr(plugin, '_insert_after_requests', [])

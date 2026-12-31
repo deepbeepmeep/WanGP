@@ -11,7 +11,14 @@
   <!-- PAGE GPU -->
   <script>
     // Read by chat.js as it loads, as Deepy's app sets them: this window has no connection of its own.
-    window.__wangpAssistantChatNS = {handleEventNodeMutation() {}, readEventSource() {}, installEventBridge() { window.addEventListener('resize', () => window.__wangpAssistantChatNS.scheduleComposerLayout()); }};
+    window.__wangpAssistantChatNS = {
+      handleEventNodeMutation() {},
+      readEventSource() {},
+      installEventBridge() {
+        // The frame has already resized. Keep the reader's position from before the change.
+        window.addEventListener('resize', () => this.scheduleComposerLayout(this.lastScrollState));
+      },
+    };
   </script>
   <script defer src="assets/chat.js"></script>
   <script defer src="assets/compact_actions.js"></script>

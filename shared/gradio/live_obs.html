@@ -1,0 +1,152 @@
+<!doctype html>
+<!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
+<html lang="en">
+<meta charset="utf-8">
+<title>WanGP Live VTuber · OBS</title>
+<style>
+  body { margin: 0; overflow: hidden; background: transparent }
+  canvas { width: 100vw; height: 100vh; object-fit: contain; display: block }
+  button { position: fixed; inset: 0; margin: auto; width: fit-content; height: fit-content;
+           color: white; background: #232733; padding: 1em 2em; border: 0; border-radius: .6em }
+</style>
+<canvas></canvas>
+<button hidden>Start audio</button>
+<script>
+"use strict";
+const root = location.origin.replace(/^http/, "ws") + location.pathname;
+const canvas = document.querySelector("canvas");
+const graphics = canvas.getContext("2d");
+const button = document.querySelector("button");
+const audio = new AudioContext({sampleRate: 48000, latencyHint: "interactive"});
+button.onclick = () => audio.resume();
+audio.onstatechange = () => { button.hidden = audio.state === "running"; };
+audio.resume();
+setTimeout(audio.onstatechange, 500);
+let session;
+
+function play(s) {
+    // Schedule by integer sample position. An underrun moves the origin forward
+    // for both tracks, never replacing, repeating or cutting a speech packet.
+    if (s.origin === null) {
+        const buffered = (s.received - s.sample) / s.rate;
+        // Include the device's queued audio in the target rather than adding
+        // another playback buffer after the first video update.
+        const output = audio.getOutputTimestamp?.().contextTime || audio.currentTime;
+        const lead = Math.min(.12, Math.max(0, audio.currentTime - output));
+        if (!s.ended && buffered + lead + .012 < s.delay && !(s.hasVideo && buffered >= .12)) return;
+        s.origin = audio.currentTime + .012 - s.sample / s.rate;
+    }
+    for (const packet of s.pending) {
+        const pcm = new Int16Array(packet);
+        const buffer = audio.createBuffer(2, pcm.length / 2, s.rate);
+        for (let c = 0; c < 2; ++c) {
+            const out = buffer.getChannelData(c);
+            for (let i = 0; i < out.length; ++i) out[i] = pcm[2*i + c] / 32768;
+        }
+        const node = audio.createBufferSource();
+        node.buffer = buffer;
+        node.connect(audio.destination);
+        if (s.origin + s.scheduled / s.rate < audio.currentTime)
+            s.origin = audio.currentTime + .04 - s.scheduled / s.rate;
+        node.start(s.origin + s.scheduled / s.rate);
+        s.scheduled += buffer.length;
+    }
+    s.pending.length = 0;
+}
+
+function clock(s) {
+    const now = audio.getOutputTimestamp?.().contextTime || audio.currentTime;
+    if (s.origin === null) return s.sample / s.rate - s.portrait;
+    return s.ended ? now - s.origin : Math.min(now - s.origin, s.scheduled / s.rate);
+}
+
+function draw(s) {
+    if (s !== session) return;
+    const now = clock(s);
+    // A stalled GPU or browser can miss a deadline. Paint only the newest
+    // eligible picture and hold it while waiting for the next one.
+    let current;
+    while (s.frames.length && s.frames[0].time <= now) {
+        const frame = s.frames.shift();
+        current?.bitmap.close();
+        current = frame;
+    }
+    if (current) {
+        s.last = current.time;
+        const image = current.bitmap;
+        if (canvas.width !== image.width || canvas.height !== image.height) {
+            canvas.width = image.width;
+            canvas.height = image.height;
+        }
+        graphics.drawImage(image, 0, 0);
+        image.close();
+    }
+    if (s.ended && now >= s.received / s.rate + .05) {
+        s.video?.close();
+        for (const frame of s.frames) frame.bitmap.close();
+        graphics.clearRect(0, 0, canvas.width, canvas.height);
+        session = null;
+        return;
+    }
+    requestAnimationFrame(() => draw(s));
+}
+
+function video(s) {
+    const ws = s.video = new WebSocket(root + "/video/" + s.id);
+    let time;
+    ws.onmessage = async event => {
+        if (typeof event.data === "string") {
+            time = JSON.parse(event.data).t - s.portrait;
+            return;
+        }
+        const pts = time;
+        // A delayed burst at startup can contain an entire old mouth movement.
+        // Keep the portrait until a picture matches the speech being heard.
+        if (s !== session || pts <= s.last || (pts >= 0 && clock(s) - pts > 2 * s.portrait)) return;
+        const bitmap = await createImageBitmap(event.data);
+        if (s !== session || pts <= s.last || s.frames.some(frame => frame.time === pts)) {
+            bitmap.close();
+            return;
+        }
+        if (!s.hasVideo && pts >= -.001) {
+            s.hasVideo = true;
+            play(s);
+        }
+        // Decoders can finish out of order within a batch.
+        let index = s.frames.length;
+        while (index && s.frames[index - 1].time > pts) --index;
+        s.frames.splice(index, 0, {time: pts, bitmap});
+        while (s.frames.length > 32) s.frames.shift().bitmap.close();
+    };
+    ws.onclose = () => setTimeout(() => {
+        if (s === session && !s.ended && ws === s.video) video(s);
+    }, 250);
+}
+
+function connect() {
+    const resume = session && !session.ended ? "?resume=" + session.id + "&sample=" + session.received : "";
+    const ws = new WebSocket(root + "/audio" + resume);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = event => {
+        if (typeof event.data === "string") {
+            const header = JSON.parse(event.data);
+            if (header.end !== undefined) {
+                session.ended = true;
+                play(session);
+            } else if (session?.id !== header.id) {
+                session = {...header, pending: [], received: header.sample, scheduled: header.sample,
+                           origin: null, frames: [], last: -Infinity};
+                video(session);
+                draw(session);
+            }
+        } else {
+            session.pending.push(event.data);
+            session.received += event.data.byteLength / 4;
+            play(session);
+        }
+    };
+    ws.onclose = () => setTimeout(connect, session && !session.ended ? 30 : 250);
+}
+connect();
+</script>
+</html>

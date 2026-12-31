@@ -1,0 +1,34 @@
+WanGP CUDA Graph Diagnostic v2 for Windows
+
+Use the WanGP installation that still fails on v24.11. Save your work and close
+WanGP and other GPU jobs first. An actual GPU fault can briefly freeze the display.
+
+1. Extract the whole WanGP-Graph-v2 folder into the folder containing wgp.py.
+   Keep both Python files next to diagnose_cuda_graph.cmd.
+2. Drag the failing settings JSON or queue ZIP onto diagnose_cuda_graph.cmd.
+   Or double-click the CMD if the failing error_queue.zip is next to wgp.py.
+   Use your own task with all its models, adapters and media available locally.
+3. Leave the window open until the Summary and the report location appear.
+   Failed tests are useful. A stuck worker should time out and the next test
+   should start automatically. No installation or CUDA Toolkit is required.
+4. Send only report.txt from the newest folder under graph_diagnostics.
+   Please include it even if no crash occurred. The report is saved after
+   each comparison. If you have to stop early, send the partial report.
+   Keep the private folder local. It can contain prompts, paths and media.
+
+The launcher tests the first task on profile 4 and normally stops after two
+denoising steps. It keeps the original schedule and uses seed 42 for a random
+seed. Each comparison starts a new offline process with temporary settings.
+Allow time for several model loads. A reproduced fault triggers more tests.
+There is no automatic upload. You can delete the results and diagnostic
+folder after sharing the report.
+
+For a different task in the queue, run this from WanGP's Python environment
+in the folder containing wgp.py, changing the task number as needed.
+
+python WanGP-Graph-v2/diagnose_cuda_graph.py error_queue.zip --task 2 --profile 4
+
+If you normally use a custom configuration folder, add --config "your folder".
+Use --profile 3 for a profile 3 failure. Use --steps 0 only for a later crash.
+The first unconfirmed node is a lead. Added checks can change timing and the
+driver may report an error after the operation that caused it.

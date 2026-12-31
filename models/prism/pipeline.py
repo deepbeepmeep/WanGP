@@ -16,6 +16,7 @@ from functools import partial
 from shared.utils.layerwise_encoding import encode_together
 from shared.utils.phase_progress import check_abort, generation_progress, set_phase_status
 from shared.utils.text_encoder_cache import TextEncoderCache
+from shared.attention_kit import TextKVCache
 from shared.utils.loras_mutipliers import get_model_switch_steps, update_loras_slists
 from .audio_vae import AudioVAE
 from .transformer import PrismTransformer
@@ -66,10 +67,11 @@ class PrismPipeline:
         def encode(row):
             return self.text_encoder(input_ids=tokens.input_ids[row:row + 1], attention_mask=tokens.attention_mask[row:row + 1]).last_hidden_state
         encoded = torch.cat(encode_together([partial(encode, row) for row in range(len(prompts))], self.text_encoder.encoder.block))
-        for i, length in enumerate(tokens.attention_mask.sum(-1).tolist()):
+        lengths = tokens.attention_mask.sum(-1).tolist()
+        for i, length in enumerate(lengths):
             encoded[i, length:] = 0
         check_abort()
-        return list(encoded.unbind(0))
+        return list(zip(encoded.unbind(0), lengths))
 
     def _condition(self, image, frames, tile_size):
         set_phase_status('Preparing Image Conditioning')
@@ -99,10 +101,12 @@ class PrismPipeline:
         prompts = [input_prompt, alt_prompt or input_prompt]
         if use_negative:
             prompts.append(n_prompt)
-        embeddings = self.text_cache.encode(self._encode_text, prompts, device=device, parallel=True)
+        embeddings, lengths = zip(*self.text_cache.encode(self._encode_text, prompts, device=device, parallel=True))
         contexts = [(embeddings[0][None], embeddings[1][None])]
         if use_negative:
             contexts.append((embeddings[2][None], embeddings[2][None]))
+        # Video/audio pairs in CFG order. The negative prompt feeds both towers.
+        text_kv = TextKVCache((*lengths, lengths[-1]) if use_negative else lengths, device)
         generator = torch.Generator(device=device).manual_seed(seed)
         latent_frames = (frame_num - 1) // 4 + 1
         video = torch.randn((1, 16, latent_frames, height // 8, width // 8), generator=generator, device=device, dtype=torch.float32)
@@ -126,9 +130,10 @@ class PrismPipeline:
         if guide_phases == 1:
             expert_switch = int((visual_sigma * 1000 >= switch_threshold).sum())
             phase_switch = expert_switch
+        multipliers = ()
         if loras_slists is not None:
             for transformer in (self.model, self.model2):
-                update_loras_slists(transformer, loras_slists, sampling_steps, phase_switch_step=phase_switch, phase_switch_step2=phase_switch2)
+                multipliers = update_loras_slists(transformer, loras_slists, sampling_steps, phase_switch_step=phase_switch, phase_switch_step2=phase_switch2)
         set_phase_status('Denoising')
         if callback is not None:
             callback(-1, None, True, override_num_inference_steps=sampling_steps)
@@ -138,12 +143,13 @@ class PrismPipeline:
                 check_abort()
                 transformer = self.model2 if step >= expert_switch else self.model
                 offload.set_step_no_for_lora(transformer, step)
+                text_kv.select_weights(step, multipliers, expert=step >= expert_switch)
                 phase = int(step >= phase_switch) + int(step >= phase_switch2)
                 scale = guidance[min(phase, len(guidance) - 1)]
                 do_cfg = scale != 1 and (not lightx2v or guide_phases > 1 or step == 0)
                 video_input = torch.cat((video, condition), 1)
                 predictions = transformer(video_input, audio, contexts if do_cfg else contexts[:1], (visual_sigma[step:step+1] * 1000).to(device),
-                    (audio_sigma[step:step+1] * 1000).to(device), fps, model_mode == 1, audio_cache if lightx2v else None)
+                    (audio_sigma[step:step+1] * 1000).to(device), fps, model_mode == 1, audio_cache if lightx2v else None, text_kv=text_kv)
                 del video_input
                 vp, ap = predictions[0]
                 vp, ap = vp.float(), ap.float()
@@ -157,7 +163,7 @@ class PrismPipeline:
                     # four audio Euler updates with CFG 5, no extra video pass.
                     from .sampling import audio_substeps
                     next_sigma = audio_sigma[step + 1] if step + 1 < sampling_steps else audio_sigma.new_zeros(())
-                    audio_substeps(transformer, audio, contexts, audio_sigma[step], next_sigma, training, audio_cache, fps)
+                    audio_substeps(transformer, audio, contexts, audio_sigma[step], next_sigma, training, audio_cache, fps, text_kv=text_kv)
                     audio_cache.clear()
                 else:
                     audio.add_(ap, alpha=float(audio_steps[step + 1] - audio_steps[step]))
@@ -165,7 +171,7 @@ class PrismPipeline:
                 if callback is not None:
                     callback(step, video[0], False)
                 check_abort()
-            del condition, contexts, embeddings
+            del condition, contexts, embeddings, text_kv
             video.mul_(self.vae.std[None, :, None, None, None]).add_(self.vae.mean[None, :, None, None, None])
             frames = self.vae.model.decode_to_cpu_uint8(video, scale=None, tile_size=VAE_tile_size, target_frames=frame_num, target_height=height, target_width=width, device=device)[0]
             del video

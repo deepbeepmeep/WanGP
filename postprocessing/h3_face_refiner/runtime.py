@@ -11,6 +11,7 @@ from tqdm import tqdm
 from postprocessing.face_refiner.bridge import PrivateRuntime, model_step_callback
 from postprocessing.h3_windows import FRAME_OFFSET, MAX_WINDOW_FRAMES, TEMPORAL_STRIDE
 from shared.utils.audio_video import slice_audio_window
+from shared.utils.download import resolve_download_gen
 
 
 RUNTIME_NAME = "H3 Face Refiner"
@@ -162,15 +163,18 @@ class H3FaceRefinerRuntime(PrivateRuntime):
             raise RuntimeError("H3 Face Refiner requires CUDA")
 
         try:
-            model_kwargs = {"disable_pinning": True}
-            if shared_context is not None:
-                model_kwargs.update(shared_h3_pipeline=shared_context.model, shared_h3_offloadobj=shared_context.offloadobj)
-            tqdm.write(f"[H3FaceRefine] Loading private H3 runtime with postprocessor memory profile {profile}; GGUF Q4_K_M text encoder; RAM pinning disabled")
-            self.model, self.offloadobj = wgp.load_models(DEFAULT_MODEL_TYPE, override_profile=profile, output_type="video", config_id=TEXT_ENCODER_CONFIG, track_as_main=False, extension=True, **model_kwargs)
+            if shared_context is None:
+                model_kwargs = {"config_id": TEXT_ENCODER_CONFIG}
+                tqdm.write(f"[H3FaceRefine] Loading private H3 runtime with postprocessor memory profile {profile}; GGUF Q4_K_M text encoder; RAM pinning disabled")
+            else:
+                model_kwargs = dict(skip_text_encoder=True, shared_h3_pipeline=shared_context.model, shared_h3_offloadobj=shared_context.offloadobj)
+                tqdm.write("[H3FaceRefine] Loading pruned Ref2VA denoiser for the loaded H3 model")
+            self.model, self.offloadobj = wgp.load_models(DEFAULT_MODEL_TYPE, override_profile=profile, output_type="video", track_as_main=False,
+                                                         extension=True, disable_pinning=True, gen=resolve_download_gen(), **model_kwargs)
             self.shared_offloadobj = shared_offloadobj
             if shared_context is not None:
                 self.model.set_offload_handoff(shared_context.offloadobj, self.offloadobj)
-                print(f"[H3FaceRefine] Reusing text encoder, video VAE, audio VAE, and latent upscaler from loaded H3 model '{shared_context.model_type}'; loading only pruned Ref2VA denoiser")
+                tqdm.write(f"[H3FaceRefine] Reusing text encoder, video VAE, audio VAE, and latent upscaler from loaded H3 model '{shared_context.model_type}'; loading only pruned Ref2VA denoiser")
             self.profile = profile
             self.adopt(self.model, self.offloadobj)
         except Exception:

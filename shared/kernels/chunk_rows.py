@@ -85,3 +85,92 @@ def choose(times, tokens, most_rows, most_chunks):
         return None
     least = min(total(rows) for rows in allowed)
     return max(rows for rows in allowed if total(rows) <= least * (1 + GAIN))
+
+
+_partition_tuner = None
+_partition_providers = {}
+
+
+def register_partition_provider(qtypes, provider):
+    """A weight handler opts into whole-call tuning and supplies its backend-specific cache identity."""
+    for name in qtypes:
+        _partition_providers[name] = provider
+
+
+def partition_identity(x, fc1, fc2, total, rows, segments, residual, max_chunks):
+    """Whole-call tuning is useful when there are alternative sizes within the chunk and graph budgets."""
+    if total > rows * max_chunks:
+        return None
+    if not segments or len(segments) == 1:
+        if rows <= LEAST_ROWS:
+            return None
+    else:
+        # A group needs complete equal-length frames, each with its own per-channel gate.
+        span = segments[0][1]
+        if (residual is None or len(segments) > max_chunks or not 0 < span <= rows // 2 or total != span * len(segments)
+                or any(first != i * span or last != first + span or scale is None or scale.numel() != x.shape[-1]
+                       for i, (first, last, scale) in enumerate(segments))):
+            return None
+    provider = _partition_providers.get(getattr(getattr(fc1, "weight_qtype", None), "name", None))
+    if provider is None:
+        return None
+    from mmgp import offload
+    if not offload.lora_active(fc1) and not offload.lora_active(fc2):
+        return provider(x, fc1, fc2)
+    return None
+
+
+def partition(identity, x, out, width, act, rows, segments, chunk, residual, max_chunks):
+    """Time the complete sequence of two projections, activation and residual updates, including the tail.
+    Reuse bounded scratch across all chunks. Each timed size runs the same kernels as the real call."""
+    global _partition_tuner
+    streamed = not isinstance(x, torch.Tensor)
+    total = x.rows() if streamed else len(x)
+    dim = x.shape[-1]
+    span = segments[0][1] if len(segments) > 1 else 0
+    if span:
+        # A complete number of frames per GEMM. Include the old one-frame calls.
+        sizes = [span * i for i in range(1, rows // span + 1)]
+    else:
+        sizes = [rows, *(s for s in range(LEAST_ROWS, min(rows, MOST_ROWS + 1), STEP) if s * max_chunks >= total)]
+    if len(sizes) < 2:
+        return sizes[0]
+    if _partition_tuner is None:
+        from .triton_tuner import LaunchTuner
+        _partition_tuner = LaunchTuner("wan2gp_mlp_partition", 1, "FFN", graph_timing=True)
+    mode = "gated" if segments[0][2] is not None else "add" if residual else "copy"
+    # prepare() fills the source before timing. Both paths benchmark the same
+    # contiguous tensor, so a streamed call reuses the ordinary cached partition.
+    key = f"{act}|{total}x{dim}x{width}|{x.dtype}|{mode}|span={span}|cap={rows}|streamed=False|{identity}"
+    measured = False
+
+    def prepare():
+        nonlocal measured
+        measured = True
+        source = x.fill(0, rows) if streamed else x[:rows].clone()
+        target = out[:rows].clone()
+
+        def launch(config):
+            step, = config
+            for first, last, scale in partitions(segments, step):
+                count = last - first
+                chunk(source[:count], target[:count], scale)
+
+        return launch
+
+    size, = _partition_tuner.config("mlp", key, x.device, [(s,) for s in sizes], prepare, True,
+                                   previous_identity=key.replace("streamed=False", "streamed=True", 1))
+    if measured:
+        tqdm.write(f"[Kernels] Tuned {act} FFN {total}x{dim}x{width} on {x.device}: {size} rows per chunk.")
+    return size
+
+
+def partitions(segments, step):
+    """Combine whole contiguous frames only when the caller has verified equal spans and gates."""
+    span = segments[0][1]
+    if len(segments) > 1 and step > span:
+        per_chunk = step // span
+        gates = torch.stack([scale for _, _, scale in segments])
+        return [(i * span, min(i + per_chunk, len(segments)) * span, gates[i:i + per_chunk])
+                for i in range(0, len(segments), per_chunk)]
+    return [(i, min(i + step, stop), scale) for start, stop, scale in segments for i in range(start, stop, step)]

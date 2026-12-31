@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import cv2
 import tempfile
 import imageio
-from shared import imageio_ffmpeg_patch  # Configure all imageio FFmpeg readers/writers before use.
+from shared import imageio_ffmpeg_patch, media_process  # Configure all imageio FFmpeg readers/writers before use.
 import binascii
 import torchvision
 import torch
@@ -216,7 +216,7 @@ def slice_audio_window(audio_path, start_frame, num_frames, fps, output_dir=None
 
 
 def get_audio_file_sample_rate(audio_path):
-    probe = ffmpeg.probe(os.fspath(audio_path), cmd=_ffprobe_binary())
+    probe = media_process.probe(os.fspath(audio_path), cmd=_ffprobe_binary())
     audio_stream = next((stream for stream in probe["streams"] if stream.get("codec_type") == "audio"), None)
     if audio_stream is None or not audio_stream.get("sample_rate"):
         raise ValueError(f"Unable to read audio sample rate from {audio_path}")
@@ -224,7 +224,7 @@ def get_audio_file_sample_rate(audio_path):
 
 
 def get_audio_file_channels(audio_path):
-    probe = ffmpeg.probe(os.fspath(audio_path), cmd=_ffprobe_binary())
+    probe = media_process.probe(os.fspath(audio_path), cmd=_ffprobe_binary())
     audio_stream = next((stream for stream in probe["streams"] if stream.get("codec_type") == "audio"), None)
     if audio_stream is None or not audio_stream.get("channels"):
         raise ValueError(f"Unable to read audio channel count from {audio_path}")
@@ -233,7 +233,7 @@ def get_audio_file_channels(audio_path):
 
 def get_media_duration_and_audio_layouts(media_path):
     """Read file duration and each audio track's channel layout, without decoding."""
-    probe = ffmpeg.probe(os.fspath(media_path), cmd=_ffprobe_binary())
+    probe = media_process.probe(os.fspath(media_path), cmd=_ffprobe_binary())
     duration = probe.get("format", {}).get("duration")
     duration = float(duration) if duration not in (None, "", "N/A") else None
     layouts = []
@@ -435,7 +435,7 @@ def _run_ffmpeg_encode(input_path, output_path, codec, bitrate=None, sample_rate
     if sample_rate:
         cmd += ["-ar", str(int(sample_rate))]
     cmd.append(output_path)
-    subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    media_process.run(cmd, stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def save_audio_file(path, audio_data, sample_rate, codec_key="wav"):
@@ -498,10 +498,9 @@ def extract_audio_track_to_wav(video_path, output_path):
     source_path, time_args, audio_track_index = _resolve_virtual_audio_segment(video_path)
     if len(source_path) == 0:
         return None
-    import ffmpeg
     try:
         output_kwargs = {"map": f"0:a:{audio_track_index}", "acodec": "pcm_s16le"}
-        ffmpeg.input(source_path, **time_args).output(output_path, **output_kwargs).overwrite_output().global_args("-nostdin").run(cmd=_ffmpeg_binary(), quiet=True)
+        media_process.run_stream(ffmpeg.input(source_path, **time_args).output(output_path, **output_kwargs).overwrite_output().global_args("-nostdin"), cmd=_ffmpeg_binary(), quiet=True)
     except ffmpeg.Error as err:
         stderr = getattr(err, "stderr", b"")
         if isinstance(stderr, (bytes, bytearray)):
@@ -535,7 +534,7 @@ def extract_audio_tracks(source_video, verbose=False, query_only=False, codec_ke
         raise FileNotFoundError(msg)
 
     try:
-        probe = ffmpeg.probe(source_path, cmd=_ffprobe_binary())
+        probe = media_process.probe(source_path, cmd=_ffprobe_binary())
     except ffmpeg.Error as err:
         stderr = getattr(err, 'stderr', b'')
         if isinstance(stderr, (bytes, bytearray)):
@@ -587,7 +586,7 @@ def extract_audio_tracks(source_video, verbose=False, query_only=False, codec_ke
             output_kwargs['b:a'] = audio_settings["bitrate"]
         if audio_settings.get("sample_fmt"):
             output_kwargs["sample_fmt"] = audio_settings["sample_fmt"]
-        ffmpeg.input(source_path, **time_args).output(temp_path, **output_kwargs).overwrite_output().global_args("-nostdin").run(cmd=_ffmpeg_binary(), quiet=not verbose)
+        media_process.run_stream(ffmpeg.input(source_path, **time_args).output(temp_path, **output_kwargs).overwrite_output().global_args("-nostdin"), cmd=_ffmpeg_binary(), quiet=not verbose)
 
     return file_paths, metadata
 
@@ -690,7 +689,7 @@ def combine_and_concatenate_video_with_audio_tracks(
     if verbose:
         print(f"ffmpeg command: {cmd}")
     try:
-        subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        media_process.run(cmd, stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.CalledProcessError as e:
         raise Exception(f"FFmpeg error: {e.stderr}")
 
@@ -698,7 +697,7 @@ def combine_and_concatenate_video_with_audio_tracks(
 def subtitle_stream_count(path):
     if get_virtual_media_entry(path) is not None:
         return 0
-    return sum(stream['codec_type'] == 'subtitle' for stream in ffmpeg.probe(strip_virtual_media_suffix(path), cmd=_ffprobe_binary())['streams'])
+    return sum(stream['codec_type'] == 'subtitle' for stream in media_process.probe(strip_virtual_media_suffix(path), cmd=_ffprobe_binary())['streams'])
 
 
 def combine_video_with_audio_tracks(target_video, audio_tracks, output_video,
@@ -710,7 +709,7 @@ def combine_video_with_audio_tracks(target_video, audio_tracks, output_video,
         if verbose: print("No audio tracks to combine."); return False
 
     if video_duration is None:
-        video_duration = float(next(s for s in ffmpeg.probe(target_video, cmd=_ffprobe_binary())['streams']
+        video_duration = float(next(s for s in media_process.probe(target_video, cmd=_ffprobe_binary())['streams']
                                if s['codec_type'] == 'video')['duration'])
     dur = video_duration
     if verbose: print(f"Video duration: {dur:.3f}s")
@@ -749,7 +748,7 @@ def combine_video_with_audio_tracks(target_video, audio_tracks, output_video,
         cmd += ['-b:a', audio_settings["bitrate"]]
     cmd += ['-t', str(dur), output_video]
 
-    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=not verbose, text=True, encoding="utf-8", errors="replace")
+    result = media_process.run(cmd, stdin=subprocess.DEVNULL, capture_output=not verbose, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise Exception(f"FFmpeg error:\n{result.stderr}")
     if verbose:
@@ -768,7 +767,7 @@ def add_subtitle_track(source_video, subtitles, output_video, title=None):
     shown by default (the source's own subtitle tracks are not kept)."""
     cmd = [_ffmpeg_binary(), '-y', '-v', 'error', '-i', source_video, '-i', subtitles, '-map', '0:V', '-map', '0:a?', '-map', '1:s', '-c:v', 'copy', '-c:a', 'copy',
            '-c:s', 'srt' if output_video.lower().endswith('.mkv') else 'mov_text', '-disposition:s:0', 'default', *(['-metadata:s:s:0', f'title={title}'] if title else []), output_video]
-    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    result = media_process.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise Exception(f"FFmpeg error:\n{result.stderr}")
 
@@ -820,8 +819,8 @@ def video_stream_facts(video_path):
     codec, pixel format, size and the encoder's parameter sets; with them the number of pictures the file really holds (counted, not
     announced) and when its picture starts inside the file (a sound track can shift it)."""
     command = [_ffprobe_binary(), "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_data_hash", "md5",
-               "-show_entries", "stream=codec_name,profile,pix_fmt,width,height,extradata_hash,nb_read_packets,start_time:format=start_time", "-of", "json", os.fspath(video_path)]
-    probe = json.loads(subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=True).stdout)
+               "-show_entries", "stream=codec_name,profile,pix_fmt,width,height,extradata_hash,time_base,nb_read_packets,start_time:format=start_time", "-of", "json", os.fspath(video_path)]
+    probe = json.loads(media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=True).stdout)
     stream, start_times = probe["streams"][0], []
     for value in (stream.get("start_time"), probe["format"].get("start_time")):
         try:
@@ -829,25 +828,47 @@ def video_stream_facts(video_path):
         except (TypeError, ValueError):
             start_times.append(0.0)
     return {"encoding": tuple(stream.get(key) for key in ("codec_name", "profile", "pix_fmt", "width", "height", "extradata_hash")),
-            "frames": int(stream.get("nb_read_packets") or 0), "picture_start": start_times[0] - start_times[1]}
+            "time_base": stream["time_base"], "frames": int(stream.get("nb_read_packets") or 0), "picture_start": start_times[0] - start_times[1]}
+
+
+def _remux_video_time_base(source, output, time_base):
+    """Keep the encoded pictures and express their timestamps in the next window's units."""
+    # MP4 and MOV have a selectable track clock. Matroska uses its muxer's fixed time base.
+    clock = ["-video_track_timescale", time_base.split("/")[1]] if output.lower().endswith((".mp4", ".mov")) else []
+    result = media_process.run([_ffmpeg_binary(), "-v", "error", "-i", os.fspath(source), "-map", "0:v:0", "-c:v", "copy", *clock, output],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError(f"FFmpeg error: {result.stderr}")
+    facts = video_stream_facts(output)
+    if facts["time_base"] != time_base:
+        raise RuntimeError(f"Cannot join video streams with time bases {facts['time_base']} and {time_base}.")
+    return facts["picture_start"]
 
 
 def join_video_streams(video_paths, frame_counts, fps, output_path, picture_starts=None):
     """Write to output_path the pictures of video_paths one after the other, copied as they are (nothing is encoded again; sound is left
     out). The files must be encoded alike (video_stream_facts). Each file lasts its frame_counts frames at fps whatever length its
     container states: a sound track running past the last picture does not open a gap before the next file."""
-    starts = [video_stream_facts(path)["picture_start"] for path in video_paths] if picture_starts is None else list(picture_starts)
-    listing = os.fspath(output_path) + ".txt"
-    with open(listing, "w", encoding="utf-8") as writer:
-        for no, (path, frames) in enumerate(zip(video_paths, frame_counts)):
-            duration = frames / fps + (starts[no] - starts[no + 1] if no + 1 < len(starts) else 0.0)
-            writer.write("file '" + os.path.abspath(path).replace("\\", "/").replace("'", "'\\''") + f"'\nduration {duration:.9f}\n")
-    try:
+    paths = list(video_paths)
+    facts = [video_stream_facts(path) for path in paths]
+    starts = [item["picture_start"] for item in facts] if picture_starts is None else list(picture_starts)
+    # The concat demuxer treats every timestamp as a tick of the first file, even at identical fps.
+    # Use the new window's clock so later windows can be appended directly.
+    time_base = facts[-1]["time_base"]
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output_path))) as folder:
+        for i, item in enumerate(facts):
+            if item["time_base"] != time_base:
+                copy = os.path.join(folder, f"part{i}" + os.path.splitext(output_path)[1])
+                starts[i] = _remux_video_time_base(paths[i], copy, time_base)
+                paths[i] = copy
+        listing = os.path.join(folder, "clips.txt")
+        with open(listing, "w", encoding="utf-8") as writer:
+            for no, (path, frames) in enumerate(zip(paths, frame_counts)):
+                duration = frames / fps + (starts[no] - starts[no + 1] if no + 1 < len(starts) else 0.0)
+                writer.write("file '" + os.path.abspath(path).replace("\\", "/").replace("'", "'\\''") + f"'\nduration {duration:.9f}\n")
         # auto_convert 0: the pictures keep their bytes (the demuxer would otherwise write the encoder's parameter sets again in each key frame)
-        result = subprocess.run([_ffmpeg_binary(), "-y", "-v", "error", "-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", listing, "-map", "0:v:0", "-c", "copy", os.fspath(output_path)],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    finally:
-        os.remove(listing)
+        result = media_process.run([_ffmpeg_binary(), "-y", "-v", "error", "-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", listing, "-map", "0:v:0", "-c", "copy", os.fspath(output_path)],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise Exception(f"FFmpeg error: {result.stderr}")
     return output_path
@@ -963,7 +984,7 @@ def save_hdr_video(
             "-an",
             output_file,
         ]
-        process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        process = media_process.popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             assert process.stdin is not None
             wrote_frame = False

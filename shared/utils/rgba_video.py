@@ -11,6 +11,8 @@ import cv2
 from .video_codecs import get_video_encode_args
 from .video_decode import resolve_media_binary
 
+from shared import media_process
+
 
 def write_zip_file(zip_path, frames, interrupt_check=None):
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -43,7 +45,7 @@ def rgba_video_side_files(frames, fps, output_format="png_zip", interrupt_check=
     with tempfile.TemporaryDirectory(prefix="wangp_rgba_") as directory, tempfile.TemporaryFile() as errors:
         output = Path(directory) / "rgba.mov"
         command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-video_size", f"{width}x{height}", "-framerate", f"{float(fps):.12g}", "-i", "pipe:0", "-an", *get_video_encode_args("prores_4444", "mov"), str(output)]
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
+        process = media_process.popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
         try:
             try:
                 for frame in frames:

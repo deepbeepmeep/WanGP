@@ -3,12 +3,12 @@
 reads. Only the layers that produce the requested hidden states are kept: the file holds them with the weight-normalized positional
 convolution baked in, config.json and preprocessor_config.json stay those of the released model."""
 import os
-import subprocess
 
 import numpy as np
 import torch
 
 from mmgp import offload, runtime
+from shared import media_process
 from shared.utils import files_locator as fl
 from shared.utils.audio_video import _ffmpeg_binary
 
@@ -29,7 +29,7 @@ def audio_16k_mono(source_path=None, waveform=None, sample_rate=0) -> np.ndarray
         command += ["-f", "f32le", "-ar", str(int(sample_rate)), "-ac", str(audio.shape[1]), "-i", "pipe:0"]
         payload = np.ascontiguousarray(audio, dtype=np.float32).tobytes()
     command += ["-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"]
-    decoded = subprocess.run(command, input=payload, check=True, capture_output=True).stdout
+    decoded = media_process.run(command, input=payload, check=True, capture_output=True).stdout
     return np.frombuffer(decoded, dtype=np.int16).astype(np.float32) / 32768.0
 
 

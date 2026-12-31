@@ -2,7 +2,7 @@
 // Both web apps mount the same routes directly below their own authenticated base.
 (() => {
   const endpoint = new URL('.', document.currentScript.src).href.slice(0, -1);
-  let panel, badge, owner, report, timer, request = 0;
+  let panel, badge, owner, report, dismissed, timer, request = 0;
   const running = r => ['armed', 'running'].includes(r?.status);
   const pendingPlayback = r => r?.mode === 'next' && r.status === 'done' && r.owner === 'Soulmancer' && !r.sections['Browser playback (ms)'];
   const el = key => panel.querySelector('[data-part="' + key + '"]');
@@ -44,7 +44,7 @@
       if (r.id !== report?.id) el('report').scrollTop = 0;
     }
     badge.textContent = busy ? (r.status === 'armed' ? 'Measuring next reply' : 'Diagnostics running') : 'View diagnostics';
-    badge.hidden = panel.open || !r?.id;
+    badge.hidden = panel.open || !r?.id || r.id === dismissed;
     report = r;
   }
 
@@ -63,7 +63,7 @@
       show(data);
       if (mode === 'next') panel.close();
       if (running(data)) timer = setTimeout(refresh, 900);
-      else if (pendingPlayback(data) && Date.now() < waitUntil) timer = setTimeout(refresh, 1500);
+      else if (pendingPlayback(data) && (panel.open || data.id !== dismissed) && Date.now() < waitUntil) timer = setTimeout(refresh, 1500);
     } catch (error) {
       if (number !== request) return;
       show(report);
@@ -120,7 +120,13 @@
     badge.hidden = true;
     badge.onclick = open;
     document.body.append(panel, badge);
-    panel.onclose = () => { badge.hidden = !running(report); };
+    panel.onclose = () => {
+      badge.hidden = !running(report);
+      if (badge.hidden) {
+        dismissed = report?.id;
+        clearTimeout(timer);
+      }
+    };
     el('close').onclick = () => panel.close();
     el('stop').onclick = () => refresh('cancel');
     for (const button of panel.querySelectorAll('[data-test]')) button.onclick = () => {

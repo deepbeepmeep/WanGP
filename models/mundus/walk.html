@@ -1,0 +1,116 @@
+<!-- Copyright (c) 2026-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mundus · WanGP</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#f5f7fb;background:#141819;font:14px/1.45 system-ui,sans-serif}
+main,wangp-splat-viewer{position:fixed;inset:0;display:block;touch-action:none}
+header{position:fixed;top:18px;left:18px;right:18px;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;pointer-events:none}
+section,nav{background:#121819ed;border:1px solid #ffffff26;box-shadow:0 6px 24px #0003;border-radius:14px;padding:12px 16px}
+section{max-width:min(420px,100%)}h1{font-size:15px;font-weight:650;margin:0 0 4px;letter-spacing:.2px}
+#count{font-size:12px;color:#99eaca;margin-left:12px;font-weight:500}#status{font-size:13px;color:#dde2e4;overflow-wrap:anywhere}
+nav{display:flex;gap:8px;align-items:center;padding:8px;pointer-events:auto}
+button{color:inherit;background:#ffffff14;font:inherit;font-weight:550;border:1px solid #ffffff17;padding:9px 14px;border-radius:9px;cursor:pointer}
+button:hover{background:#ffffff28}button:disabled{opacity:.55;cursor:default}
+button[aria-pressed=true]{color:#98f7c7;border-color:#98f7c780}
+#extend{background:#adf1cc;color:#10271f}#extend:hover{background:#c9ffe3}
+@media(max-width:620px){header{top:8px;left:8px;right:8px}button{padding:8px;font-size:13px}}
+</style>
+</head>
+<body>
+<main data-path="live">
+<wangp-splat-viewer src="base.ply" data-navigation="walk" data-walk-start="[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]"></wangp-splat-viewer>
+</main>
+<header>
+<section><h1>Mundus <span id="count">Loading Scene</span></h1><div id="status" role="status">Preparing the starting view…</div></section>
+<nav aria-label="Exploration">
+<button id="auto" aria-pressed="true" disabled>Auto On</button>
+<button id="extend" disabled>Extend Here</button>
+<button id="finish" disabled>Finish &amp; Save</button>
+</nav>
+</header>
+<script src="gallery.js"></script>
+<script type="module">
+const view = document.querySelector('wangp-splat-viewer');
+const [auto, extend, finish, status, count] = ['auto','extend','finish','status','count'].map(id=>document.getElementById(id));
+let automatic = true, closing = false, busy = false, sending = false;
+const pose = () => view.walkPose();
+const focus = () => view.focusWalk();
+async function post(data) {
+  const res = await fetch('request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  if (!res.ok) throw Error((await res.json()).error || 'Request failed');
+  return res.json();
+}
+async function request() {
+  if(closing || sending) return;
+  sending = true;
+  const point = pose();
+  try {
+    await post(point);
+    status.textContent = busy ? 'Latest viewpoint queued' : 'Checking the new view…';
+  } catch(e) {status.textContent = e.message;}
+  finally {sending = false;}
+}
+function done(message) {
+  closing = true;
+  auto.disabled = extend.disabled = finish.disabled = true;
+  status.textContent = message;
+}
+async function poll() {
+  if(closing) return;
+  try {
+    const tracking = automatic && !document.hidden && document.hasFocus();
+    const info = await post({...pose(), track:true, auto:tracking, time:performance.now()/1000});
+    if(closing) return;
+    busy = info.busy || info.pending;
+    await view.setPages(info.pages.map(id => ({id, url:'patch/' + id})));
+    if(closing) return;
+    const label = info.count + (info.count === 1 ? ' view added' : ' views added');
+    if(count.textContent !== label) count.textContent = label;
+    const action = busy ? 'Queue This View' : 'Extend Here';
+    if(extend.textContent !== action) extend.textContent = action;
+    let message = info.message + (info.lead ? ' · ' + info.lead.toFixed(1) + ' s ahead' : '') +
+      (info.pending && info.busy ? ' · Next view queued' : '');
+    if (info.full) {
+      auto.disabled = extend.disabled = true;
+      message = 'Scene size limit reached. Finish to save your changes.';
+    }
+    if(status.textContent !== message) status.textContent = message;
+  } catch(e) {if(!closing) done('Session closed. Check the WanGP gallery for your result.');return;}
+  if (!closing) setTimeout(poll, document.hidden ? 1600 : 140);
+}
+auto.onclick = () => {
+  automatic = !automatic;
+  auto.setAttribute('aria-pressed',String(automatic));
+  auto.textContent = automatic ? 'Auto On' : 'Auto Off';
+  focus();
+};
+extend.onclick = () => {focus();request();};
+finish.onclick = async () => {
+  try {
+    await post({finish:true});
+    done('Finishing in WanGP. The combined scene will appear in the 3D gallery.');
+  } catch(e) {status.textContent = e.message;}
+};
+window.addEventListener('pagehide',()=>{
+  if (!closing) fetch('request',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"finish":true}',keepalive:true}).catch(()=>{});
+});
+try {
+  await view.load();
+  auto.disabled = extend.disabled = finish.disabled = false;
+  window.addEventListener('resize',()=>view.refresh());
+  window.addEventListener('focus',()=>view.refresh());
+  document.addEventListener('visibilitychange',()=>view.refresh());
+  focus();
+  await poll();
+} catch(e) {
+  done('Unable to load the scene. Check WebGL acceleration and the WanGP console.');
+  console.error(e);
+}
+</script>
+</body>
+</html>

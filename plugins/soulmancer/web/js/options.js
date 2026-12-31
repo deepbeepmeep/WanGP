@@ -14,14 +14,18 @@ for (const name of ['optional', 'theme', 'activity', 'advice']) {
 }
 
 const key = 'soulmancer.optional';
-const switches = ['soften', 'cancel', 'timing', 'adaptiveLength', 'wav', 'subtitles', 'clean'];
+const defaults = { speculativeReplies: true };
+const switches = ['soften', 'speculativeReplies', 'cancel', 'timing', 'adaptiveLength', 'wav', 'subtitles', 'clean'];
 export const micModes = { manual: 'Manual', listen: 'Auto Listen', interrupt: 'Auto + Interrupt' };
 export const endpoints = { '': 'Standard (660 ms)', adaptive: 'Adaptive', quick: 'Quick (440 ms)', patient: 'Patient (1 s)' };
 export const thinkingDelays = { '0': 'Immediately', '250': 'Up to 250 ms', '500': 'Up to 500 ms', '1000': 'Up to 1 s', '2000': 'Up to 2 s', '5000': 'Up to 5 s' };
 
 function preferences(values) {
   const result = {};
-  for (const id of switches) if (values[id] === true) result[id] = true;
+  // Store only overrides, including an explicit opt-out for a default-on switch.
+  for (const id of switches) {
+    if (typeof values[id] === 'boolean' && values[id] !== !!defaults[id]) result[id] = values[id];
+  }
   if (values.micMode === 'listen' || values.micMode === 'interrupt') result.micMode = values.micMode;
   if (values.endpoint && Object.hasOwn(endpoints, values.endpoint)) result.endpoint = values.endpoint;
   if (values.backgroundVoices === 'off' || values.backgroundVoices === 'strong') result.backgroundVoices = values.backgroundVoices;
@@ -36,17 +40,18 @@ function read() {
   catch { return {}; }
 }
 
-export const options = read();
+export const options = { ...defaults, ...read() };
 export const delivery = () => options.adaptiveLength ? 'adaptive' : '';
 
 export function saveOptions(draft) {
   const values = preferences(draft);
-  if (JSON.stringify(options) === JSON.stringify(values)) return;
+  const next = { ...defaults, ...values };
+  if (JSON.stringify(options) === JSON.stringify(next)) return;
   if (Object.keys(values).length) localStorage.setItem(key, JSON.stringify(values));
   else localStorage.removeItem(key);
   // The microphone holds a reference to this object.
   for (const id of Object.keys(options)) delete options[id];
-  Object.assign(options, values);
+  Object.assign(options, next);
 }
 
 export function bindOptions(root, draft) {

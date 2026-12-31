@@ -63,13 +63,17 @@ export function renderHome(container, state, { open }) {
       toast('Deleted (moved to the trash).');
     }
   };
-  container.querySelector('#import-zip').onclick = async event => {
-    const [file] = await pickFiles('.zip', false), button = event.currentTarget;
+  const importZip = container.querySelector('#import-zip');
+  importZip.onclick = async () => {
+    const [file] = await pickFiles('.zip', false);
     if (!file) return;
-    button.disabled = true;
+    importZip.disabled = true;
     toast(`Importing ${file.name}…`, 'info', 4000);
-    try { const doc = await api.importZip(file); toast(`Imported "${doc.title}".`, 'ok'); } catch (error) { toast(error.message, 'error', 8000); }
-    button.disabled = false;
+    try {
+      const doc = await api.importZip(file);
+      toast(`Imported "${doc.title}".`, 'ok');
+    } catch (error) { toast(error.message, 'error', 8000); }
+    finally { importZip.disabled = false; }
   };
   container.querySelectorAll('[data-kind]').forEach(button => button.onclick = async () => {
     const title = await promptDialog({ title: `New ${KINDS[button.dataset.kind].label.toLowerCase()}`, text: 'Its name (you can change it later, at the top of the page).',

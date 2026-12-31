@@ -256,9 +256,12 @@ class Library:
         index = ids.index(identity)
         return {"previous": ids[index - 1] if index else None, "next": ids[index + 1] if index + 1 < len(ids) else None}
 
+    def job_names(self) -> dict[str, str]:
+        return {row["id"]: row["name"] for row in self.query("SELECT id, name FROM jobs")}
+
     def sources(self) -> list[dict]:
         """The jobs publications can be filtered by, deleted ones under their last name."""
-        live = {row["id"]: row["name"] for row in self.query("SELECT id, name FROM jobs")}
+        live = self.job_names()
         published = self.query("SELECT job_id, job_name, MAX(created_at) AS last FROM publications WHERE job_id IS NOT NULL GROUP BY job_id")
         items = [{"id": row["job_id"], "name": live.get(row["job_id"], row["job_name"]), "deleted": row["job_id"] not in live} for row in published]
         return sorted(items, key=lambda item: (item["deleted"], item["name"].casefold()))

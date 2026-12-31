@@ -1,0 +1,52 @@
+{
+    "model": {
+        "name": "Vidu S3 Live VTuber 14B Q4",
+        "architecture": "vidu_s3_avatar_mini",
+        "parent_model_type": "vidu_s3_vtuber",
+        "description": "Upload the avatar portrait once as the required Start Image. It sets the avatar’s appearance and opening frame. Optional Reference Images guide details such as clothing, props or backgrounds. Animate the avatar with a webcam and microphone, a recorded performance or a pose map. Auto Alignment matches your face to the Start Image, even when you are off-center or only your head is visible. Start with both eyes in view. For real-time use, enable VRAM Preload or choose profile 1, 3 or 3+. Q4 saves video memory and can change motion or fine detail.",
+        "q4": true,
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_w4a4_convrot.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_nvfp4.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_w4a8.safetensors"
+        ],
+        "URLs2": [
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_dbm_slim_w4a4_convrot_mixed.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_dbm_slim_nvfp4.safetensors",
+            "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_dbm_slim_w4a8.safetensors"
+        ],
+        "group": "vidu_s3",
+        "avatar_options": {
+            "pdd": true,
+            "step_adapter": "vidu_s3_avatar_mini_steps_dbm_pdd_v5_w4a8.safetensors",
+            "pose_adapter": "vidu_s3_vtuber_lora_bf16.safetensors"
+        },
+        "system_configs4": {
+            "_id": "vtuber",
+            "_name": "Live VTuber",
+            "_default_label": "Faster",
+            "_infos": "Faster uses PDD after the opening update and the slim Q4 refiner. More precision restores the original three passes and full refiner. Both use the same pose adapter.",
+            "original": {
+                "name": "More precision",
+                "URLs2": [
+                    "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_w4a4_convrot.safetensors",
+                    "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_nvfp4.safetensors",
+                    "https://huggingface.co/DeepBeepMeep/Vidu-S3/resolve/main/vidu_s3_avatar_mini_refiner_w4a8.safetensors"
+                ],
+                "avatar_options": {
+                    "pose_adapter": "vidu_s3_vtuber_lora_bf16.safetensors"
+                }
+            }
+        }
+    },
+    "prompt": "The avatar follows the performer’s hand movements and head turns, smiling and speaking naturally. The camera stays still.",
+    "image_prompt_type": "S",
+    "audio_prompt_type": "K",
+    "force_fps": "control",
+    "video_length": 241,
+    "resolution": "1088x1920",
+    "num_inference_steps": 2,
+    "guidance_scale": 1,
+    "multi_prompts_gen_type": "FG",
+    "video_prompt_type": "PV"
+}

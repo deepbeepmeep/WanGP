@@ -209,10 +209,9 @@ def bind_handlers(service, handlers):
 
         def changed(*args, _handler=original, _name=name, **kwargs):
             with service._mutation_lock:
-                if _name == 'delete_saved_session':
-                    # An inactive session may own the gallery currently used by
-                    # a Gradio generation. Deletion can now remove that workspace.
-                    service.require_idle()
+                if _name in ('delete_saved_session', 'rename_saved_session'):
+                    identity = args[1] if len(args) > 1 else kwargs['storage_id']
+                    service.require_session_action('rename' if _name == 'rename_saved_session' else 'delete', identity)
                 result = _handler(*args, **kwargs)
             if isinstance(result, dict) and result.get('event'):
                 service.publish('chat', result['event'])

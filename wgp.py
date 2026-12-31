@@ -9,7 +9,7 @@ _restart_launch = supervise() if __name__ == "__main__" else False
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
 from tqdm import tqdm
 
-WanGP_version = "24.11"
+WanGP_version = "24.20"
 _welcome_message = f" WanGP v{WanGP_version} - Copyright (c) 2024-2026 DeepBeepMeep "
 tqdm.write(f"\033[1m\033[93m{_welcome_message:*^100}\033[0m")
 
@@ -87,7 +87,7 @@ import copy
 import numpy as np
 import importlib
 from models import model_metadata
-from shared import notifications
+from shared import media_process, notifications
 from shared.utils import notification_sound
 from shared.utils import queue_tasks
 from shared.utils.setting_names import settings_error
@@ -108,7 +108,7 @@ from shared.utils.virtual_media import get_virtual_image, get_virtual_media_entr
 from shared.utils import video_continuation
 from shared.utils.background_save import BackgroundSaver
 from shared.utils.video_codecs import nvenc_in_use, set_hardware_video_encoding
-from shared.utils.frame_scheduler import resolve_window_geometry, SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, has_slash_commands, normalize_frame_count, normalize_window_settings, set_video_length_rounding, prepare_loras_mult_windows
+from shared.utils.frame_scheduler import resolve_window_geometry, SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, frames_from_seconds, has_slash_commands, normalize_frame_count, normalize_window_settings, set_video_length_rounding, prepare_loras_mult_windows
 from shared.match_archi import match_nvidia_architecture
 from shared.attention import ATTENTION_MODE_AVAILABILITY, sparsegp_backend, sagegp_ready, sage_gp_redirect, get_attention_modes, get_supported_attention_modes, get_default_attention_mode, get_override_attention_modes, get_supported_override_attention_modes
 from shared.utils.utils import truncate_for_filesystem, sanitize_file_name, process_images_multithread, get_default_workers, resize_lanczos_frames, expand_or_shrink_mask, prepare_binary_mask_frame
@@ -137,6 +137,7 @@ from shared.utils.gallery_sources import GALLERY_SOURCES, STRIP_SOURCES, VIDEO, 
 from shared.utils.self_refiner import normalize_self_refiner_plan, ensure_refiner_list, add_refiner_rule, remove_refiner_rule
 from shared.deepy import controller as deepy_controller
 from shared.deepy import scheduler as deepy_scheduler
+from shared import steps_skipping
 from shared.deepy.hybrid import HybridService, SharedState, service_for
 from shared.utils.generation_state import generation_clock, set_generation_state
 from shared.utils.generation_estimate import mark_progress
@@ -1257,7 +1258,6 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
         if int(inputs.get("batch_size", 1) or 1) > image_batch_size_max:
             return err(f"This model supports a maximum of {image_batch_size_max} image{'s' if image_batch_size_max > 1 else ''} per generation.")
     is_edit_mode = str(inputs.get("mode", "") or "").startswith("edit_")
-    any_steps_skipping = model_def.get("tea_cache", False) or model_def.get("mag_cache", False) or model_def.get("spectrum_cache", False) or model_def.get("first_block_cache", False)
     model_type = get_base_model_type(model_type)
 
     model_filename = get_model_filename(model_type)  
@@ -1412,7 +1412,6 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
     video_length = inputs["video_length"]
     num_inference_steps= inputs["num_inference_steps"]
     skip_steps_cache_type= inputs["skip_steps_cache_type"]
-    skip_steps_multiplier = inputs["skip_steps_multiplier"]
     postprocess_audio = inputs.get("postprocess_audio", "") or ""
     image_mode = inputs["image_mode"]
     switch_threshold = inputs["switch_threshold"]
@@ -1530,21 +1529,13 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
     else:
         model_switch_phase = 1
         
-    if not any_steps_skipping: skip_steps_cache_type = ""
-    supported_cache_types = {""}
-    if model_def.get("tea_cache", False): supported_cache_types.add("tea")
-    if model_def.get("mag_cache", False): supported_cache_types.add("mag")
-    if model_def.get("spectrum_cache", False): supported_cache_types.add("spectrum")
-    if model_def.get("first_block_cache", False): supported_cache_types.add("first_block")
-    if skip_steps_cache_type not in supported_cache_types:
-        return err(f"This model does not support step-skipping type '{skip_steps_cache_type}'.")
-    if skip_steps_cache_type == "first_block" and float(skip_steps_multiplier) not in model_def["first_block_cache_thresholds"]:
-        return err(f"Unsupported First Block Cache threshold '{skip_steps_multiplier}'.")
+    if not steps_skipping.available(model_def):
+        skip_steps_cache_type = ""
+    skip_error = steps_skipping.validate(skip_steps_cache_type, model_def, inputs)
+    if skip_error:
+        return err(skip_error)
     if not model_def.get("lock_inference_steps", False) and model_type in ["ltxv_13B"] and num_inference_steps < 20:
         return err("The minimum number of steps should be 20")
-    if skip_steps_cache_type == "mag":
-        if num_inference_steps > 50:
-            return err("Mag Cache maximum number of steps is 50")
         
     if image_mode > 0:
         audio_prompt_type = ""
@@ -4195,13 +4186,14 @@ def release_coz_vram():
 def release_extension_offloadobjs():
     return offload_registry.release_all()
 
-def download_requested_postprocessing_assets(send_cmd, *, postprocess_audio="", temporal_upsampling="", spatial_upsampling="", replace_voice_method="", gen=None):
+def download_requested_postprocessing_assets(send_cmd, *, postprocess_audio="", temporal_upsampling="", spatial_upsampling="", replace_voice_method="",
+                                             gen=None, generation_model_type=None, loaded_model_context=None):
     process_files = partial(process_files_def, gen=gen)
     for method in dict.fromkeys([audio_processor_api.normalize_method(postprocess_audio), audio_processor_api.normalize_method(replace_voice_method)]):
         if method and method != "control":
             audio_processor_api.download_for_method(method, process_files, send_cmd=send_cmd)
     temporal_upsampler_api.download_for_value(temporal_upsampling, process_files, send_cmd=send_cmd)
-    upsampler_api.download_for_value(spatial_upsampling, process_files, send_cmd=send_cmd)
+    upsampler_api.download_for_value(spatial_upsampling, process_files, send_cmd=send_cmd, generation_model_type=generation_model_type, loaded_model_context=loaded_model_context)
 
 
 def download_file(url,filename, gen=None, show_filename=True):
@@ -4723,7 +4715,7 @@ def enhance_prompts_in_process(texts, instructions, max_tokens, seed):
 prompt_enhancer_in_process.register(enhance_prompts_in_process, lambda: server_config.get("enhancer_enabled", 0) > 0)
 
 @controlled_model_loading
-def load_models(model_type, override_profile = -1, output_type="video", config_id = None, runtime_model_type=None, track_as_main=True, gen=None, loading_callback=None, overrides={}, extension=None, **model_kwargs):
+def load_models(model_type, override_profile = -1, output_type="video", config_id = None, runtime_model_type=None, track_as_main=True, gen=None, loading_callback=None, overrides={}, extension=None, skip_text_encoder=False, **model_kwargs):
     global transformer_type, loaded_profile, loaded_config, loaded_compile, loaded_quantization, loaded_output_type
     compilation = compute_compile(overrides.get("compilation", ""), compile)
     transformer_qtype, text_encoder_qtype = compute_quantization(overrides, model_type)
@@ -4816,15 +4808,16 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
 
 
     model_type_handler = model_types_handlers[base_model_type] 
-    text_encoder_URLs= get_model_recursive_prop(model_type, "text_encoder_URLs", return_list=True, model_def=model_def)
+    text_encoder_filename = None
+    # An extension borrowing the loaded encoder must skip its own checkpoint lookup as well as loading.
+    text_encoder_URLs = None if skip_text_encoder else get_model_recursive_prop(model_type, "text_encoder_URLs", return_list=True, model_def=model_def)
     if text_encoder_URLs is not None:
-        text_encoder_filename = get_model_filename(model_type=model_type, quantization= text_encoder_qtype, dtype_policy = transformer_dtype_policy, URLs=text_encoder_URLs)
-    if text_encoder_filename is not None and len(text_encoder_filename):
-        text_encoder_folder = model_def.get("text_encoder_folder", None)
-        if text_encoder_filename is not None:
-            download_models(text_encoder_filename, file_model_type, 2, -1, force_path =text_encoder_folder, model_def = model_def, gen=gen)
-            text_encoder_filename =  fl.get_local_model_filename(text_encoder_filename, extra_paths=text_encoder_folder)
-            _load_models_info(f"Loading Text Encoder '{text_encoder_filename}' ...")
+        text_encoder_filename = get_model_filename(model_type=model_type, quantization=text_encoder_qtype, dtype_policy=transformer_dtype_policy, URLs=text_encoder_URLs)
+    if text_encoder_filename:
+        text_encoder_folder = model_def.get("text_encoder_folder")
+        download_models(text_encoder_filename, file_model_type, 2, -1, force_path=text_encoder_folder, model_def=model_def, gen=gen)
+        text_encoder_filename = fl.get_local_model_filename(text_encoder_filename, extra_paths=text_encoder_folder)
+        _load_models_info(f"Loading Text Encoder '{text_encoder_filename}' ...")
 
 
     check_download_cancelled(gen)
@@ -4880,6 +4873,9 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
             loras_transformer += ["transformer2"]
         for name in ("transformer", "transformer2"):
             if pipe.get(name) is not None:
+                if model_def.get("nvfp4_two_term") is True:
+                    from shared.qtypes.nvfp4 import enable_two_term
+                    enable_two_term(pipe[name])
                 kernel_policy.install_first_block_policy(pipe[name])
         if compilation == "cudagraph":
             model_graphs, handler_graphs = model_def.get("cuda_graphs", False), kwargs.get("cudaGraphs", False)  # the handler's: an LM's decoding steps
@@ -4975,7 +4971,11 @@ def generate_attention_header(model_type, compile, attention_mode, overrides="",
     else:
         header += ", Data Type <B>BF16</B>"
 
-    quant_label = quant_router.detect_quantization_label_from_filename(fl.get_local_model_filename(full_filename))
+    quant_source = fl.get_local_model_filename(full_filename)
+    if not quant_source and checkpoint_quant.shard_format(full_filename):
+        # Before download, keep the declared shard folder for the same filename handlers.
+        quant_source = fl.get_local_model_filename(full_filename, use_locator=False)
+    quant_label = quant_router.detect_quantization_label_from_filename(quant_source)
     if quant_label:
         header += f", Quantization <B>{quant_label}</B>"
     if server_config.get("enable_4k_resolutions", 0) == 1 and not (model_def.get("audio_only") or model_def.get("mesh_outputs") or model_def.get("lock_resolutions")):
@@ -6125,11 +6125,7 @@ def format_media_info(file_name, configs):
             video_skip_steps_multiplier = configs.get("skip_steps_multiplier", 0)
             video_skip_steps_cache_start_step_perc = configs.get("skip_steps_start_step_perc", 0)
             if len(video_skip_steps_cache_type) > 0:
-                video_skip_steps_cache = {"tea": "TeaCache", "mag": "MagCache", "spectrum": "Spectrum", "first_block": "First Block Cache"}.get(video_skip_steps_cache_type, video_skip_steps_cache_type)
-                if video_skip_steps_cache_type in ("tea", "mag"):
-                    video_skip_steps_cache += f" x{video_skip_steps_multiplier}"
-                elif video_skip_steps_cache_type == "first_block":
-                    video_skip_steps_cache += f" (threshold {float(video_skip_steps_multiplier):g})"
+                video_skip_steps_cache = steps_skipping.describe(video_skip_steps_cache_type, video_skip_steps_multiplier)
                 if video_skip_steps_cache_start_step_perc >0:  video_skip_steps_cache += f", Start from {video_skip_steps_cache_start_step_perc}%"
                 values += [ video_skip_steps_cache ]
                 labels += [ "Skip Steps" ]
@@ -6987,6 +6983,7 @@ def edit_media(
         postprocess_audio=postprocess_audio,
         temporal_upsampling=temporal_upsampling if mode == "edit_postprocessing" else "",
         spatial_upsampling=spatial_upsampling if mode == "edit_postprocessing" else "",
+        loaded_model_context=get_loaded_model_context() if mode == "edit_postprocessing" else None,
         replace_voice_method=voice_method,
         gen=gen,
     )
@@ -8128,6 +8125,8 @@ def generate_media(
     width, height = resolution.split("x")
     width, height = int(width) // block_size * block_size, int(height) // block_size * block_size
 
+    if not (is_image or audio_only or mesh_outputs or world_only):
+        media_process.preflight()
     from preprocessing.processors import prepare_generation_assets
     prepare_generation_assets(model_def, base_model_type, locals(), server_config, process_map_video_guide, process_map_outside_mask)
     if audio_only or (is_image and not mesh_outputs):  # 3D models use image mode and the temporal slot holds their Texturer
@@ -8137,6 +8136,7 @@ def generate_media(
         postprocess_audio=postprocess_audio if not (is_image or audio_only) else "",
         temporal_upsampling=temporal_upsampling,
         spatial_upsampling=spatial_upsampling if not audio_only else "",
+        generation_model_type=model_type,
         replace_voice_method=replace_voice_method if not (is_image or audio_only) else "",
         gen=gen,
     )
@@ -8499,17 +8499,7 @@ def generate_media(
         "multiplier" : skip_steps_multiplier,
         "start_step":  int(skip_steps_start_step_perc*num_inference_steps/100)
         })
-        model_handler.set_cache_parameters(skip_steps_cache_type, base_model_type, model_def, locals(), skip_steps_cache)
-        if skip_steps_cache_type == "mag":
-            def_mag_ratios = model_def.get("magcache_ratios", None) if model_def != None else None
-            if def_mag_ratios is not None: skip_steps_cache.def_mag_ratios = def_mag_ratios
-        elif skip_steps_cache_type == "tea":
-            def_tea_coefficients = model_def.get("teacache_coefficients", None) if model_def != None else None
-            if def_tea_coefficients is not None: skip_steps_cache.coefficients = def_tea_coefficients
-        elif skip_steps_cache_type in ("spectrum", "first_block"):
-            pass
-        else:
-            raise Exception(f"unknown cache type {skip_steps_cache_type}")
+        steps_skipping.configure(skip_steps_cache, model_handler, base_model_type, model_def, locals())
     trans.cache = skip_steps_cache
     if trans2 is not None: trans2.cache = skip_steps_cache
     face_arc_embeds = None
@@ -13132,10 +13122,28 @@ def compute_video_length_label(fps, current_video_length, video_length_locked = 
     if video_length_locked is not None:
         ret += ", locked"
     return ret
+
+def video_length_maximum(model_def, base_model_type, fps):
+    if "max_duration_seconds" in model_def:
+        return frames_from_seconds(get_max_duration(model_def["max_duration_seconds"]), fps, model_def)
+    if "frames_selection_maximum" in model_def:
+        minimum, step, _ = get_model_min_frames_and_step(base_model_type)
+        return floor_frame_count(get_max_frames(model_def["frames_selection_maximum"]), minimum, step, model_def.get("frames_offset", 1))
+    return get_max_frames(737 if test_any_sliding_window(base_model_type) else 337)
+
+
 def refresh_video_length_label(state, current_video_length, force_fps, video_guide, video_source):
-    base_model_type = get_base_model_type(get_state_model_type(state))
-    computed_fps = get_computed_fps(force_fps, base_model_type , video_guide, video_source )
-    return gr.update(label= compute_video_length_label(computed_fps, current_video_length, world=get_model_def(get_state_model_type(state)).get("world_outputs", False)))
+    model_type = get_state_model_type(state)
+    model_def = get_model_def(model_type)
+    base_model_type = get_base_model_type(model_type)
+    computed_fps = get_computed_fps(force_fps, base_model_type, video_guide, video_source)
+    updates = {}
+    if "max_duration_seconds" in model_def:
+        maximum = video_length_maximum(model_def, base_model_type, computed_fps)
+        updates["maximum"] = maximum
+        if current_video_length > maximum:
+            updates["value"] = current_video_length = maximum
+    return gr.update(label=compute_video_length_label(computed_fps, current_video_length, world=model_def.get("world_outputs", False)), **updates)
 
 def video_input_label_with_info(base_label, video_path):
     if video_path is None:
@@ -13404,10 +13412,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
             multiple_images_as_text_prompts = model_def.get("multiple_images_as_text_prompts", False)
             inference_steps_enabled = model_def.get("inference_steps", True)
             lock_inference_steps = model_def.get("lock_inference_steps", False) or (audio_only and not inference_steps_enabled)
-            any_tea_cache = model_def.get("tea_cache", False)
-            any_mag_cache = model_def.get("mag_cache", False)
-            any_spectrum_cache = model_def.get("spectrum_cache", False)
-            any_first_block_cache = model_def.get("first_block_cache", False)
+            skipping_methods = steps_skipping.available(model_def)
             recammaster = base_model_type in ["recam_1.3B"]
             vace = test_vace_module(base_model_type)
             multitalk = model_def.get("multitalk_class", False)
@@ -14037,6 +14042,7 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     label = "Output Resolution"
                 else:
                     label = "Resolution Budget"
+                label = model_def.get("resolution_label") or label
                 current_resolution_choice = ui_get("resolution") if update_form or last_resolution is None else last_resolution
                 if audio_only:
                     selected_group = resolution_utils.categorize_resolution(current_resolution_choice)
@@ -14071,9 +14077,9 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                     current_video_length = video_length_locked if video_length_locked is not None else ui_get("video_length", 81 if get_model_family(base_model_type)=="wan" else 97)
 
                     computed_fps = get_computed_fps(ui_get("force_fps"), base_model_type , ui_defaults.get("video_guide", None), ui_defaults.get("video_source", None))
-                    maximum_frames = get_max_frames(model_def.get("frames_selection_maximum", 737 if test_any_sliding_window(base_model_type) else 337))
-                    if "frames_selection_maximum" in model_def:
-                        maximum_frames = floor_frame_count(maximum_frames, min_frames, frames_step, model_def.get("frames_offset", 1))
+                    maximum_frames = video_length_maximum(model_def, base_model_type, computed_fps)
+                    if "max_duration_seconds" in model_def:
+                        current_video_length = min(current_video_length, maximum_frames)
                     video_length = gr.Slider(0 if audio_only else min_frames, maximum_frames, value=current_video_length,
                          step=frames_step, label=compute_video_length_label(computed_fps, current_video_length, video_length_locked, model_def.get("world_outputs", False)) , scale=5, visible = True, interactive= video_length_locked is None, show_reset_button= False)
 
@@ -14218,20 +14224,16 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         )
                         loras_multipliers = gr.Textbox(label="LoRA Multipliers", value=launch_multis_str, elem_id=f"wangp-{tab_id}-lora-multipliers")
                         loras_multipliers_help = gr.update(value=field_help.render_marker(f"wangp-{tab_id}-lora-multipliers", "loras_multipliers")) if update_form else field_help.bind(loras_multipliers, "loras_multipliers")
-                with gr.Tab("Steps Skipping", visible=any_tea_cache or any_mag_cache or any_spectrum_cache or any_first_block_cache) as speed_tab:
+                with gr.Tab("Steps Skipping", visible=bool(skipping_methods)) as speed_tab:
                     with gr.Column():
                         gr.Markdown("<B>Step-skipping accelerators avoid selected full transformer evaluations. More skipped evaluations may reduce output quality.</B>")
                         gr.Markdown("<B>Keep an initial warmup so the accelerator can establish a stable history.</B>")
-                        steps_skipping_choices = [("None", "")]
-                        if any_tea_cache: steps_skipping_choices += [("Tea Cache", "tea")]
-                        if any_mag_cache: steps_skipping_choices += [("Mag Cache", "mag")]
-                        if any_spectrum_cache: steps_skipping_choices += [("Spectrum Feature Forecasting", "spectrum")]
-                        if any_first_block_cache: steps_skipping_choices += [("First Block Cache", "first_block")]
+                        steps_skipping_choices = [("None", "")] + [(m.label, m.key) for m in skipping_methods.values()]
                         skip_steps_cache_type_value = ui_get("skip_steps_cache_type")
                         skip_steps_cache_type_value = get_custom_setting_dropdown_value(skip_steps_cache_type_value, steps_skipping_choices)
                         skip_steps_cache_type = gr.Dropdown(
                             choices= steps_skipping_choices,
-                            value="" if not (any_tea_cache or any_mag_cache or any_spectrum_cache or any_first_block_cache) else skip_steps_cache_type_value,
+                            value=skip_steps_cache_type_value if skipping_methods else "",
                             visible=True,
                             label="Skip Steps Cache Type"
                         )
@@ -14247,11 +14249,11 @@ def generate_media_tab(update_form = False, state_dict = None, ui_defaults = Non
                         skip_steps_multiplier = gr.Dropdown(
                             choices=skip_steps_multiplier_choices,
                             value=skip_steps_multiplier_value,
-                            visible=skip_steps_cache_type_value in ("tea", "mag", "first_block"),
+                            visible=steps_skipping.uses_multiplier(skip_steps_cache_type_value),
                             label=model_def.get("skip_steps_multiplier_label", "Skip Steps Cache Global Acceleration")
                         )
                         if not update_form:
-                            skip_steps_cache_type.input(fn=lambda cache_type: gr.update(visible=cache_type in ("tea", "mag", "first_block")), inputs=[skip_steps_cache_type], outputs=[skip_steps_multiplier])
+                            skip_steps_cache_type.input(fn=lambda cache_type: gr.update(visible=steps_skipping.uses_multiplier(cache_type)), inputs=[skip_steps_cache_type], outputs=[skip_steps_multiplier])
                         skip_steps_start_step_perc = gr.Slider(0, 100, value=ui_get("skip_steps_start_step_perc"), step=1, label="Skip Steps starting moment in % of generation", show_reset_button= False) 
 
                 with gr.Tab("Post Processing", visible = not audio_only and not (model_def.get("mesh_outputs", False) and model_def.get("mesh_postprocessing", True) is False)) as post_processing_tab:  # 3D assets: 3D Refiner and Texturer

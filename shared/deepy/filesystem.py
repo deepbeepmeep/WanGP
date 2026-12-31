@@ -18,6 +18,7 @@ from typing import Any
 import ffmpeg
 from PIL import Image
 
+from shared import media_process
 from shared.deepy.image_channels import image_color_details, upright_size
 from shared.deepy.media_registry import detect_media_type
 from shared.utils.utils import get_video_info
@@ -378,7 +379,7 @@ def _stream_summary(stream: dict[str, Any]) -> dict[str, Any]:
 
 
 def _probe_media(path: Path, media_type: str) -> dict[str, Any]:
-    probe = ffmpeg.probe(str(path), cmd=resolve_media_binary("ffprobe") or "ffprobe")
+    probe = media_process.probe(str(path), cmd=resolve_media_binary("ffprobe") or "ffprobe")
     streams = probe.get("streams", [])
     format_info = probe.get("format", {})
     audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]

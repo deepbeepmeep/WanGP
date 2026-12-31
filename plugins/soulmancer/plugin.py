@@ -12,7 +12,7 @@ from pathlib import Path
 import gradio as gr
 
 from shared.utils.gallery_sources import APP_EXTENSIONS
-from shared.utils.plugins import WAN2GPPlugin
+from shared.utils.plugins import WAN2GPPlugin, WorkspaceSession
 
 KINDS = {**dict.fromkeys((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"), "image"), **dict.fromkeys((".mp4", ".webm", ".mov", ".mkv"), "video"),
          **dict.fromkeys((".wav", ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".aac"), "audio"), **dict.fromkeys(APP_EXTENSIONS, "app")}
@@ -76,9 +76,9 @@ class SoulmancerPlugin(WAN2GPPlugin):
 
     def setup_ui(self):
         self.register_workspace_provider(self.owns_avatar_workspace, self.prepare_workspace_delete, group="avatar", label="Avatar",
-                                         icon="👤", legacy_title=self.legacy_avatar_title)
+                                         icon="👤", legacy_title=self.legacy_avatar_title, history_sessions=self.history_sessions)
         self.register_workspace_provider(self.owns_studio_workspace, self.prepare_workspace_delete, group="studio", label="Studio",
-                                         icon=self.deepy_workspace_icon, legacy_title=self.legacy_studio_title)
+                                         icon=self.deepy_workspace_icon, legacy_title=self.legacy_studio_title, history_sessions=self.history_sessions)
         for name in ("server_config", "args", "get_model_def", "get_model_handler", "get_model_filename", "download_models", "load_models", "hold_main_profile",
                      "memory_profile_choices", "WanGP_version"):
             self.request_global(name)
@@ -125,6 +125,19 @@ class SoulmancerPlugin(WAN2GPPlugin):
         identity = folder.name.removeprefix("theater-")
         if re.fullmatch(r"(?:Soulmancer|Avatar) · (?:Studio|Theater) · " + re.escape(identity), name):
             return identity
+
+    def history_sessions(self, folders):
+        from .activity import writing_steps
+        store = self.service.store
+        for folder, identity in store.conversations_by_workspace(folders):
+            root = store.conversation_dir(identity).absolute()
+            directory = store.deepy_dir(identity).absolute()
+            location = "#/conversation/" + identity
+            if (directory / "session.json").is_file():
+                yield WorkspaceSession(folder, directory, location,
+                                       title=store.history_title(identity)[:120], documents=root / "documents")
+            for step in writing_steps(root):
+                yield WorkspaceSession(folder, root / "writing" / step, location, documents=root / "documents")
 
     def prepare_workspace_delete(self, folder):
         service = self.service

@@ -26,12 +26,15 @@ The residual stream holds the clip; queries, keys and values exist for two block
 forward (MMGP loads a streamed layer there): at the step of block b, the windows ending in block b are attended, and the blocks whose
 rows are then final get their output projection and FFN. The rows of the last layer are projected to pixels as they become final, one
 latent frame at a time."""
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from shared.attention import indexed_window_plans, pay_attention
 from shared.kernels import ops as kernels, vae_ops
+from mmgp import cuda_graphs
 
 from ..interrupt import GenerationInterrupted
 from .video_autoencoder import _FUSED_DTYPES, MiniMaxH3VideoRotaryPosEmbed, MiniMaxH3VideoTransformerBlock
@@ -111,20 +114,48 @@ class _Parity:
         return self.tables[local]
 
 
+@dataclass
+class _LayerPlan:
+    """Only tensor inputs and geometry cross a layer's graph boundary. Each distinct table or window layout occurs once."""
+
+    HW: int
+    S: int
+    starts: tuple
+    shifted: bool
+    indexed: bool
+    steps: tuple
+    windows: tuple
+    tables: dict
+    last: bool
+
+    @classmethod
+    def prepare(cls, state, parity, last):
+        windows, steps, tables = {}, [], {}
+        for b, lo, hi, plan in parity.steps:
+            i = windows.setdefault(id(plan), (len(windows), plan))[0]
+            steps.append((b, lo, hi, i))
+            if b is not None:
+                tables[state.starts[b+1] - state.starts[b]] = parity.rope(b)
+        return cls(state.HW, state.S, tuple(state.starts), parity.shifted, parity.indexed, tuple(steps),
+                   tuple(plan for _, plan in windows.values()), tables, last)
+
+
 class _State:
     """What the layers of one decode share: the residual rows (the tokens, then the global tokens of each block), the ring of q / k / v
     (a block and the two latents of the previous one that shifted windows reach), the attention outputs of one step, the windows."""
 
-    def __init__(self, decoder, z, emit):
+    def __init__(self, decoder, z, emit, *, graph=False):
         _, _, self.T, self.H, self.W = z.shape
         self.decoder, self.device, self.dtype, self.emit = decoder, z.device, z.dtype, emit
         self.S, self.nb, self.HW = decoder.num_register_tokens + 1, -(-self.T // BLOCK), self.H * self.W
         self.starts = [min(b * BLOCK, self.T) * self.HW for b in range(self.nb + 1)]
         self.N = self.starts[-1]
         self.parities = [_Parity(decoder, self, odd) for odd in (False, True)]
-        self.qkv = torch.empty((TIME_SHIFT + BLOCK) * self.HW + 2 * self.S, decoder.heads, 3, decoder.head_dim, dtype=self.dtype, device=self.device)
+        rows = (TIME_SHIFT + BLOCK) * self.HW + 2 * self.S
+        # A graph owns the ring and attention scratch. Plan its windows from the shape alone.
+        ring = z.new_empty((1 if graph else rows, decoder.heads, 3, decoder.head_dim)).expand(rows, -1, -1, -1)
         layouts = {id(groups): groups for parity in self.parities for _, _, _, groups in parity.steps}
-        plans = indexed_window_plans(self.qkv, list(layouts.values()), self.S, min(self.T, BLOCK) * self.HW + self.S, WINDOW_BYTES)
+        plans = indexed_window_plans(ring, list(layouts.values()), self.S, min(self.T, BLOCK) * self.HW + self.S, WINDOW_BYTES, deferred=graph)
         if plans is None:
             prepared = {key: [tuple(index.to(self.device) for index in group) for group in groups] for key, groups in layouts.items()}
         else:
@@ -132,50 +163,80 @@ class _State:
         for parity in self.parities:
             parity.indexed = plans is not None
             parity.steps = [(block, lo, hi, prepared[id(groups)]) for block, lo, hi, groups in parity.steps]
-        self.attention = torch.empty(BLOCK * self.HW, decoder.dim, dtype=self.dtype, device=self.device)
-        self.global_attention = torch.empty(self.nb * self.S, decoder.dim, dtype=self.dtype, device=self.device)
-        self.x = torch.empty(self.N + self.nb * self.S, decoder.dim, dtype=self.dtype, device=self.device)
+        shape = (self.N + self.nb * self.S, decoder.dim)
+        if graph:
+            self.x = cuda_graphs.free_buffer(decoder, shape, self.dtype, self.device)
+            if self.x is None:
+                self.x = z.new_empty(shape)
+        else:
+            self.qkv = ring
+            self.attention = z.new_empty((BLOCK * self.HW, decoder.dim))
+            self.global_attention = z.new_empty((self.nb * self.S, decoder.dim))
+            self.x = z.new_empty(shape)
 
 
 class MiniMaxH3SolBlock(MiniMaxH3VideoTransformerBlock):
     """An H3 decoder block (same weights, same fused projections and FFN kernels) whose forward runs its layer over the whole clip."""
 
+    def cuda_graph_replay_key(self, state, layer):
+        if not isinstance(layer, _LayerPlan):
+            return None
+        attn = self.attn
+        return (attn.heads, attn.dim_head, attn.use_bias, self.norm1.eps, self.norm2.eps,
+                attn.norm_q.eps, attn.norm_k.eps, self.ff.w1.out_features, layer.shifted, layer.last)
+
     def forward(self, state, layer):
-        decoder, x, S, HW, starts = state.decoder, state.x, state.S, state.HW, state.starts
-        parity, last = state.parities[layer % 2], layer == len(decoder.transformer_blocks) - 1
+        if isinstance(layer, _LayerPlan):
+            x, S, HW = state, layer.S, layer.HW
+            ring = x.new_empty(((TIME_SHIFT + BLOCK) * HW + 2 * S, self.attn.heads, 3, self.attn.dim_head))
+            attention = x.new_empty((BLOCK * HW, x.shape[-1]))
+            global_attention = None if layer.last else x.new_empty((x.shape[0] - layer.starts[-1], x.shape[-1]))
+            plans = layer.windows[0].bind_all(layer.windows) if layer.indexed else layer.windows
+            steps = ((b, lo, hi, plans[i]) for b, lo, hi, i in layer.steps)
+            self._layer(x, layer, steps, ring, attention, global_attention, layer.last)
+            return x
+        parity = state.parities[layer % 2]
+        self._layer(state.x, parity, parity.steps, state.qkv, state.attention, state.global_attention,
+                    layer == len(state.decoder.transformer_blocks) - 1, state)
+
+    def _layer(self, x, parity, steps, ring, attention, global_attention, last, state=None):
+        geometry = parity if state is None else state
+        S, HW, starts = geometry.S, geometry.HW, geometry.starts
+        N = starts[-1]
         fused = self._fused(x[:1])
-        query, key, value = state.qkv.unbind(2)
-        heads, head_dim, dim, base = decoder.heads, decoder.head_dim, decoder.dim, TIME_SHIFT * HW + S
-        for block, lo, hi, windows in parity.steps:
-            if getattr(decoder, "_interrupt", False):
+        query, key, value = ring.unbind(2)
+        heads, head_dim, dim, base = self.attn.heads, self.attn.dim_head, x.shape[-1], TIME_SHIFT * HW + S
+        for block, lo, hi, windows in steps:
+            if state is not None and getattr(state.decoder, "_interrupt", False):
                 raise GenerationInterrupted
             if block is not None:
                 count = starts[block + 1] - starts[block]
                 if parity.shifted and block > 0:  # the windows of this step reach into the previous block's last two latents and its global tokens
-                    state.qkv[:base].copy_(state.qkv[base + (BLOCK - TIME_SHIFT) * HW:base + BLOCK * HW + S])
-                self._project_qkv(x[starts[block]:starts[block + 1]], state.qkv[base:base + count], parity.rope(block), fused)
-                self._project_qkv(x[state.N + block * S:state.N + (block + 1) * S], state.qkv[base + count:base + count + S], None, fused)
-            global_out = state.global_attention[block * S:(block + 1) * S] if block is not None and not last else None
+                    ring[:base].copy_(ring[base + (BLOCK - TIME_SHIFT) * HW:base + BLOCK * HW + S])
+                rope = parity.tables[count] if state is None else parity.rope(block)
+                self._project_qkv(x[starts[block]:starts[block + 1]], ring[base:base + count], rope, fused)
+                self._project_qkv(x[N + block * S:N + (block + 1) * S], ring[base + count:base + count + S], None, fused)
+            global_out = global_attention[block * S:(block + 1) * S] if block is not None and not last else None
             if parity.indexed:
-                windows(query, key, value, state.attention, base, count + S if global_out is not None else 0, global_out)
+                windows(query, key, value, attention, base, count + S if global_out is not None else 0, global_out)
             else:
                 for queries, keys, outputs in windows:
                     n, length = queries.shape
                     qkv_list = [query.index_select(0, queries.view(-1)).view(n, length, heads, head_dim),
                                 *(tensor.index_select(0, keys.view(-1)).view(n, -1, heads, head_dim) for tensor in (key, value))]
-                    state.attention.index_copy_(0, outputs.view(-1), pay_attention(qkv_list, recycle_q=True).reshape(n * length, dim))
+                    attention.index_copy_(0, outputs.view(-1), pay_attention(qkv_list, recycle_q=True).reshape(n * length, dim))
                 if global_out is not None:
                     rows = slice(base, base + count + S)
                     qkv_list = [query[base + count:base + count + S][None], key[rows][None], value[rows][None]]
                     global_out.copy_(pay_attention(qkv_list, force_attention="sdpa").reshape(S, dim))
             rows = slice(lo * HW, hi * HW)  # final for this layer: their windows are attended
-            self._post_attention(state.attention[:(hi - lo) * HW], x[rows], fused)
-            if last:
-                decoder._emit(x[rows], lo, hi, state)
-            if block is not None and decoder.progress is not None:
-                decoder.progress.advance()
+            self._post_attention(attention[:(hi - lo) * HW], x[rows], fused)
+            if last and state is not None:
+                state.decoder._emit(x[rows], lo, hi, state)
+            if state is not None and block is not None and state.decoder.progress is not None:
+                state.decoder.progress.advance()
         if not last:
-            self._post_attention(state.global_attention, x[state.N:], fused)
+            self._post_attention(global_attention, x[N:], fused)
 
     def _fused(self, x):
         """The INT8 kernels with their input norm and residual epilogue, as H3's decoder blocks use them."""
@@ -209,7 +270,9 @@ class MiniMaxH3SolBlock(MiniMaxH3VideoTransformerBlock):
             rows, out = slice(start, start + CHUNK_ROWS), x[start:start + CHUNK_ROWS]
             if fused:
                 kernels.linear(self.attn.to_out, [attention[rows]], residual=out, residual_scale=self.scale1, out=out)
-                self.ff([out], pre_norm=self.norm2, residual_scale=self.scale2)
+                # Preserve the Sol decoder's projection row groups on replay. The full VAE's
+                # larger graph chunks change the INT8 quantization and hence the RGB output.
+                self.ff([out], pre_norm=self.norm2, residual_scale=self.scale2, graph_chunks=False)
                 continue
             out.addcmul_(self.attn.to_out(attention[rows]), self.scale1)
             kernels.mlp([_norm(self.norm2, out)], self.ff.w1, self.ff.w2, "swiglu", residual=out, gate=self.scale2)

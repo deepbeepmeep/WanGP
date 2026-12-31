@@ -8,7 +8,7 @@ from ...utils import rms_norm
 from shared import attention_kit
 from shared.attention import pay_attention
 from .rope import LTXRopeType, RopeCache, apply_rotary_emb_inplace, apply_rope_cache_heads_inplace, apply_rope_cache_rows_inplace
-from shared.kernels.ops import mean_square_scale_, project_many
+from shared.kernels.ops import compact_rope_loop_supported, mean_square_scale_, project_many
 
 memory_efficient_attention = None
 flash_attn_interface = None
@@ -217,6 +217,14 @@ class Attention(torch.nn.Module):
                 return "flash", 3
         return None, None
 
+    def supports_head_loop(self, x, pe):
+        # A partial group needs its absolute normalization channels and rotary
+        # frequencies on every turn, even though its QKV weights are staged.
+        return (self._resolve_attention_override()[0] is None and x.shape[0] == 1
+                and isinstance(pe, RopeCache) and pe.rope_type == LTXRopeType.SPLIT
+                and pe.num_attention_heads == self.heads and pe.token_count == x.shape[1]
+                and compact_rope_loop_supported(x, pe))
+
     def _head_mean_squares(self, project):
         # LTX uses vector_norm followed by square, including that rounding point. Compute each full-width statistic once;
         # retain only per-token FP32 scalars while projecting/attending groups of heads.
@@ -236,7 +244,9 @@ class Attention(torch.nn.Module):
                 if group.mean_squares is None:
                     norm(rows)
                 else:
-                    mean_square_scale_(rows, group.mean_squares[which], norm.eps, norm.weight[heads.start * self.dim_head:heads.stop * self.dim_head])
+                    weight = (heads.weight(norm.weight, self.dim_head) if isinstance(heads, attention_kit.LoopHeads)
+                              else norm.weight[heads.start * self.dim_head:heads.stop * self.dim_head])
+                    mean_square_scale_(rows, group.mean_squares[which], norm.eps, weight, match_rms_norm=True)
                 if freqs is not None:
                     if group.rows is not None:  # all heads of a range of tokens (norm_rows)
                         apply_rope_cache_rows_inplace(rows, freqs, group.rows)
@@ -268,6 +278,7 @@ class Attention(torch.nn.Module):
                 return rows
             return run
         gated_source = x_list[0] = offload.RowSource(source.shape, source.dtype, source.device, gated, gated_at)
+        gated_source.ungated = source  # after the full pass computing the Q/K statistics
         if source.fill_prepared is not None:  # its quantized form in one pass (extreme low VRAM), the gates read from the rows it makes too
             def gated_prepared(start: int, stop: int, form, want_rows: bool):
                 rows, q, scales = source.fill_prepared(start, stop, form, True)
@@ -312,11 +323,17 @@ class Attention(torch.nn.Module):
             if context_list is None:  # with a residual: the output added by spans of rows after its projection, as the block's own addition
                 if added is not None:
                     options.update(residual=added[0], gate=added[1], segments=added[2], add_after=True)
-                out = attention_kit.qkv_attention(x_list, self.to_q, self.to_k, self.to_v, self.heads, self.dim_head, callback, **options)
+                out = attention_kit.qkv_attention(x_list, self.to_q, self.to_k, self.to_v, self.heads, self.dim_head, callback,
+                                                  loop_heads=split_heads, sage3_layout=("video", 0), **options)
                 return None if added is not None else out
             if added is not None:  # the projected output added into the residual: no output of all tokens beside it
                 options.update(residual=added[0], gate=added[1], segments=added[2])
-            out = attention_kit.cross_qkv_attention(x_list, context_list, self.to_q, self.to_k, self.to_v, self.heads, self.dim_head, callback, **options)
+            # Audio queries over a long video. Both rotary tables need absolute head offsets.
+            loop_heads = (mask is None and torch.is_tensor(x_list[0]) and k_pe is not None
+                          and context_list[0].shape[1] > x_list[0].shape[1] and self.supports_head_loop(x_list[0], pe)
+                          and k_pe.token_count == context_list[0].shape[1] and compact_rope_loop_supported(x_list[0], k_pe))
+            out = attention_kit.cross_qkv_attention(x_list, context_list, self.to_q, self.to_k, self.to_v, self.heads, self.dim_head, callback,
+                                                    loop_heads=loop_heads, **options)
             return None if added is not None else out
         x = x_list[0]
         if isinstance(x, offload.RowSource):
@@ -403,6 +420,7 @@ class Attention(torch.nn.Module):
             qkv_list,
             attention_mask=mask,
             force_attention=force_attention,
+            sage3_layout=None if cross_attn else ("video", 0),
             version=attention_version,
             recycle_q= True,
         )

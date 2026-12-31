@@ -1,0 +1,141 @@
+MAGI Model Community License Agreement v1.0
+
+Release Date: December 29, 2026
+
+This MAGI Model Community License Agreement (this “Agreement”) applies to the MAGI model materials made available to the public by SANDAI PTE. LIMITED and its affiliates (using the brand name Sand AI, referred to herein as “we,” “us” or “our”). Please pay particular attention to Sections III through V concerning restrictions on Commercial Use, distribution and model training. By clicking to accept this Agreement, or by downloading, copying, distributing, modifying or otherwise using any Materials under this Agreement, you agree to and are bound by all of its terms and conditions. If you accept this Agreement or use the Materials on behalf of a legal entity or other organization, you represent that you have the authority to accept this Agreement on its behalf. In such circumstances, “you” means that organization and its Affiliates.
+
+I. Definitions
+
+1. “Materials” means, collectively, the MAGI-2 base model weights, accompanying inference source code, documentation, technical reports and other content expressly designated as subject to this Agreement, in each case as made publicly available by us under this Agreement, including any part thereof and any updated versions that we expressly designate as subject to this Agreement.
+
+2. “Derivative Models” means models created by modifying the Materials or by using the parameters, weights or source code of the Materials as a basis for continued training, fine-tuning, distillation, merging, pruning, quantization, format conversion or other similar processes, as well as components such as delta weights and low-rank adapters (LoRA) trained for MAGI-2 or any of the foregoing models. Such components shall be deemed Derivative Models under this Agreement even if made available separately from the base model. For the avoidance of doubt, models trained solely on Output do not constitute Derivative Models; training or improving any other artificial intelligence model in this manner is subject to the prohibition in Section V.2.
+
+3. “Licensed Materials” means the Materials and Derivative Models collectively.
+
+4. “Output” means any content or result generated or obtained through inference using the Licensed Materials, including text, images, audio, video and associated metadata. If Output is edited, combined, adapted or converted into another format, the content originally generated using the Licensed Materials shall remain Output.
+
+5. “Affiliate” means any entity that directly or indirectly controls, is controlled by, or is under common direct or indirect control with a party.
+
+6. “Commercial Use” means any use of the Licensed Materials or Output in the course of business activities or for the purpose of obtaining direct or indirect economic benefit, including, without limitation: (1) use in products or services sold, licensed, leased or otherwise provided by you or your Affiliates in the course of business, including related research and development, validation, bidding, fundraising, advertising and other commercial content production, promotion, customer trials, delivery and operation, or use to reduce operating costs; (2) monetization through fees, advertising, traffic referrals, commissions, tips, bundled sales, membership benefits or other means; (3) provision of Hosted Services to third parties, or provision of commercial deployment, operation or maintenance services to third parties; (4) testing, evaluation, demonstrations or promotion for any of the foregoing purposes; and (5) any use by a for-profit organization, including internal technology selection, research and development, training and evaluation, as well as use by others on behalf of, as commissioned by, or to meet the specific business needs of such an organization. All of the foregoing constitute Commercial Use regardless of whether fees are actually charged, revenue is received or a profit is realized. The following activities do not constitute Commercial Use, provided that they do not fall within any of the foregoing circumstances: personal learning, personal non-commercial creative activities, non-profit teaching, academic research, non-profit open-source research projects and internal evaluations that are independently conducted by non-profit organizations and that generate no revenue.
+
+7. “Hosted Services” means any form of service that enables a third party to access all or part of the functionality of the Licensed Materials through a website, application, API, SDK, plug-in, workflow or other remote means, including the provision solely of generation capabilities or inference interfaces, and the incorporation of the Licensed Materials into products or services that you offer to others. Such services constitute Hosted Services regardless of whether fees are charged or model weights are delivered.
+
+II. Grant of Rights
+
+1. Subject to your continued compliance with this Agreement (including Annex 1, the Acceptable Use Policy), we grant you a limited, non-exclusive, revocable, non-transferable, non-sublicensable, worldwide and royalty-free license to download, run, use, reproduce, modify, publicly display, demonstrate and distribute the Licensed Materials and create Derivative Models, and to generate, display and share Output, in each case for non-commercial purposes. Commercial Use is subject to Section III, and distribution and model training are subject to Sections IV and V, respectively. The rights granted under this Section are contractual rights and are not contingent on the Materials qualifying for copyright protection in any jurisdiction.
+
+2. This Agreement does not grant you any right to use “MAGI,” “Sand AI” or any of our other names, trademarks, trade names, logos, domain names or account names, except to the extent reasonably necessary to fulfill attribution or identification obligations under this Agreement or to accurately identify the source of the model. Any such use is limited to those purposes, does not constitute a trademark license, and shall not be construed as official approval, collaboration or endorsement. Any goodwill arising from your use of such identifiers shall accrue to us.
+
+3. We reserve all rights not expressly granted to you under this Agreement. No license is granted by implication.
+
+4. Any third-party open-source components included in the Materials are subject to their respective open-source licenses. This Agreement does not alter the rights or obligations under those licenses. The license granted under this Agreement with respect to the Materials applies only to model weights, code, documentation and other materials in which we hold rights.
+
+III. Commercial Use
+
+1. Before engaging in any Commercial Use of the Licensed Materials (including Derivative Models) or Output, you must enter into a separate written commercial license agreement with us and obtain express authorization. This restriction applies without any threshold based on revenue, number of users, number of calls or scale of use. You must not commission, permit or assist others to engage in unauthorized Commercial Use. To request a commercial license, please contact us at opensource@sand.ai. We may determine, at our sole discretion, whether to grant a commercial license, whether to charge license fees or royalties or require revenue sharing, and whether to require separate, express authorization for each activity, such as fine-tuning, distributing Licensed Materials, providing Hosted Services or sublicensing. An application, negotiations, unilateral payment or the absence of a response does not constitute authorization.
+
+2. You may engage in Commercial Use only within the scope expressly specified in the commercial license agreement as to the authorized entities, products or services, purposes, term, territory and scale. Any use outside the scope of authorization shall be deemed unauthorized. You are responsible for determining the legality of downloading, using, modifying or distributing the Licensed Materials and using Output in the relevant countries or regions, and for complying with all applicable laws and regulations relating to your activities.
+
+3. Upon expiration or termination of a commercial license, unless otherwise expressly agreed in writing in the commercial license agreement, you shall immediately cease all Commercial Use undertaken under that license, including ceasing to run the Licensed Materials in the relevant products or services and ceasing to provide the Licensed Materials or their functionality to third parties.
+
+4. If you engage in Commercial Use under a commercial license, you shall maintain such records as are necessary to demonstrate the scope of authorization and the actual use. If we have reasonable grounds to suspect unauthorized Commercial Use, we may provide our reasons in writing and require you, within a reasonable period, to provide explanations and evidence directly relevant to verifying the matter.
+
+5. Any unauthorized Commercial Use of the Licensed Materials or Output constitutes a material breach of this Agreement. We may terminate the license pursuant to Section VIII and seek damages in accordance with applicable law.
+
+IV. Distribution and Redistribution
+
+1. Subject to compliance with this Agreement, you may reproduce and distribute the Licensed Materials free of charge for non-commercial purposes through public repositories, mirrors or other means, including original weights, Derivative Models, delta weights, adapter components and code. When distributing the Licensed Materials, you shall: (1) retain a copy of this Agreement and the copyright notice (Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved.) in the distributed copies; (2) prominently indicate any modified files in the files themselves or accompanying documentation; (3) state, in the name or description of each Derivative Model you distribute, that it is a modification based on the MAGI model; and (4) include a NOTICE file containing the following: “The MAGI model is released under the MAGI Model Community License Agreement. Copyright © 2026 SANDAI PTE. LIMITED. To the maximum extent permitted by law, the licensor shall not be liable for any claims, damages or other liability arising out of the use of this model, whether in contract, tort or otherwise.”
+
+2. Before providing any Licensed Materials or related products or services (including Hosted Services) to a third party, you shall ensure that the recipient is subject, with respect to its use, to terms no less restrictive than those of this Agreement, including the use restrictions, Annex 1 (Acceptable Use Policy), the Commercial Use provisions in Section III and Section V.2, and shall expressly inform the recipient that such restrictions apply. You shall bear corresponding responsibility if the recipient breaches those terms. If you distribute the Licensed Materials free of charge through a public repository or mirror, you shall be deemed to have fulfilled the foregoing obligations under this paragraph if you include the relevant documents in accordance with Section IV.1 and prominently notify users of the foregoing restrictions on the download page or repository homepage, providing the full text of this Agreement or a link to it.
+
+3. Except as expressly permitted under this Agreement, you shall not impose terms inconsistent with this Agreement on the Licensed Materials, Derivative Models or their distribution, relax the restrictions on Commercial Use or model training, restrict the rights of recipients under this Agreement, or circumvent this Agreement through product integration, SDK wrapping, terms of service, technical measures or other means. The terms you impose on recipients shall include disclaimers and limitations of liability no less protective than those in this Agreement. If you know or should know that a particular recipient is engaging in unauthorized Commercial Use, you shall not continue to provide Licensed Materials or technical support for such use.
+
+4. Where end users use the Licensed Materials through hardware, software or services (rather than downloading the model directly) and do not obtain a copy of the Licensed Materials, the provider of the end product need not comply with the requirements to provide accompanying documents under Section IV.1, but shall remain subject to the other provisions of this Agreement, including Section III, Section V.2, Section VI and Annex 1. The delivery of a device with a copy of the Licensed Materials pre-installed shall still constitute distribution; merely sharing Output does not constitute distribution of the Licensed Materials.
+
+V. Derivative Models and Output
+
+1. Any additions independently created by you in the Derivative Models you create belong to you in accordance with applicable law. Our rights in the Materials are not affected by your modification or training activities. The use and distribution of Derivative Models remain subject to this Agreement, including Sections III and IV.
+
+2. Unless you have obtained our prior, specific written authorization, you shall not use, or commission or assist others to use, the Licensed Materials, Derivative Models or their Output (including intermediate results, features, embeddings, logs and synthetic data) to improve or develop any other artificial intelligence model through training, fine-tuning, distillation, alignment, model extraction or any other means, nor shall you, for any such purpose, make bulk calls to the Licensed Materials or create or provide training datasets. The foregoing restrictions do not apply to the creation or improvement, for non-commercial purposes, of Derivative Models as defined in Section I.2 based on the weights or parameters of MAGI-2 or its Derivative Models.
+
+3. Except as otherwise provided in this Agreement, we claim no ownership or other intellectual property rights in Output generated by you using the Licensed Materials. Ownership of rights in Output is determined by applicable law, and your use of Output remains subject to this Agreement, including Section III and Section V.2. We make no representations or warranties as to whether Output is eligible for legal protection, the ownership of rights in Output, or whether Output infringes third-party rights. You shall not represent that any Output was created, approved or endorsed by us, and shall bear independent responsibility for the legality and compliance of the generation, use and distribution of Output.
+
+4. Any Commercial Use of the Licensed Materials or Derivative Models remains subject to Section III, and you shall comply with the requirements of Sections III.2 and VI.2.
+
+VI. Use Restrictions
+
+1. You shall not use any Licensed Materials or Output in violation of Annex 1 (Acceptable Use Policy), and when providing Hosted Services, you shall take reasonable measures to ensure that your users likewise comply with that Policy.
+
+2. Any person or entity that deploys the Licensed Materials in a product or service shall independently bear full responsibility for the legality and compliance of that deployment. We have no control over your deployment or any downstream deployment. Before offering and throughout the operation of the relevant services, you shall implement and maintain technical and organizational measures commensurate with the associated risks to prevent the generation or dissemination of content that violates this Agreement or infringes third-party rights. If you provide content generation services to others, you shall comply with applicable legal requirements for labeling generated content, provide a complaint channel and promptly address non-compliant content.
+
+3. You are responsible for ensuring that your use of the Licensed Materials complies with the laws and regulations of applicable jurisdictions, including export control, import and export administration, and economic sanctions laws and regulations. You shall not provide, export or transfer the Licensed Materials to any sanctioned country, region, entity or individual, or use them for any restricted end use.
+
+4. You shall not misrepresent your relationship with us in any way, including by claiming that Licensed Materials modified by you are official versions, the product of official collaboration or certified by us.
+
+5. If you initiate litigation or any other legal proceeding against us or our Affiliates alleging that the Materials we release themselves infringe your intellectual property rights, all licenses granted to you under this Agreement shall terminate as of the date on which such litigation or proceeding is initiated.
+
+6. Any breach of this Section shall result in the immediate termination of the license under this Agreement without further notice.
+
+VII. Disclaimer of Warranties and Limitation of Liability
+
+1. The Licensed Materials are provided on an “AS IS” basis without warranties of any kind, express or implied, including, without limitation, warranties of merchantability, fitness for a particular purpose, freedom from viruses and non-infringement. You are responsible for assessing whether the Licensed Materials and Output are suitable for your purposes and assume the risks associated with their use. We are under no obligation to provide support, updates or training for the Licensed Materials or to develop subsequent versions.
+
+2. To the maximum extent permitted by law, neither we nor our Affiliates shall be liable for any damages arising out of or in connection with this Agreement or the Licensed Materials, whether based on breach of contract, tort, negligence, product liability or any other legal basis, including direct, indirect, incidental, special, consequential or punitive damages, or loss of profits, revenue, data or goodwill, even if we have been advised of the possibility of such damages.
+
+3. You shall bear sole responsibility for and handle any third-party claims, complaints, administrative penalties or other losses arising out of your use of the Licensed Materials or Output. You shall compensate us for any losses we incur as a result. If you breach this Agreement, we may require you to cease the breach and compensate us for losses and reasonable enforcement costs, and may seek injunctive relief in accordance with applicable law. Payment of damages does not constitute ratification of any prior Commercial Use or reinstate any terminated license.
+
+VIII. Term and Termination
+
+1. This Agreement takes effect when you click to accept it or first download, copy, distribute, modify or otherwise use any Materials under this Agreement.
+
+2. If you breach this Agreement, we may immediately terminate the license granted under this Agreement without prior notice. Upon receiving notice, you shall immediately cease using the Licensed Materials and Derivative Models, discontinue related services that rely on the Licensed Materials, destroy all copies in your possession and notify all downstream recipients or publish a notice through the original distribution channels.
+
+3. Upon termination of this Agreement, you shall not continue to use the Licensed Materials or Derivative Models. Downstream use of Derivative Models that have already been distributed remains subject to this Agreement. If a downstream recipient violates the prohibitions on Commercial Use or model training under this Agreement, the authorization granted to that recipient under this Agreement shall automatically terminate.
+
+4. The provisions of this Agreement concerning definitions, together with Section III, the provisions of Section V concerning ownership of rights and use restrictions, and Sections VI, VII, VIII and IX shall survive termination of this Agreement or of the license granted hereunder.
+
+IX. Miscellaneous
+
+1. This Agreement applies to this release. We may issue updated versions of this Agreement applicable to Materials released subsequently, without affecting your rights under this Agreement in respect of versions you have already lawfully obtained.
+
+2. This Agreement is governed by the laws of Singapore, without regard to its conflict-of-laws rules. The United Nations Convention on Contracts for the International Sale of Goods does not apply to this Agreement. Any dispute arising out of or in connection with this Agreement shall be resolved by the parties through amicable negotiations. If the negotiations fail, the dispute shall be submitted to the exclusive jurisdiction of the courts of the Republic of Singapore, and both parties consent to the jurisdiction of those courts.
+
+3. This Agreement constitutes the entire agreement between the parties with respect to its subject matter. If any separate written license agreement entered into by the parties conflicts with this Agreement, the separate written license agreement shall prevail with respect to matters expressly addressed therein. If any provision of this Agreement is held invalid or unenforceable, the validity and enforceability of the remaining provisions shall not be affected. A party’s failure or delay in exercising any right shall not constitute a waiver of that right. To the extent that applicable law prohibits the exclusion or restriction of any use by contract, such use shall not be subject to the restrictions of this Agreement and shall not constitute a breach or result in termination of the license.
+
+4. We may send notices through announcements in the model repository, announcements on our official website or emails to the email address you have provided. Announcements shall be deemed delivered on the date of publication, and emails on the date they are successfully sent. You may contact us at opensource@sand.ai.
+
+Annex 1: Acceptable Use Policy (AUP)
+
+We may update this Policy in response to changes in laws and regulations, regulatory requirements or risks, and notify you of such updates through announcements in the model repository or on our official website. The updated Policy shall apply to subsequent use of the Licensed Materials and Derivative Models from the date of the announcement. However, any changes that materially increase your existing obligations or restrict your existing rights shall take effect with respect to you only upon your separate consent, unless otherwise required by mandatory provisions of law.
+
+You shall not, and shall not permit any third party to, use the Licensed Materials or Output in connection with any of the following:
+
+1. Engaging in, promoting or facilitating violence, terrorism, or child exploitation or abuse;
+
+2. Engaging in or facilitating human trafficking, sexual violence, harassment, bullying, intimidation or stalking;
+
+3. Generating or disseminating pornographic content, including any sexualized content involving minors, as well as non-consensual intimate imagery;
+
+4. Generating or disseminating content depicting identifiable real persons (including their likenesses, voices, appearances or movements) without their express consent, or creating deepfakes for false commercial endorsements, deception, fraud, defamation or retaliation;
+
+5. Any scenario that endangers national security, public safety, public order or ethical standards, including circumventing or undermining systems for guiding public opinion or managing content;
+
+6. Making discriminatory, derogatory or harmful depictions, judgments or profiles of particular individuals or groups;
+
+7. Providing medical, legal, financial, psychological or other professional advice in a manner that constitutes unlicensed practice or without disclosing to users the involvement of artificial intelligence;
+
+8. Interfering with elections, voting or public policy discussions, generating false news content, or committing fraud by impersonating others or fabricating their voices or likenesses;
+
+9. Unlawfully collecting, processing or disclosing personal information, including sensitive personal information and biometric information, or scraping or aggregating personal information on a large scale;
+
+10. Infringing, misappropriating or otherwise violating any third party’s intellectual property rights, personality rights, privacy rights or other lawful rights or interests;
+
+11. Generating or disseminating malicious code, or attempting, without authorization, to circumvent, compromise or probe the security safeguards of the Licensed Materials or any system. Non-commercial security evaluation solely of local models in an isolated environment that you own or are authorized to use does not in itself breach this paragraph;
+
+12. Conducting mass surveillance, social scoring or automated discriminatory decision-making, or using the Licensed Materials or Output to control the operation of critical information infrastructure;
+
+13. Military purposes or military end uses;
+
+14. Any scenario that may harm minors’ physical or mental health or infringe their other rights or interests, including generating content unsuitable for minors;
+
+15. Using the Licensed Materials or Output in a manner that violates applicable laws or regulations or content safety rules that we publish and that become binding on you under this Agreement, or intentionally removing or altering generated-content labels that are required by law to be retained.

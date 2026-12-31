@@ -14,6 +14,33 @@ def uses_placeholder(template, name):
     return any(not match[1] and match[2] == name for match in _PLACEHOLDER.finditer(template))
 
 
+def world_descriptions(instructions, prompts, has_images):
+    """A template can request only the descriptive part of a world script.
+
+    Keep the actual commands outside both the rewrite and the vision stage.
+    A move-only continuation keeps the description stored in the world.
+    """
+    if not instructions or not uses_placeholder(instructions, "world_description"):
+        return instructions, prompts, None
+    from shared.utils.world_instructions import is_instruction
+    template = _PLACEHOLDER.sub(lambda m: "" if not m[1] and m[2] == "world_description" else m[0], instructions)
+    descriptions, commands = [], []
+    for prompt in prompts:
+        lines = prompt.splitlines()
+        descriptions.append("\n".join(line for line in lines if not is_instruction(line)).strip())
+        commands.append([line for line in lines if is_instruction(line)])
+
+    def restore(outputs):
+        result = []
+        for i, output in enumerate(outputs):
+            text = " ".join(line.strip() for line in output.splitlines() if not is_instruction(line)).strip()
+            if not descriptions[i] and not has_images:
+                text = ""
+            result.append("\n".join([text or descriptions[i], *commands[i]]).strip())
+        return result
+    return template.strip(), descriptions, restore
+
+
 def build_context(enhancer_kwargs, is_image, audio_only):
     inputs = enhancer_kwargs or {}
     context = {}

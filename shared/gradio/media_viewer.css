@@ -32,6 +32,7 @@
 .wgp-mv .wangp-image-zoom-controls { top: 10px; right: 10px; gap: 4px; }
 .wgp-mv .wangp-image-zoom-controls button { width: 30px; height: 30px; padding: 0; border: 1px solid var(--line-strong, rgba(255, 255, 255, .12)); border-radius: 8px;
   background: var(--surface, #15161d); color: var(--text, #eceef5); }
+.wgp-mv .wangp-image-zoom-controls button:hover { background: var(--surface-hover, #393b46); }
 .wgp-mv .wangp-image-zoom-controls button > div { width: 16px; height: 16px; }
 @media (max-width: 640px) {  /* a phone: the whole screen */
   .wgp-mv-back { padding: 0; }

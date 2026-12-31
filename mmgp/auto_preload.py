@@ -53,9 +53,53 @@ _planners = weakref.WeakSet()  # the AutoPreload objects of the process
 _settings = []  # register_setting
 
 
+def finished_input_block(manager, model_id, owner):
+    """At a returning model's input request, distinguish finished streamed weights from the tower and its planned preload."""
+    auto = manager.auto_preload
+    if auto is None or not auto.resumed(model_id) or manager.models.get(model_id) is not owner or manager.cpu_blocks.get(model_id) is not None:
+        return False, None
+    loaded = manager.loaded_blocks[model_id]
+    if loaded is not None and loaded in auto.rare(model_id) and loaded not in auto.planned(model_id) and loaded not in auto.plans[model_id].order:
+        return True, loaded
+    return True, None
+
+
 def single_pass_encoder(manager, model_id):
     """Check at use time. A language model registered as a text encoder may switch to token decoding."""
     return model_id in ONCE_PER_LOAD_ENCODERS and not getattr(manager.models[model_id], "_mm_pinned_pool", False)
+
+
+def token_model(model, model_id):
+    """Include dense LM engines, even with CPU computation or adaptive experts disabled."""
+    return (model_id == "llm_model" or model_id != "vae" and getattr(model, "_mm_pinned_pool", None) is True
+            or hasattr(model, "_mm_cpu_compute_reserve") or hasattr(model, "_mm_runtime_vram")
+            or hasattr(model, "_lm_engine_mmgp") or hasattr(model, "_lm_engine_adaptive_experts"))
+
+
+def residency_preference(model, model_id=None):
+    """Model hint or default. Check again at pass entry as an encoder may start decoding."""
+    value = getattr(model, "_mm_residency_preference", None)
+    if value is None:
+        return "vram" if model_id == "vae" or token_model(model, model_id) else "auto"
+    value = str(value).lower()
+    if value not in ("auto", "vram", "ram"):
+        raise ValueError("_mm_residency_preference must be 'auto', 'vram' or 'ram'")
+    return value
+
+
+def pool_preference(manager, plan):
+    """One eligibility rule for ordinary layers, with or without a separate expert stream.
+    None leaves dynamic VRAM growth alone. Overflow may still use the normal pinned pool."""
+    from . import read_ahead
+    mid = plan.model_id
+    if (getattr(manager, "profile_no", None) != 0 or read_ahead.direct_mode() != "auto"
+            or mid in manager.cuda_graphs or plan.stages or not manager.async_transfers
+            or not manager.auto_preload.planning(mid) or manager.auto_preload._once(mid)
+            or mid not in manager.pool_models or not manager._pool_admits(mid)
+            or manager._pool_limit(mid) is not None or plan.order.keys() <= plan.protected):
+        return None
+    pref = residency_preference(manager.models[mid], mid)
+    return None if pref == "vram" else pref
 
 
 def end_open_cycles(manager=None, model_id=None):
@@ -161,6 +205,12 @@ class _Plan:
             self.first, self.final = primary[0][0], primary[-1][0]
         self.done = False
         self.floor = 0  # number of ranked blocks preloaded for an unknown workload (the model's budget)
+        self.protected = frozenset()  # explicit preload stays ahead of optional placement, subject to VRAM pressure
+        self.block_policy = self.block_identity = self.block_key = self.block_hint = None
+        self.timing_events = []
+        self.pool_limited = False
+        self.placed_pins = None
+        self.decoder = False
         self.pending = set()  # blocks of the plan that become preloaded when they have been transferred
         self.reported = None  # the plan last printed: blocks that never run (e.g. an encoder unused by this workload) stay pending
         self.previous = set()  # the blocks kept in VRAM when the model was last unloaded: they come back with it as far as they fit
@@ -280,18 +330,21 @@ class AutoPreload:
         if not towers:
             return None
         # the other blocks (a Sequential, a list of fewer layers than a tower), but those the model loads only while they run
-        excluded = {name for _, floors in towers for name, _ in floors} | set(getattr(m.models[model_id], "_offload_separate_blocks", ()))
+        separate = getattr(m.models[model_id], "_offload_separate_blocks", ())
+        excluded = {name for _, floors in towers for name, _ in floors} | set(separate)
         others = [(name[len(model_id) + 1:], size) for name, size in m.blocks_of_modules_sizes.items() if name.startswith(model_id + "/") and size and name[len(model_id) + 1:] not in excluded]
         model = m.models[model_id]
-        token_passes = not LM_AHEAD and (hasattr(model, "_mm_cpu_compute_reserve") or getattr(model, "_mm_pinned_pool", None) is True)
+        token_passes = not LM_AHEAD and token_model(model, model_id)
         ahead = OPTIMISTIC and not m.in_place and not token_passes  # (a shared-memory GPU uses the allocator's counter for its models' working memory)
         plan = _Plan(model_id, type(model).__name__, towers, m.blocks_of_modules_sizes.get(model_id, 0), others, ahead, getattr(model, "_preload_towers", ()))
+        plan.window = min(self.window, getattr(model, "_mm_prefetch_limit", self.window))
         startup = getattr(model, "_preload_startup_towers", ())
         if startup and ahead and RECORD_FIRST_PASS and model_id in m.cuda_graphs:
             plan.startup = frozenset(floors[0][0] for name, floors in towers if name in startup and floors[0][0] != plan.first)
         plan.workload_of = getattr(m.models[model_id], "_auto_preload_workload", None) or workload
         plan.cap = getattr(m.models[model_id], "_auto_preload_max", None)
         plan.margin = getattr(m.models[model_id], "_auto_preload_margin", MARGIN)
+        plan.transient = max((m.blocks_of_modules_sizes.get(model_id + "/" + name, 0) for name in separate), default=0)
         return plan
 
     def _penalty(self, key):
@@ -317,7 +370,7 @@ class AutoPreload:
         its rings keep in VRAM (mmgp.state_ring), which the measures of its activations leave out as they leave out its weights."""
         streamed = len(preloaded) < len(plan.sizes)  # (the measures of a plan not optimistic only)
         experts = sum(residency.nbytes for residency in self.manager.expert_residency.values())
-        return (plan.base + sum(plan.sizes[name] for name in preloaded) + ((self.window + 1) * plan.largest if streamed else 0) + experts
+        return (plan.base + sum(plan.sizes[name] for name in preloaded) + ((plan.window + 1) * plan.largest if streamed else 0) + experts
                 + self.manager.state_bytes(plan.model_id))
 
     def _state_units(self, plan):
@@ -505,6 +558,25 @@ class AutoPreload:
     def _bytes(self, plan, names):
         return sum(self._size(plan, name) for name in names)
 
+    def streamed_expert_room(self, model_id):
+        """Room for expert copies made as a dense pass runs. The allocator already holds the
+        ring and the activation peak seen so far. Reserve all ordinary blocks still to come."""
+        plan = self.plans.get(model_id)
+        if (plan is None or not plan.ahead or plan.workload is None or len(plan.ran) < 2
+                or plan.short or plan.cut or len(self.planned(model_id)) != len(plan.sizes)):
+            return 0
+        policy = self.policy(model_id)
+        if policy is not None and policy.preference == "auto" and not policy.gpu:
+            # The next completed sample can still select host streaming.
+            # Keep the ring transient until we know which placement to grow.
+            return 0
+        key = (*plan.structure, plan.workload)
+        measured = self._planned(key, plan.held)
+        extra = 0 if measured is None else max(0, measured - plan.held - self._activations(plan))
+        margin = max(plan.margin, getattr(self.manager.models[model_id], "_mm_expert_margin", 0))
+        # A separate block can run again before the next ring opens, while expert copies persist.
+        return max(0, allocator.room() - self._bytes(plan, plan.pending) - plan.transient - margin - extra - self._graph_room(plan))
+
     def _within(self, plan, room, first, more=()):
         """The blocks of first, then of more, each in the order of the ranking, that weigh no more than room. What fits (_fit) gives the bytes to keep in
         VRAM, not which blocks: those that are there stay, whatever their ranks (they are a prefix of the ranking only at first: they arrived
@@ -534,6 +606,7 @@ class AutoPreload:
                 if ring.dynamic and ring.model_id == model_id and ring.stored:
                     ring.plan(())
             wanted = self._keep_within(plan, self._fit_seen(plan, plan.ranking), allowed)
+        wanted = self._pool_placement(plan, wanted, current)
         if before.issuperset(wanted) and len(wanted) == len(before):
             if block_name in plan.checks:
                 self._report(plan, len(wanted), f"{self._activations(plan) / ONE_MB:0.0f} MB of activations so far")
@@ -552,7 +625,7 @@ class AutoPreload:
                 self._link(plan)  # nothing is transferred or staged yet for the next pass: they join its chain
                 plan.relink = False
         if block_name in plan.checks:
-            self._report(plan, len(wanted), f"{self._activations(plan) / ONE_MB:0.0f} MB of activations so far")
+            self._report(plan, len(wanted), f"{self._activations(plan) / ONE_MB:0.0f} MB of activations so far", dropped=len(dropped))
 
     def _evict(self, plan, names):
         """Blocks kept in VRAM leave it during a pass, after they ran (streamed at the next one): not in the chain of the streamed blocks yet."""
@@ -580,10 +653,12 @@ class AutoPreload:
         target = sum(self._size(plan, name) for name in held - in_slots) + m.slot_bytes(model_id) - need
         return set(self._within(plan, target - self._shuttles(plan, plan.ranking)[0], set(preloaded), plan.pending))
 
-    def _report(self, plan, kept, reason):
+    def _report(self, plan, kept, reason, dropped=0):
         if self.verbose >= 1 and (kept, None) != plan.reported:
             plan.reported = (kept, None)
-            tqdm.write(f"Automatic VRAM preload of '{plan.model_id}': {kept} of its {len(plan.sizes)} blocks to keep in VRAM ({reason})")
+            current = self.manager.preloaded_blocks_per_model[plan.model_id]
+            tqdm.write(f"Automatic VRAM preload of '{plan.model_id}': {kept} of its {len(plan.sizes)} blocks to keep in VRAM "
+                       f"({len(current)} preloaded, {len(plan.pending)} pending, {dropped} dropped, {reason})")
 
     def before_load(self, model_id):
         """The model is about to load: the blocks that its first cycle is expected to keep in VRAM, beside the activations measured for its
@@ -667,6 +742,60 @@ class AutoPreload:
         plan.grew = plan.grew or not plan.ahead
         return True
 
+    def policy(self, model_id):
+        residency = getattr(self.manager, "expert_residency", {}).get(model_id)
+        if residency is not None:
+            return getattr(getattr(residency, "stream", None), "policy", None)
+        plan = self.plans.get(model_id)
+        return plan.block_policy if plan is not None else None
+
+    def _stream_to_pool(self, model_id):
+        policy = self.policy(model_id)
+        return policy is not None and policy.pool
+
+    def pin_target(self, model_id):
+        """Total tower bytes desired in the pinned pool. None leaves its usual policy in charge."""
+        policy = self.policy(model_id)
+        plan = self.plans.get(model_id)
+        if policy is not None:
+            # With every ordinary block already accounted for in VRAM the
+            # pool has no tower candidates. Opening a dense stream must not
+            # turn the load's None into 0 and discard its warm cache plan.
+            if (plan is not None and policy is not plan.block_policy
+                    and len(self.planned(model_id)) == len(plan.sizes)):
+                return None
+            return policy.pin_target
+        if (plan is not None and plan.expected is not None and model_id not in self.manager.expert_residency
+                and pool_preference(self.manager, plan) is not None):
+            # The preload can schedule the next streamed block before its first
+            # forward hook. Leave it in the ring until we know the workload.
+            return 0
+        return None
+
+    def _pool_placement(self, plan, wanted, current=()):
+        # Restrict only optional growth. Do not put back a block the activation
+        # estimate or a pressure callback removed, or evict one mid-pass.
+        policy = self.policy(plan.model_id)
+        if policy is None or not policy.pool:
+            return wanted
+        if policy is plan.block_policy and policy.preference == "auto" and len(wanted) == len(plan.sizes):
+            return wanted
+        kept = [name for name in wanted if name in current or name in plan.protected or name not in plan.order]
+        # If the ring cannot feed every block and the pinned pool cannot make up
+        # the difference, retain the shortfall in the existing preload order.
+        short = getattr(policy, "min_vram", 0) - sum(plan.sizes[n] for n in kept if n in plan.order and n not in plan.protected)
+        if short > 0:
+            locked = getattr(policy, "locked", ())
+            for name in sorted(wanted, key=locked.__contains__):
+                if name not in kept:
+                    kept.append(name)
+                    short -= plan.sizes[name]
+                    if short <= 0:
+                        break
+        if len(kept) < len(wanted):
+            plan.pool_limited = True
+        return kept
+
     def on_block(self, model_id, block_name, args, kwargs):
         """Called before each module of a block of the model runs: entering the first block starts a cycle. Not while a graph stage
         is prepared or captured: the weights stay where the stage found them (a stage may span several blocks)."""
@@ -686,11 +815,16 @@ class AutoPreload:
         # first graph call. Later audio/conditioning bursts do not split video passes.
         opening = not plan.passed and block_name in plan.startup and not plan.stages
         if (block_name != plan.first and not opening) or last == block_name:
-            if plan.optimistic and last != block_name and block_name in plan.order and plan.workload is not None and len(plan.ran) > 2:  # two blocks ran: before each of the others
+            if (last != block_name and block_name in plan.order and plan.workload is not None
+                    and len(plan.ran) > (2 if plan.decoder else 1)
+                    and (plan.optimistic or plan.pending and self._stream_to_pool(model_id))):
                 self._correct(plan, block_name)
+            if last != block_name and plan.ahead and LOADING_PLAN and plan.placed_pins != self.pin_target(model_id):
+                self.manager.plan_places(model_id)
             return
         self.thread = threading.get_ident()
         end_open_cycles(self.manager, model_id)
+        plan.decoder = token_model(self.manager.models[model_id], model_id)
         plan.freed_start, structure = memory_pressure.freed, plan.structure
         previous = plan.workload  # None: ended before (another model ran, the model was unloaded)
         clean = not (plan.short or plan.cut) and (plan.recoveries is None or allocator.stats()["recoveries"] == plan.recoveries)
@@ -698,7 +832,7 @@ class AutoPreload:
         self._end_cycle(plan, ended=True)
         if plan.ahead:
             early = frozenset(plan.ran).difference(plan.order, [block_name])  # ran before its first block since it was loaded, or since its last pass
-            if len(plan.towers) == 1 and self.window and not self._encoder(model_id):
+            if len(plan.towers) == 1 and plan.window and not self._encoder(model_id):
                 plan.before_tower = early
                 if early and not plan.passed:
                     self._wrap(plan)
@@ -742,7 +876,18 @@ class AutoPreload:
         plan.forgiving = plan.optimistic or guessed and previous == work
         wanted = plan.ranking[:plan.floor] if peak is None or once else self._fit(plan, peak + (0 if plan.optimistic else self._graph_room(plan)), work)
         current = self.manager.preloaded_blocks_per_model[model_id]
-        if plan.forgiving and not plan.optimistic and peak is not None:  # its first pass just ran: its blocks stay where they are
+        experts = self.manager.expert_residency.get(model_id)
+        stream = getattr(experts, "stream", None)
+        planned_stream = stream is not None and stream.ahead and stream.file_banks is not None and not experts.elastic
+        if (planned_stream and previous == work and plan.ahead and not estimated and not once
+                and len(current) < len(plan.sizes)):
+            # A long Auto stream can return activation space to the driver before
+            # or while opening its next ring. _fit_seen assumes it is still reserved.
+            # Prefer resident blocks within the measured budget. A partial first
+            # placement can already occupy the margin needed by the next pass.
+            plan.forgiving = False
+            wanted = self._within(plan, self._bytes(plan, wanted), set(current) - plan.rare, wanted)
+        elif plan.forgiving and not plan.optimistic and peak is not None:  # its first pass just ran: its blocks stay where they are
             fit, held = self._fit_seen(plan, plan.ranking, ROOM_KEPT if RECORD_FIRST_PASS else None), (set(current) | plan.pending) - plan.rare
             # what comes in addition: the blocks outside the towers that the first pass could not keep (they ran before it), any block without graphs to record again
             wanted = self._keep_within(plan, fit, held.union(name for name in fit if name not in plan.order or not self._graph_room(plan)))
@@ -763,7 +908,10 @@ class AutoPreload:
             kept = self._within(plan, max(room, stay), held)
             grown = self._within(plan, room, kept, [name for name in plan.ranking if name not in plan.rare or name in wanted])
             wanted = grown if len(grown) > len(kept) else kept
-        experts = self.manager.expert_residency.get(model_id)
+        # A change in placement preference can restore even a small number of
+        # blocks. The normal growth threshold only filters fluctuations in room.
+        restore_pool, plan.pool_limited = plan.pool_limited, False
+        wanted = self._pool_placement(plan, wanted)
         if len(current) < len(plan.sizes) or len(wanted) < len(plan.sizes):
             for residency in self.manager.expert_residency.values():
                 if not (residency.elastic and residency.placed_once):  # an elastic placement makes the room of the blocks out by its rounds and under pressure: its experts stay
@@ -792,7 +940,7 @@ class AutoPreload:
         # small growths are skipped (variations of the free VRAM), not that of blocks not pinned (left out when the pressure callback stopped a
         # growth): each one streamed costs a copy through RAM at every step, nor those of the passes after an optimistic one (settling)
         plan.settling = 0 if model_id in self.manager.cuda_graphs else 3 if plan.optimistic else max(0, plan.settling - 1)
-        if plan.pending or plan.settling or plan.forgiving or len(wanted) == len(plan.sizes) or sum(plan.sizes[name] for name in missing) >= max(GROW_MIN, 2 * plan.largest) or not plan.slow.isdisjoint(missing):
+        if restore_pool or plan.pending or plan.settling or plan.forgiving or len(wanted) == len(plan.sizes) or sum(plan.sizes[name] for name in missing) >= max(GROW_MIN, 2 * plan.largest) or not plan.slow.isdisjoint(missing):
             plan.pending = set(missing)
         if plan.optimistic:
             plan.start = frozenset(plan.pending)
@@ -802,15 +950,23 @@ class AutoPreload:
             penalty = self.measures.get((*plan.structure, work, "penalty"), (0,))[0]
             activations = 0 if peak is None else peak - penalty - held_bytes
             measured = "the budget's preload until measured" if peak is None else f"{activations / ONE_MB:0.0f} MB of activations measured" + \
-                       (f", {held_bytes / ONE_MB:0.0f} MB held by other models" if held_bytes else "") + \
+                       (f", {held_bytes / ONE_MB:0.0f} MB held by other models and pipeline buffers" if held_bytes else "") + \
                        (f", {penalty / ONE_MB:0.0f} MB more left free after VRAM shortages" if penalty else "")
-            tqdm.write(f"Automatic VRAM preload of '{model_id}': {len(current) + len(plan.pending)} of its {len(plan.sizes)} blocks to keep in VRAM ({measured})")
+            # The rounded total can change even when its separately rounded parts look identical.
+            if report[1] is not None:
+                measured += f", {report[1]} MB total beside weights"
+            tqdm.write(f"Automatic VRAM preload of '{model_id}': {report[0]} of its {len(plan.sizes)} blocks to keep in VRAM "
+                       f"({len(current)} preloaded, {len(plan.pending)} pending, {len(dropped)} dropped, {measured})")
         if len(current) + len(plan.pending) == len(plan.sizes):
             self._free_slots(plan)
+        # A long expert stream can already be filling the cache chosen at load.
+        # Replanning an identical set of blocks would discard its bank selection.
+        if plan.placed is None and plan.expected is not None and planned_stream:
+            plan.placed = plan.expected
         plan.expected = None
         if plan.ahead:
             self.manager.pass_started(model_id, not (plan.optimistic or guessed))
-        if plan.ahead and LOADING_PLAN and (placed := self.planned(model_id)) != plan.placed:
+        if plan.ahead and LOADING_PLAN and ((placed := self.planned(model_id)) != plan.placed or plan.placed_pins != self.pin_target(model_id)):
             plan.placed = placed
             self.manager.plan_places(model_id)
         if experts is not None:
@@ -869,6 +1025,8 @@ class AutoPreload:
             plan = self.plans.get(model_id)
             if plan is not None:
                 self._end_cycle(plan)
+                plan.block_policy = None
+                plan.placed_pins = None
                 if plan.ahead:
                     self._count_pass(plan)
                 plan.before_tower = frozenset()
@@ -1077,7 +1235,7 @@ class AutoPreload:
         """Records the blocks preloaded and links the others (no VRAM change)."""
         m = self.manager
         m.preloaded_blocks_per_model[plan.model_id] = {name: plan.sizes[name] for name in names}
-        m.planned_windows[plan.model_id] = self.window
+        m.planned_windows[plan.model_id] = plan.window
         m.prefetch_windows.pop(plan.model_id, None)
         m.shuttle_sizes[plan.model_id] = plan.largest
         self._link(plan)

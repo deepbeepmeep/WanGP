@@ -5,7 +5,7 @@ from collections.abc import Callable
 import torch
 from tqdm import tqdm
 import torch.nn.functional as F
-from mmgp import cuda_graphs
+from shared import attention_kit
 
 from .adaln import AdaLayerNormSingle
 from .modality import Modality, PreparedConditioning
@@ -51,6 +51,7 @@ class TransformerArgs:
     prompt_timestep: torch.Tensor | None = None
     self_attention_mask: torch.Tensor | None = None
     ref_context: torch.Tensor | None = None
+    mlp_frames: int = 1
 
 
 def _can_broadcast_timesteps(frame_indices: torch.Tensor | None, frame_count: int) -> bool:
@@ -221,6 +222,7 @@ class TransformerArgsPreprocessor:
         frame_indices: torch.Tensor | None = None,
         scale_multiplier: float | int | None = None,
         include_embedded: bool = True,
+        modulation_inverse: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if base_timestep is None:
             return None, None
@@ -236,7 +238,15 @@ class TransformerArgsPreprocessor:
             base_timestep.device,
         )
         embedded_timestep = embedded_timestep.view(batch_size, -1, embedded_timestep.shape[-1])
-        timestep, embedded = self._finalize_timestep_outputs(embedded_timestep, adaln, batch_size, frame_indices)
+        # Unequal runs (e.g. one fixed image followed by six generated frames) cannot
+        # broadcast by a common stride. Restore only frame rows, never spatial tokens.
+        timestep, embedded = self._finalize_timestep_outputs(
+            embedded_timestep, adaln, batch_size, frame_indices if modulation_inverse is None else None
+        )
+        if modulation_inverse is not None:
+            timestep = timestep.index_select(1, modulation_inverse)
+            if include_embedded:
+                embedded = embedded.index_select(1, modulation_inverse)
         if include_embedded:
             return timestep, embedded
         return timestep, None
@@ -273,15 +283,18 @@ class TransformerArgsPreprocessor:
     def _get_prepared_conditioning(self, context: torch.Tensor | PreparedConditioning) -> PreparedConditioning | None:
         return context if isinstance(context, PreparedConditioning) else None
 
-    def _get_runtime_timestep_bases(self, modality: Modality) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    def _get_runtime_timestep_bases(self, modality: Modality) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         batch_size = modality.latent.shape[0]
         runtime_cache = modality.runtime_cache
+        plan = None if runtime_cache is None else runtime_cache.timestep_plan
         base_timestep = None if runtime_cache is None else runtime_cache.base_timestep
         if base_timestep is None:
             base_timestep = self._build_base_timestep(
                 modality.timesteps, modality.sigma, batch_size, frame_indices=modality.frame_indices
             )
             if runtime_cache is not None:
+                if base_timestep is not None and plan is not None and plan.modulation_rows is not None:
+                    base_timestep = base_timestep.index_select(1, plan.modulation_rows)
                 runtime_cache.base_timestep = base_timestep
         prompt_base_timestep = None
         if self.prompt_adaln is not None:
@@ -290,7 +303,7 @@ class TransformerArgsPreprocessor:
                 prompt_base_timestep = self._build_base_timestep(modality.sigma, modality.sigma, batch_size)
                 if runtime_cache is not None:
                     runtime_cache.prompt_base_timestep = prompt_base_timestep
-        return base_timestep, prompt_base_timestep
+        return base_timestep, prompt_base_timestep, None if plan is None else plan.modulation_inverse
 
     def _prepare_context(
         self,
@@ -402,8 +415,8 @@ class TransformerArgsPreprocessor:
             self._gguf_latent_logged = True
             tqdm.write(f"[GGUF][patchify_proj] latent={latent_dtype} weight={getattr(getattr(self.patchify_proj, 'weight', None), 'dtype', None)}")
         # with CUDA graphs, built in the graph pool's idle memory: the hidden state then moves into the blocks' static buffer
-        x = cuda_graphs.pooled(self.patchify_proj, self._hidden_states, latent, modality.keyframes_mask)
-        base_timestep, prompt_base_timestep = self._get_runtime_timestep_bases(modality)
+        x = attention_kit.pooled_stage(self.patchify_proj, self._hidden_states, latent, modality.keyframes_mask)
+        base_timestep, prompt_base_timestep, modulation_inverse = self._get_runtime_timestep_bases(modality)
         prepared = self._get_prepared_conditioning(modality.context)
         timestep, embedded_timestep = self._prepare_timestep_from_base(
             base_timestep,
@@ -412,6 +425,7 @@ class TransformerArgsPreprocessor:
             x.shape[0],
             latent_dtype,
             frame_indices=modality.frame_indices,
+            modulation_inverse=modulation_inverse,
         )
         if timestep is None or embedded_timestep is None:
             timestep, embedded_timestep = self._prepare_timestep(
@@ -462,6 +476,7 @@ class TransformerArgsPreprocessor:
             prompt_timestep=prompt_timestep,
             self_attention_mask=self_attention_mask,
             ref_context=None if modality.ref_context is None else modality.ref_context.to(device=x.device, dtype=latent_dtype),
+            mlp_frames=modality.timesteps.shape[1] if modality.frame_indices is not None else 1,
         )
 
 
@@ -516,7 +531,7 @@ class MultiModalTransformerArgsPreprocessor:
         modality: Modality,
     ) -> TransformerArgs:
         transformer_args = self.simple_preprocessor.prepare(modality)
-        base_timestep, _ = self.simple_preprocessor._get_runtime_timestep_bases(modality)
+        base_timestep, _, modulation_inverse = self.simple_preprocessor._get_runtime_timestep_bases(modality)
         cross_pe = self.simple_preprocessor._prepare_positional_embeddings(
             positions=modality.positions,
             inner_dim=self.audio_cross_attention_dim,
@@ -537,6 +552,7 @@ class MultiModalTransformerArgsPreprocessor:
             hidden_dtype=self.simple_preprocessor._resolve_hidden_dtype(modality.latent),
             frame_indices=modality.frame_indices,
             base_timestep=base_timestep,
+            modulation_inverse=modulation_inverse,
         )
         cross_attention_mask = self.simple_preprocessor._prepare_cross_attention_mask(modality.cross_attention_mask, modality.latent.dtype)
         return TransformerArgs(
@@ -555,6 +571,7 @@ class MultiModalTransformerArgsPreprocessor:
             prompt_timestep=transformer_args.prompt_timestep,
             self_attention_mask=transformer_args.self_attention_mask,
             ref_context=transformer_args.ref_context,
+            mlp_frames=transformer_args.mlp_frames,
         )
 
     def _prepare_cross_attention_timestep(
@@ -566,6 +583,7 @@ class MultiModalTransformerArgsPreprocessor:
         hidden_dtype: torch.dtype,
         frame_indices: torch.Tensor | None = None,
         base_timestep: torch.Tensor | None = None,
+        modulation_inverse: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare cross attention timestep embeddings."""
         scale_shift_timestep, _ = self.simple_preprocessor._prepare_timestep_from_base(
@@ -577,6 +595,7 @@ class MultiModalTransformerArgsPreprocessor:
             frame_indices=frame_indices,
             scale_multiplier=timestep_scale_multiplier,
             include_embedded=False,
+            modulation_inverse=modulation_inverse,
         )
         if scale_shift_timestep is None:
             scale_shift_timestep, _ = self.simple_preprocessor._prepare_timestep(
@@ -596,6 +615,7 @@ class MultiModalTransformerArgsPreprocessor:
             frame_indices=frame_indices,
             scale_multiplier=self.av_ca_timestep_scale_multiplier,
             include_embedded=False,
+            modulation_inverse=modulation_inverse,
         )
         if gate_noise_timestep is None:
             gate_noise_timestep, _ = self.simple_preprocessor._prepare_timestep(

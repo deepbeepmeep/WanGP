@@ -106,7 +106,10 @@ class Block(nn.Module):
 
             # staged Sage 2: q / k quantized from the projections with their norm and RoPE (freqs: (1, tokens, 1, pairs, 2, 2) matrices)
             fused = lambda q, k, group, core, settings: kernels.split_half_norm_rope_quant_(q, k, freqs, (self.norm.query_norm.scale, 1e-6), (self.norm.key_norm.scale, 1e-6), core, settings, interleaved=True)
-            attn = attention_kit.qkv_attention([x_mod], self.q_proj, self.k_proj, self.v_proj, self.heads, self.head_dim, normalize, fused_quant=fused).flatten(2)[0]
+            # Single blocks concatenate image, optional reference, then text.
+            layout = ("suffix", spans[-1][1] - spans[-1][0]) if len(spans) > 1 else ("image", 0)
+            attn = attention_kit.qkv_attention([x_mod], self.q_proj, self.k_proj, self.v_proj, self.heads, self.head_dim,
+                                               normalize, fused_quant=fused, sage3_layout=layout).flatten(2)[0]
             for start, end, (shift, scale, gate) in spans:
                 kernels.gated_residual_(x[start:end], [self.attn_out(attn[start:end])], gate)
                 kernels.mlp([x_mod[start:end]], self.mlp_in, self.mlp_out, "swiglu", residual=x[start:end], gate=gate)

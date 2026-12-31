@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) Alibaba, Inc. and its affiliates.
-# Modified for WanGP.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
+import ctypes
 import math
-import numpy as np
-import matplotlib
-import cv2  
-matplotlib.use('Agg')
+import os
+from colorsys import hsv_to_rgb
+from functools import lru_cache
+from pathlib import Path
 
-eps = 0.01
+import cv2
+import numpy as np
 
 
 def smart_resize(x, s):
@@ -68,89 +70,87 @@ def transfer(model, model_weights):
     return transfered_model_weights
 
 
-def draw_bodypose(canvas, candidate, subset):
-    H, W, C = canvas.shape
-    candidate = np.array(candidate)
-    subset = np.array(subset)
+_LIMBS = ((1, 2), (1, 5), (2, 3), (3, 4), (5, 6), (6, 7), (1, 8), (8, 9), (9, 10),
+          (1, 11), (11, 12), (12, 13), (1, 0), (0, 14), (14, 16), (0, 15), (15, 17))
+_COLORS = ((255, 0, 0), (255, 85, 0), (255, 170, 0), (255, 255, 0), (170, 255, 0), (85, 255, 0),
+           (0, 255, 0), (0, 255, 85), (0, 255, 170), (0, 255, 255), (0, 170, 255), (0, 85, 255),
+           (0, 0, 255), (85, 0, 255), (170, 0, 255), (255, 0, 255), (255, 0, 170), (255, 0, 85))
+# Body sticks are opaque on a black canvas. Apply the 0.6 multiplier to
+# the palette once instead of allocating an FP64 image on every frame.
+_STICKS = tuple(tuple(int(c * 0.6) for c in color) for color in _COLORS)
+_FINGERS = tuple((i if i % 4 else 0, i + 1, tuple(v * 255 for v in hsv_to_rgb(i / 20, 1, 1))) for i in range(20))
 
-    stickwidth = 4
 
-    limbSeq = [[2, 3], [2, 6], [3, 4], [4, 5], [6, 7], [7, 8], [2, 9], [9, 10], \
-               [10, 11], [2, 12], [12, 13], [13, 14], [2, 1], [1, 15], [15, 17], \
-               [1, 16], [16, 18], [3, 17], [6, 18]]
-
-    colors = [[255, 0, 0], [255, 85, 0], [255, 170, 0], [255, 255, 0], [170, 255, 0], [85, 255, 0], [0, 255, 0], \
-              [0, 255, 85], [0, 255, 170], [0, 255, 255], [0, 170, 255], [0, 85, 255], [0, 0, 255], [85, 0, 255], \
-              [170, 0, 255], [255, 0, 255], [255, 0, 170], [255, 0, 85]]
-
-    for i in range(17):
-        for n in range(len(subset)):
-            index = subset[n][np.array(limbSeq[i]) - 1]
-            if -1 in index:
+def draw_bodypose(canvas, candidate, subset, *, rgb=False):
+    if not len(subset):
+        return canvas
+    height, width = canvas.shape[:2]
+    points = np.asarray(candidate)[:, :2] * np.array([width, height], dtype=np.float32)
+    people = np.asarray(subset, dtype=np.intp).tolist()
+    for i, (a, b) in enumerate(_LIMBS):
+        color = _STICKS[i][::-1] if rgb else _STICKS[i]
+        for person in people:
+            if person[a] == -1 or person[b] == -1:
                 continue
-            Y = candidate[index.astype(int), 0] * float(W)
-            X = candidate[index.astype(int), 1] * float(H)
-            mX = np.mean(X)
-            mY = np.mean(Y)
-            length = ((X[0] - X[1]) ** 2 + (Y[0] - Y[1]) ** 2) ** 0.5
-            angle = math.degrees(math.atan2(X[0] - X[1], Y[0] - Y[1]))
-            polygon = cv2.ellipse2Poly((int(mY), int(mX)), (int(length / 2), stickwidth), int(angle), 0, 360, 1)
-            cv2.fillConvexPoly(canvas, polygon, colors[i])
-
-    canvas = (canvas * 0.6).astype(np.uint8)
-
-    for i in range(18):
-        for n in range(len(subset)):
-            index = int(subset[n][i])
-            if index == -1:
-                continue
-            x, y = candidate[index][0:2]
-            x = int(x * W)
-            y = int(y * H)
-            cv2.circle(canvas, (int(x), int(y)), 4, colors[i], thickness=-1)
-
+            x, y = points[person[a]]
+            u, v = points[person[b]]
+            length = ((y - v) ** 2 + (x - u) ** 2) ** 0.5
+            angle = math.degrees(math.atan2(y - v, x - u))
+            polygon = cv2.ellipse2Poly((int((x + u) / 2), int((y + v) / 2)), (int(length / 2), 4), int(angle), 0, 360, 1)
+            cv2.fillConvexPoly(canvas, polygon, color)
+    for i, color in enumerate(_COLORS):
+        for person in people:
+            if person[i] != -1:
+                x, y = points[person[i]]
+                cv2.circle(canvas, (int(x), int(y)), 4, color[::-1] if rgb else color, -1)
     return canvas
 
 
-def draw_handpose(canvas, all_hand_peaks):
-    H, W, C = canvas.shape
+def _pixels(points, canvas):
+    if not len(points):
+        return np.empty((0, 0, 2), dtype=np.int32)
+    coords = np.asarray(points) * np.array([canvas.shape[1], canvas.shape[0]], dtype=np.float32)
+    return coords.astype(np.int32, order="C")
 
-    edges = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [0, 9], [9, 10], \
-             [10, 11], [11, 12], [0, 13], [13, 14], [14, 15], [15, 16], [0, 17], [17, 18], [18, 19], [19, 20]]
 
-    for peaks in all_hand_peaks:
-        peaks = np.array(peaks)
-
-        for ie, e in enumerate(edges):
-            x1, y1 = peaks[e[0]]
-            x2, y2 = peaks[e[1]]
-            x1 = int(x1 * W)
-            y1 = int(y1 * H)
-            x2 = int(x2 * W)
-            y2 = int(y2 * H)
-            if x1 > eps and y1 > eps and x2 > eps and y2 > eps:
-                cv2.line(canvas, (x1, y1), (x2, y2), matplotlib.colors.hsv_to_rgb([ie / float(len(edges)), 1.0, 1.0]) * 255, thickness=2)
-
-        for i, keyponit in enumerate(peaks):
-            x, y = keyponit
-            x = int(x * W)
-            y = int(y * H)
-            if x > eps and y > eps:
-                cv2.circle(canvas, (x, y), 4, (0, 0, 255), thickness=-1)
+def draw_handpose(canvas, all_hand_peaks, *, rgb=False):
+    for peaks in _pixels(all_hand_peaks, canvas):
+        points = peaks.tolist()
+        for a, b, color in _FINGERS:
+            if min(*points[a], *points[b]) > 0:
+                cv2.line(canvas, points[a], points[b], color[::-1] if rgb else color, thickness=2)
+        _dots(canvas, peaks, 4, (255, 0, 0) if rgb else (0, 0, 255))
     return canvas
 
 
 def draw_facepose(canvas, all_lmks):
-    H, W, C = canvas.shape
-    for lmks in all_lmks:
-        lmks = np.array(lmks)
-        for lmk in lmks:
-            x, y = lmk
-            x = int(x * W)
-            y = int(y * H)
-            if x > eps and y > eps:
-                cv2.circle(canvas, (x, y), 3, (255, 255, 255), thickness=-1)
+    _dots(canvas, _pixels(all_lmks, canvas).reshape(-1, 2), 3, (255, 255, 255))
     return canvas
+
+
+@lru_cache(maxsize=1)
+def _landmark_kernel():
+    name = "landmarks_win_amd64.dll" if os.name == "nt" else "landmarks.so"
+    try:
+        draw = ctypes.CDLL(str(Path(__file__).with_name(name))).draw_landmarks
+    except (OSError, AttributeError):
+        return None
+    draw.restype = None
+    draw.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t,
+                     ctypes.c_int, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8]
+    return draw
+
+
+def _dots(canvas, points, radius, color):
+    draw = _landmark_kernel()
+    if (draw is not None and canvas.dtype == np.uint8 and canvas.ndim == 3 and canvas.shape[2] == 3
+            and canvas.flags.c_contiguous and canvas.flags.writeable and points.dtype == np.int32
+            and points.shape == (len(points), 2) and points.flags.c_contiguous):
+        draw(canvas.ctypes.data, *canvas.shape[:2], points.ctypes.data, len(points), radius, *color)
+        return
+    for x, y in points.tolist():
+        if x > 0 and y > 0:
+            cv2.circle(canvas, (x, y), radius, color, -1)
 
 
 # detect hand according to body pose keypoints

@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from accelerate import init_empty_weights
-from mmgp import allocator, cuda_graphs, offload, runtime
+from mmgp import allocator, cuda_graphs, offload, runtime, transfer
 from PIL import Image
 from tqdm import tqdm
 
@@ -81,17 +81,26 @@ def letterbox(image, height, width):
 
 
 class Magi2Model:
-    def __init__(self, model_filename, model_type, base_model_type, model_def, text_encoder_filename=None, save_quantized=False, VAE_dtype=torch.bfloat16, **kwargs):
+    def __init__(self, model_filename, model_type, base_model_type, model_def, text_encoder_filename=None, save_quantized=False, VAE_dtype=torch.bfloat16, submodel_no_list=None, **kwargs):
         self.device = torch.device("cuda")
         self.model_def, self.model_type, self.base_model_type = model_def, model_type, base_model_type
         self._interrupt = False
         folder = model_def["text_encoder_folder"]
-        tokenizer_folder = fl.locate_folder(folder)
-        self.tokenizer = te.load_tokenizer(tokenizer_folder)
+        tokenizer_folder = os.path.dirname(fl.locate_file(f"{folder}/config.json"))
+        self.full = bool(model_def.get("magi2_full"))
+        if self.full:
+            from transformers import AutoTokenizer
+            self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_folder, padding_side="right", local_files_only=True)
+        else:
+            self.tokenizer = te.load_tokenizer(tokenizer_folder)
         with open(os.path.join(tokenizer_folder, "config.json"), encoding="utf-8") as f:
             encoder_config = Qwen3_5TextConfig(**json.load(f))
+        encoder_class = TextEncoder
+        if self.full:
+            from .full.vision import JointTextEncoder
+            encoder_class = JointTextEncoder
         with init_empty_weights():
-            self.text_encoder = TextEncoder(encoder_config)
+            self.text_encoder = encoder_class(encoder_config)
         offload.load_model_data(self.text_encoder, text_encoder_filename, writable_tensors=False, default_dtype=torch.bfloat16, fused_split_map=self.text_encoder.split_linear_modules_map)
         self.text_encoder.eval().requires_grad_(False)
 
@@ -113,10 +122,29 @@ class Magi2Model:
                 from wgp import save_quantized_model
                 save_quantized_model(self.refiner, model_type, paths[0], torch.bfloat16, None)
             return
-        with init_empty_weights():
-            self.transformer = Magi2PreviewTransformer()
-        # Stored dtypes are the runtime ones (bf16 linears, fp32 norms / mHC / router / adapters, NVFP4 experts): nothing is recast
-        offload.load_model_data(self.transformer, paths[0], writable_tensors=False, default_dtype=None, preprocess_sd=split_modality_weights(self.transformer))
+        if self.full:
+            from .full.transformer import FullTransformer, load_shards, prepare_weights
+            from .magi2_handler import FULL_FOLDER
+            from shared.utils.hf import remaining_checkpoint_urls
+            with init_empty_weights(include_buffers=True):
+                self.transformer = FullTransformer()
+            folder = model_def.get("checkpoint_folder", FULL_FOLDER)
+            index = fl.locate_file(f"{folder}/model.safetensors.index.json") if remaining_checkpoint_urls(paths[0]) else None
+            modules = []
+            if submodel_no_list and len(submodel_no_list) == len(paths):
+                modules = [path for path, number in zip(paths, submodel_no_list) if number == 0]
+                paths = [path for path, number in zip(paths, submodel_no_list) if number != 0]
+            offload.load_model_data(self.transformer, load_shards(paths[0], index, modules), default_dtype=None, preprocess_sd=prepare_weights,
+                                    fused_split_map=self.transformer.split_map())
+            if model_def.get("single_term_activations"):
+                from shared.qtypes import use_single_term
+                use_single_term(self.transformer)
+            if torch.cuda.is_available():
+                self.transformer.limit_memory(runtime.vram_capacity())
+        else:
+            with init_empty_weights():
+                self.transformer = Magi2PreviewTransformer()
+            offload.load_model_data(self.transformer, paths[0], writable_tensors=False, default_dtype=None, preprocess_sd=split_modality_weights(self.transformer))
         self.transformer.eval().requires_grad_(False)
         self.transformer._convertWeightsFloatTo = None
         lock_stored_dtypes(self.transformer)
@@ -131,7 +159,14 @@ class Magi2Model:
             if self.refiner is not None:
                 save_quantized_model(self.refiner, model_type, paths[1], torch.bfloat16, None, submodel_no=2)
 
-        self.audio_vae = SAAudioFeatureExtractor(device="cpu", model_path=fl.locate_folder("stable-audio-open-1.0"))
+        if self.full:
+            from .full.audio import load_codec
+            self.audio_encoder, self.audio_vae = load_codec(fl.locate_file(f"{FULL_FOLDER}/pretrained_weight/ear_vae_44k.pyt"),
+                                                           fl.locate_file(f"{folder}/audio_latent_stats.safetensors"))
+            self.audio_encoder._interrupt_check = interrupt_checker(self)
+            self.audio_vae._interrupt_check = interrupt_checker(self)
+        else:
+            self.audio_vae = SAAudioFeatureExtractor(device="cpu", model_path=fl.locate_folder("stable-audio-open-1.0"))
 
     def _load_refiner(self, path):
         with init_empty_weights():
@@ -148,7 +183,11 @@ class Magi2Model:
         self._interrupt = self.text_encoder._interrupt = True
 
     def _encode(self, prompts):
-        return self.text_encoder_cache.encode(lambda items: te.encode(self.text_encoder, self.tokenizer, items), prompts, device=self.device, parallel=True)
+        if self.full:
+            from .full.sampling import encode
+        else:
+            encode = te.encode
+        return self.text_encoder_cache.encode(lambda items: encode(self.text_encoder, self.tokenizer, items), prompts, device=self.device, parallel=True)
 
     def _encode_reference(self, image, height, width):
         """The image letterboxed at its own aspect with its long edge at the clip's, VAE-encoded: one clean latent frame [48, 1, h, w]."""
@@ -184,9 +223,22 @@ class Magi2Model:
     @generation_progress
     def generate(self, seed=None, input_prompt="", n_prompt="", sampling_steps=100, image_start=None, frame_num=125, height=512, width=896,
                  guide_scale=5.0, audio_cfg_scale=7.0, shift=7.0, callback=None, joint_pass=True, VAE_tile_size=None, video_guide=None,
-                 fit_into_canvas=None, **kwargs):
+                 fit_into_canvas=None, fps=PREVIEW_FPS, sample_solver="euler", image_refs_relative_size=0,
+                 original_input_ref_images=None, input_ref_images=None, video_prompt_type="", video_guide2=None, video_guide3=None,
+                 audio_prompt_type="", audio_guide=None, audio_guide2=None, audio_guide3=None, **kwargs):
         self._interrupt = self.text_encoder._interrupt = False
-        generator = torch.Generator(device=self.device).manual_seed(int(seed if seed is not None and seed >= 0 else torch.seed() % (2**32 - 1)))
+        seed = int(seed if seed is not None and seed >= 0 else torch.seed() % (2**32 - 1))
+        if self.full:
+            try:
+                from .full.references import reference_inputs
+                refs = reference_inputs(dict(video_prompt_type=video_prompt_type, video_guide=video_guide, video_guide2=video_guide2,
+                                             video_guide3=video_guide3, audio_prompt_type=audio_prompt_type, audio_guide=audio_guide,
+                                             audio_guide2=audio_guide2, audio_guide3=audio_guide3), original_input_ref_images or input_ref_images)
+                return self._generate_full(input_prompt, image_start, seed, width, height, frame_num, float(fps), int(sampling_steps),
+                                           float(shift), callback, VAE_tile_size, sample_solver, refs, image_refs_relative_size)
+            except (GenerationAborted, MagiAbortRequested):
+                return None
+        generator = torch.Generator(device=self.device).manual_seed(seed)
         if self.refiner_only:
             return self._refine_video(video_guide, height, width, fit_into_canvas, input_prompt, n_prompt, int(sampling_steps), float(guide_scale), float(shift), generator, callback, VAE_tile_size)
         latent_frames = (round(SECONDS * VIDEO_FPS) - 1) // 8 + 1
@@ -247,6 +299,72 @@ class Magi2Model:
                 return None
         return self._decode(latent, audio_latent, VAE_tile_size)
 
+    def _encode_full_references(self, refs, tile, output_pixels, image_refs_relative_size):
+        from .full.references import References, load_reference_audio, prepare_reference_image, prepare_reference_video
+        def encode_visual(sources, prepare, label, pixel_budget):
+            latents = []
+            for index, source in enumerate(sources, 1):
+                if self._interrupt:
+                    raise GenerationAborted
+                set_phase_status(f"Encoding {label} Reference {index}/{len(sources)}")
+                pixels = torch.from_numpy(prepare(source, pixel_budget=pixel_budget)).permute(3, 0, 1, 2).to(device=self.device, dtype=torch.float32)
+                pixels.div_(127.5).sub_(1)
+                latents.append(self.vae.encode([pixels.to(self.vae.dtype)], tile_size=tile)[0].float())
+                del pixels
+            return tuple(latents)
+
+        audios = []
+        for index, (path, parent) in enumerate(zip(refs.audios, refs.parents), 1):
+            if self._interrupt:
+                raise GenerationAborted
+            set_phase_status(f"Encoding Audio Reference {index}/{len(refs.audios)}")
+            waveform = torch.from_numpy(load_reference_audio(path, own_track=parent >= 0))
+            audios.append(self.audio_encoder(waveform.to(self.device)))
+        image_pixels = int(output_pixels * image_refs_relative_size / 100) if refs.images else 0
+        return References(encode_visual(refs.images, prepare_reference_image, "Image", image_pixels),
+                          encode_visual(refs.videos, prepare_reference_video, "Video", output_pixels), tuple(audios), refs.parents)
+
+    def _generate_full(self, prompt, image, seed, width, height, frames, fps, steps, shift, callback, tile, sample_solver="euler", refs=None,
+                       image_refs_relative_size=0):
+        from .full.prompts import render_caption
+        from .full.sampling import denoise
+
+        prompt = render_caption(prompt)
+        if refs:
+            from .full.vision import encode_prompt
+            refs.validate()
+            # A prompt alone cannot identify conditioning from different media.
+            text = encode_prompt(self.text_encoder, self.tokenizer, refs.prompt(prompt), refs, interrupt_checker(self))
+            refs = self._encode_full_references(refs, tile, width * height, image_refs_relative_size)
+        else:
+            text, = self._encode([prompt])
+        first_frame = None
+        if image is not None:
+            set_phase_status("Encoding First Frame")
+            pixels = image.to(device=self.device, dtype=self.vae.dtype)
+            if pixels.shape[-2:] != (height, width):
+                pixels = F.interpolate(pixels[None].float(), size=(height, width), mode="bicubic", align_corners=False, antialias=True)[0].clamp_(-1, 1)
+            first_frame = self.vae.encode([pixels.unsqueeze(1)], tile_size=tile)[0].float()
+            del pixels
+        latent, audio = denoise(self.transformer, text, first_frame, seed=seed, width=width, height=height, frames=frames, fps=fps,
+                                steps=steps, shift=shift, sample_solver=sample_solver, callback=callback, interrupted=interrupt_checker(self), refs=refs)
+        del text, first_frame, refs
+        if self._interrupt:
+            return None
+        video = self._decode_video(latent, tile)
+        if self._interrupt:
+            return None
+        if fps == 25 and video.shape[1] == frames - 1:
+            output = video.new_empty((video.shape[0], frames, *video.shape[2:]))
+            transfer.ram_copy_(output[:, :-1], video)
+            transfer.ram_copy_(output[:, -1:], video[:, -1:])
+            video = output
+        elif video.shape[1] > frames:
+            video = video[:, :frames]
+        set_phase_status("Audio VAE Decoding")
+        samples = self.audio_vae(audio)[:round(frames * 44100 / fps)].float().cpu().numpy()
+        return {"x": video, "audio": samples, "audio_sampling_rate": 44100}
+
     def _refine_video(self, video_path, height, width, fit_into_canvas, prompt, n_prompt, steps, scale, shift, generator, callback, VAE_tile_size):
         """The refiner alone on a MAGI-2 preview, the Control Video, read here from its file (WanGP does not preprocess it) at the
         preview's 12.5 fps. The output takes the source's aspect ratio within the requested size (WanGP's canvas fitting); the frames
@@ -256,7 +374,7 @@ class Magi2Model:
         count = round(SECONDS * PREVIEW_FPS)
         frames = decode_video_frames_ffmpeg(video_path, 0, count, target_fps=PREVIEW_FPS)  # uint8 [T, H, W, C]
         if frames.shape[0] < count:
-            raise ValueError(f"The Control Video holds {frames.shape[0] / PREVIEW_FPS:.1f} s: MAGI-2 previews last {SECONDS:.0f} s")
+            raise ValueError(f"The Control Video lasts {frames.shape[0] / PREVIEW_FPS:.1f} s. MAGI-2 Refiner requires a {SECONDS:.0f} s clip.")
         source_h, source_w = frames.shape[1:3]
         output_size = calculate_new_dimensions(height, width, source_h, source_w, fit_into_canvas)
         if fit_into_canvas == 2:  # crop mode: the source's centre at the output's aspect ratio

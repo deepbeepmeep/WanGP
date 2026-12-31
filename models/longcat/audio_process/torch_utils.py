@@ -17,6 +17,8 @@ import torchvision
 
 import gc
 
+from shared import media_process
+
 def torch_gc():
     gc.collect()
 
@@ -143,7 +145,7 @@ def get_audio_duration(audio_path):
         "-show_entries", "format=duration",
         audio_path,
     ]
-    out = subprocess.check_output(cmd, stdin=subprocess.DEVNULL)
+    out = media_process.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True).stdout
     info = json.loads(out)
     return float(info["format"]["duration"])
 
@@ -178,7 +180,7 @@ def save_video_ffmpeg(gen_video_samples, save_path, audio_path, fps=25, quality=
         f'{duration}',
         save_path_crop_audio,
     ]
-    subprocess.run(final_command, stdin=subprocess.DEVNULL, check=True)
+    media_process.run(final_command, stdin=subprocess.DEVNULL, check=True)
 
     # crop video according to audio length
     crop_audio_duration = get_audio_duration(save_path_crop_audio)
@@ -192,7 +194,7 @@ def save_video_ffmpeg(gen_video_samples, save_path, audio_path, fps=25, quality=
         "-c:a", "copy",
         save_path_crop_tmp,
     ]
-    subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True)
+    media_process.run(cmd, stdin=subprocess.DEVNULL, check=True)
 
     # generate video with audio
     save_path = save_path + ".mp4"
@@ -209,7 +211,7 @@ def save_video_ffmpeg(gen_video_samples, save_path, audio_path, fps=25, quality=
             "-shortest",
             save_path,
         ]
-        subprocess.run(final_command, stdin=subprocess.DEVNULL, check=True)
+        media_process.run(final_command, stdin=subprocess.DEVNULL, check=True)
     else:
         final_command = [
             "ffmpeg",
@@ -225,7 +227,7 @@ def save_video_ffmpeg(gen_video_samples, save_path, audio_path, fps=25, quality=
             "-shortest",
             save_path,
         ]
-        subprocess.run(final_command, stdin=subprocess.DEVNULL, check=True)
+        media_process.run(final_command, stdin=subprocess.DEVNULL, check=True)
         
     os.remove(save_path_tmp)
     os.remove(save_path_crop_tmp)

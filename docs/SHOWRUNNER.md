@@ -426,6 +426,8 @@ To follow its work more closely, turn on **Show the Deepy tab** in **Settings**:
 The panel starts open on a large screen and folded on a small one, and then stays as you left it: its arrow or the D key fold it to a strip of
 icons, which also shows when the showrunner is working or waiting for you. While it is folded, double-click a shot to open it, or click an icon.
 
+Use **+** beside the Showrunner message box to attach a script, shot list or other document. You can also drop documents onto the production. The files appear above the message box for your next note. Select a filename to download it or **×** to detach it. The production keeps the originals, including when you duplicate or export it. See [supported documents](DEEPY.md#attach-documents-in-deepy-prime).
+
 In the Showrunner tab, write in plain language ("faster cuts in the chorus", "make shot 3 at night"): while it works, your message reaches it at
 its next step; otherwise it starts working on it. To ask for something once it has finished, without changing what it is doing, use the clock
 button beside **Send** (or Ctrl+Enter): the message waits above the input and starts as a task of its own when the current one ends well. Several
@@ -438,6 +440,8 @@ During a long wait, the line above the input tells a slow step from a stuck one:
 can answer. Rest the pointer on it for Deepy's speed in tokens per second and how full its context is; the Deepy tab shows them under its window.
 
 Deepy keeps your latest conversations ready in RAM, so that it answers quickly when you come back to a production (**KV Caches Kept in RAM** in Configuration > Deepy / Prompt Enhancer > KV Cache, 2 by default). When this production's is no longer there, Deepy reads the conversation again, which can take up to a minute, and a bar in the Showrunner tab shows how far it has got.
+
+To review a saved production chat during another render, choose **Showrunner** in Deepy Prime's **History**. You can browse the conversation, media and files without changing your active chat. **Open in Showrunner** takes you to the production in a new tab.
 
 **Pause** stops the showrunner after its current step (the shot or voice it is generating is finished and kept) and frees the GPU for
 other work: WanGP's models and Deepy's leave the video memory. **Pause now** also stops what it is generating; that shot is generated

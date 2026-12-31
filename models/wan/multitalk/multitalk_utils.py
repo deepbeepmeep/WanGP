@@ -17,6 +17,8 @@ import binascii
 import os.path as osp
 from mmgp.offload import get_cache, clear_caches
 
+from shared import media_process
+
 VID_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv")
 ASPECT_RATIO_627 = {
      '0.26': ([320, 1216], 1), '0.38': ([384, 1024], 1), '0.50': ([448, 896], 1), '0.67': ([512, 768], 1), 
@@ -296,7 +298,7 @@ def save_video_ffmpeg(gen_video_samples, save_path, vocal_audio_list, fps=25, qu
         f'{duration}',
         save_path_crop_audio,
     ]
-    subprocess.run(final_command, stdin=subprocess.DEVNULL, check=True)
+    media_process.run(final_command, stdin=subprocess.DEVNULL, check=True)
 
     save_path = save_path + ".mp4"
     if high_quality_save:
@@ -312,7 +314,7 @@ def save_video_ffmpeg(gen_video_samples, save_path, vocal_audio_list, fps=25, qu
             "-shortest",
             save_path,
         ]
-        subprocess.run(final_command, stdin=subprocess.DEVNULL, check=True)
+        media_process.run(final_command, stdin=subprocess.DEVNULL, check=True)
         os.remove(save_path_tmp)
         os.remove(save_path_crop_audio)
     else:
@@ -330,7 +332,7 @@ def save_video_ffmpeg(gen_video_samples, save_path, vocal_audio_list, fps=25, qu
             "-shortest",
             save_path,
         ]
-        subprocess.run(final_command, stdin=subprocess.DEVNULL, check=True)
+        media_process.run(final_command, stdin=subprocess.DEVNULL, check=True)
         os.remove(save_path_tmp)
         os.remove(save_path_crop_audio)
 

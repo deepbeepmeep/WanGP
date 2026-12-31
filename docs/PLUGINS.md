@@ -24,6 +24,8 @@ Each row counts a file as **Shared** if it has an owner outside that branch. A f
 
 **Delete Exclusive** removes the files marked **Unique**. On the **System** tab, this keeps all model files. On the **Models** tab, the confirmation warns you when a System tool uses files you are about to remove. The tool may need to download them again. **Delete All** also removes shared files.
 
+After either deletion, Models Manager updates the tree and disk usage while keeping your tab, filters and expanded branches. If the selected row disappears, a nearby row takes its place on screen.
+
 Apps and plugins use the same Plugin system described below. Developer APIs, Plugin identifiers and installation folders keep their existing names.
 
 ## Table of Contents
@@ -603,6 +605,22 @@ For custom artwork, pass `picker_svg` (SVG text) alongside `icon` in `register_w
 
 An optional `legacy_title=...` callback receives `(folder, name)` at startup. Return a replacement only for a recognizable old automatic name. Return `None` to keep the current name. WanGP skips galleries marked as renamed by the user. For projects whose title changes, `ensure_workspace(name, folder, rename=True)` updates the automatic label while preserving user renames.
 
+**Deepy History.** To show saved Prime conversations under the same workspace filter, pass `history_sessions=self.history_sessions` to `register_workspace_provider`. The callback receives a tuple of owned gallery folders. Yield zero or more `WorkspaceSession` entries per folder. A gallery may serve several conversations. The browser asks for one gallery again when opening an item, so return only current entries for the supplied folders.
+
+The History filter uses the provider's workspace icon and picker artwork. Each session shows its gallery's icon, including any custom emoji the user chose.
+
+```python
+from shared.utils.plugins import WorkspaceSession
+
+def history_sessions(self, folders):
+    for folder in folders:
+        project = folder.parent
+        yield WorkspaceSession(folder, project / "session", "#/project/" + project.name,
+                               documents=project / "documents")
+```
+
+Use absolute paths. The second argument is the Deepy `session_dir`. The optional fragment opens that project in your registered web app. Use `title=` to override the saved title and `documents=` to include a project folder intended for the user in **Files**. Keep the callback read only and inexpensive. Deepy reads saved snapshots without starting a job. History permits copying items out. The plugin retains control over resuming, renaming and deleting its sessions.
+
 When deletion starts inside your app, wrap the deletion of the last session using a gallery in `deleting_workspace`. The context checks for active work before deletion and removes the gallery entry on success. Raise an exception if deletion fails. Keep this wrapper out of the callback returned by `prepare_delete`, where WanGP already manages the entry.
 
 ```python
@@ -745,6 +763,7 @@ To embed an interactive window directly, use the lower-level iframe API.
 | `avatars=0` | No name beside the messages. |
 | `stop=0` | No Pause and Stop on the status line. |
 | `actions=0` | No buttons on the messages. |
+| `actions=copy` | Show only Copy request on user messages. Set `copyRequests: true` in `mountDeepyChat` for this option. |
 | `compact=0` | Every step shown, instead of grouped under each answer. |
 | `wide=1` | Messages use the whole width, for a narrow panel. |
 | `font=0.84` | Text size. |

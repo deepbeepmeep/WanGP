@@ -15,6 +15,7 @@ import pyloudnorm as pyln
 import numpy as np
 from einops import rearrange
 import math
+from shared import media_process
 from shared.utils import files_locator as fl 
 
 def custom_init(device, wav2vec):    
@@ -119,7 +120,7 @@ def extract_audio_from_video(filename, sample_rate):
         "2",
         str(raw_audio_path),
     ]
-    subprocess.run(ffmpeg_command, stdin=subprocess.DEVNULL, check=True)
+    media_process.run(ffmpeg_command, stdin=subprocess.DEVNULL, check=True)
     human_speech_array, sr = librosa.load(raw_audio_path, sr=sample_rate)
     human_speech_array = loudness_norm(human_speech_array, sr)
     os.remove(raw_audio_path)

@@ -33,7 +33,8 @@ def _stage(group, stacks):
             custom = frame
     site = site or custom
     if site and pooled < 2:
-        return site, bool(pooled)
+        reason = group.get("pooled_reason")
+        return site, bool(pooled or reason), reason
 
 
 def _snapshots(report):
@@ -63,14 +64,16 @@ def candidates(report, min_mib=MIN_MIB):
             if stage:
                 total, module = sites.get(stage, (0, group["module"]))
                 sites[stage] = total + size, module
-        for (site, fallback), (ordinary, module) in sites.items():
+        for (site, fallback, reason), (ordinary, module) in sites.items():
             overlap = min(idle, ordinary)
-            key = phase["name"], site, fallback
+            key = phase["name"], site, fallback, reason
             if overlap < min_mib * MiB or overlap <= best.get(key, {}).get("overlap_bytes", 0):
                 continue
             best[key] = dict(model=phase["name"], peak=kind, module=module, site=site, pooled_fallback=fallback,
                              pool=[pool["pool_first"], pool["pool_second"]], idle_bytes=idle,
                              ordinary_bytes=ordinary, overlap_bytes=overlap)
+            if reason:
+                best[key]["pooled_reason"] = reason
     if not seen:
         return None
     return sorted(best.values(), key=lambda row: -row["overlap_bytes"])
@@ -81,9 +84,10 @@ def describe(rows):
     for row in rows or ():
         stage = row["module"] or row["model"]
         action = "inspect pooled() fallback and graph readiness" if row["pooled_fallback"] else "test cuda_graphs.pooled()"
+        detail = f"pooled() fallback ({row['pooled_reason']})" if row.get("pooled_reason") else f"Next, {action}"
         flags.append(f"Idle graph memory at {stage} ({row['site']}, {row['peak']} peak). "
                      f"{row['ordinary_bytes'] / MiB:.1f} MiB eager, {row['idle_bytes'] / MiB:.1f} MiB idle, "
-                     f"{row['overlap_bytes'] / MiB:.1f} MiB overlap. Next, {action}.")
+                     f"{row['overlap_bytes'] / MiB:.1f} MiB overlap. {detail}.")
     if flags:
         lines = ["## Eager allocations beside idle CUDA graph memory", ""] + ["- " + flag for flag in flags] + [
             "", "Overlap bounds the observed opportunity. Verify the lifetime of each buffer and measure the reserved peak again. "

@@ -1,0 +1,17 @@
+{
+    "model": {
+        "name": "MAGI-2 Full 482B Q1.5",
+        "visible": false,
+        "architecture": "magi2_full",
+        "description": "Generates video with synchronized stereo sound from text or a starting image. The full model renders directly at 540p or 720p. QTIP-1.5-Mix uses 113 GB for the transformer and may soften fine details.",
+        "URLs": [
+            "https://huggingface.co/Alissonerdx/MAGI-2-ComfyUI/resolve/main/magi2_qtip_15_mix.safetensors"
+        ]
+    },
+    "prompt": "A red fox trots through fresh snow in a pine forest. The camera tracks beside it at ground level. The fox stops, turns its head toward the camera and flicks an ear. Snow crunches with each step, then only the wind in the branches remains.",
+    "overrides": "memory_profile=0",
+    "num_inference_steps": 16,
+    "flow_shift": 7.0,
+    "resolution": "896x512",
+    "video_length": 125
+}

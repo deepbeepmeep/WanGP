@@ -40,7 +40,7 @@ export function mountBin(root) {
       render();
     };
     const drop = root.querySelector('#bin-drop');
-    drop.onclick = async () => { const files = await pickFiles('image/*,video/*,' + AUDIO_ACCEPT); if (files.length) actions.upload(files, 'bin'); };
+    drop.onclick = async () => { const files = await pickFiles(['image/*', 'video/*', AUDIO_ACCEPT, ...window.deepyDocumentTypes].join(',')); if (files.length) actions.upload(files, 'bin'); };
     root.querySelectorAll('[data-bin]').forEach(element => {
       element.ondragstart = event => { event.dataTransfer.setData(BIN_TYPE, element.dataset.bin); event.dataTransfer.effectAllowed = 'copy'; };
       element.onclick = event => {  // a drag fires no click

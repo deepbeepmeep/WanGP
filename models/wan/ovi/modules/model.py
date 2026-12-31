@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
+from shared import attention_kit
 from shared.attention import pay_attention
 from ...modules.model import frame_modulation, modulate_frames
 
@@ -277,23 +278,13 @@ class WanSelfAttention(nn.Module):
 
 
 class WanT2VCrossAttention(WanSelfAttention):
-    def qkv_fn(self, x, context):
-        b, n, d = x.size(0), self.num_heads, self.head_dim
-
-        # compute query, key, value
-        q = self.norm_q(self.q(x)).view(b, -1, n, d)
-        k = self.norm_k(self.k(context)).view(b, -1, n, d)
-        v = self.v(context).view(b, -1, n, d)
-
-        return q, k, v
-
-    def forward(self, x, context, context_lens):
-        raise Exception("this code is never executed, you should not be here")
+    def forward(self, x, context, text_layer=None):
+        # The fusion bridge and optional image attention share this query.
+        q = self.norm_q(self.q(x)).unflatten(-1, (self.num_heads, self.head_dim))
+        return q, attention_kit.text_cross_attention(q, context, self.k, self.v, self.norm_k, text_layer, recycle_q=False)
 
 
-
-class WanI2VCrossAttention(WanSelfAttention):
-
+class WanI2VCrossAttention(WanT2VCrossAttention):
     def __init__(self,
                  dim,
                  num_heads,
@@ -309,24 +300,14 @@ class WanI2VCrossAttention(WanSelfAttention):
         self.norm_k_img = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
         self.additional_emb_length = additional_emb_length
 
-    def qkv_fn(self, x, context):
-        context_img = context[:, : self.additional_emb_length]
-        context = context[:, self.additional_emb_length :]
-        b, n, d = x.size(0), self.num_heads, self.head_dim
-
-        # compute query, key, value
-        q = self.norm_q(self.q(x)).view(b, -1, n, d)
-        k = self.norm_k(self.k(context)).view(b, -1, n, d)
-        v = self.v(context).view(b, -1, n, d)
-        k_img = self.norm_k_img(self.k_img(context_img)).view(b, -1, n, d)
-        v_img = self.v_img(context_img).view(b, -1, n, d)
-
-        return q, k, v, k_img, v_img
-
-
-    def forward(self, x, context, context_lens):
-        raise Exception("this code is never executed, you should not be here")
-
+    def forward(self, x, context, text_layer=None):
+        image = context[:, :self.additional_emb_length]
+        q, out = super().forward(x, context[:, self.additional_emb_length:], text_layer)
+        k = self.norm_k_img(self.k_img(image)).unflatten(-1, q.shape[2:])
+        v = self.v_img(image).unflatten(-1, q.shape[2:])
+        tensors = [q, k, v]
+        del k, v
+        return q, out.add_(pay_attention(tensors))
 
 
 WAN_CROSSATTENTION_CLASSES = {

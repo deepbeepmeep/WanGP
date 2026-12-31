@@ -62,12 +62,13 @@ class WearAct:
         text = self.text_cache.encode(encode, [prompt], device=device)[0]
         check_abort()
         # The bias of the projection of each padded row is part of the text context.
+        text_tokens = len(text)
         text = torch.nn.functional.pad(text, (0, 0, 0, self.transformer.text_len - len(text)))
         garment = ImageOps.pad(photo.convert("RGB"), size, method=Image.Resampling.BILINEAR, color=0)
         ref = self.vae.encode([live_edit.video_tensor(np.array(garment)[None], self.vae.device)], tile_size=tile)[0]
         check_abort()
         set_phase_status("Preparing Garment Reference")
-        self.transformer.open_cache(size[1], size[0], device, torch.bfloat16, precision, latents_per_update=step // 4)
+        self.transformer.open_cache(size[1], size[0], device, torch.bfloat16, precision, latents_per_update=step // 4, text_tokens=text_tokens)
         self.transformer(ref[None].to(device, torch.bfloat16), -1, text=text[None].to(torch.bfloat16))
 
     def _denoise(self, source, chunk, noise_rng, step_rng, previous=None):

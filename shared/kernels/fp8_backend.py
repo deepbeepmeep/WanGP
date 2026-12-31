@@ -4,8 +4,8 @@
 - pytorch: each weight is dequantized whole (copies of its size in 16 bits) before a 16-bit matmul;
 - triton: weight-only Triton matmul (fp8_w8a16_triton): FP8 weight tiles decoded in registers, no copy of the weight, same values as
   pytorch up to the order of the sums;
-- cuda: FP8 tensor cores (torch._scaled_mm, cuBLASLt, RTX 40xx and later): the activations are also quantized to FP8 (one scale per
-  call), fastest, lower precision;
+- cuda: FP8 tensor cores (torch._scaled_mm, cuBLASLt, RTX 40xx and later): one activation scale per call, or on Blackwell
+  with approximate kernels allowed, globally scaled MXFP8 with one scale per 32 values when faster for this shape;
 - auto: the fastest available (cuda, then triton, then pytorch), as WanGP's FP8 checkpoints used FP8 tensor cores before.
 Block-scaled FP8 weights (shared.qtypes.block_scaled: one scale per 128 x 128 block, or per output channel and 128-element block of K)
 run on WGPKernels' FP8 GEMMs with E4M3 activations (quantized per row and 128 columns, approximate) under the cuda choice, else with
@@ -13,6 +13,8 @@ run on WGPKernels' FP8 GEMMs with E4M3 activations (quantized per row and 128 co
 kernel (shared.kernels.fp8_block_triton), on every GPU including those without FP8 tensor cores; without a precise kernel, the E4M3
 kernels when the precision setting allows approximate kernels; the pytorch choice dequantizes them per call.
 A choice this GPU cannot run gives way to the next one (cuda -> triton -> pytorch), and the kernels in use are printed."""
+import functools
+
 import torch
 from torch._subclasses.fake_tensor import is_fake
 
@@ -126,11 +128,55 @@ def _cuda_runs(weight, x):
     return scaled_fp8._scaled_mm_available(weight.dtype) and weight.shape[0] % 16 == 0 and weight.shape[1] % 16 == 0 and weight.is_contiguous()
 
 
+@functools.cache
+def _mx_backend(device_index):
+    """Optional CUDA block-scaled GEMM. Keep ordinary FP8 usable without Triton or E8M0."""
+    from shared.kernels.dispatch import capability
+    if (torch.version.cuda is None or not hasattr(torch, "float8_e8m0fnu")
+            or tuple(map(int, torch.__version__.split(".")[:2])) < (2, 8)
+            or tuple(map(int, torch.version.cuda.split(".")[:2])) < (12, 8)
+            or capability(device_index) not in ((10, 0), (10, 3), (12, 0), (12, 1))):
+        return None
+    try:
+        from shared.qtypes import fp8_mx
+    except ImportError:
+        return None
+    return fp8_mx if fp8_mx.cublas.library() is not None else None
+
+
+def _mx_projection(x, weight_t, scale, bias, dtype):
+    from shared.kernels import kernel_policy
+    if (kernel_policy.allow_approximate() and not torch.is_grad_enabled()
+            and weight_t.dtype == torch.float8_e4m3fn and dtype in (torch.float16, torch.bfloat16)
+            and x.is_cuda and 0 < x.numel() < 2**31 and not torch.compiler.is_compiling() and not is_fake(x)
+            and x.ndim == weight_t.ndim == 2 and x.dtype == dtype and x.is_contiguous()
+            and x.device == weight_t.device == scale.device and scale.numel() == 1
+            and x.shape[1] == weight_t.shape[0] and weight_t.stride() == (1, x.shape[1])
+            and x.shape[1] % 128 == 0 and weight_t.shape[1] > 0 and weight_t.shape[1] % 128 == 0
+            and weight_t.data_ptr() % 16 == 0
+            and (bias is None or (bias.device == x.device and bias.dtype == dtype and bias.shape == (weight_t.shape[1],)
+                                  and bias.is_contiguous() and bias.data_ptr() % 16 == 0))):
+        return _mx_backend(x.device.index)
+    return None
+
+
+def cuda_scaled_mm(x, weight_t, scale, bias, dtype, *, per_tensor):
+    """Both the eager scaled checkpoint and the CUDA custom op arrive here with a contiguous activation."""
+    from shared.qtypes.scaled_fp8 import _scaled_mm_rows
+    mx = _mx_projection(x, weight_t, scale, bias, dtype) if per_tensor else None
+    if mx is not None and mx.preferred(x, weight_t, scale, bias, _scaled_mm_rows):
+        result = mx.linear(x, weight_t, scale, bias)
+        if result is not None:
+            return result
+    return _scaled_mm_rows(x, weight_t, scale, bias, dtype)
+
+
 def _cuda_linear(x, weight, scale, bias):
-    """FP8 tensor cores: x quantized to FP8 with one scale, the weight scale applied by cuBLASLt (one value) or to the output."""
+    """FP8 tensor cores with a scalar checkpoint scale, or per-channel scales applied to the output."""
     from shared.qtypes import scaled_fp8
     scale_b, output_scale = scaled_fp8._scaled_mm_weight_scale(scale.reshape(-1) if scale.numel() > 1 else scale, weight)
-    out = scaled_fp8._scaled_mm_rows(x.contiguous(), weight.t(), scale_b.to(torch.float32), bias if output_scale is None else None, x.dtype)
+    out = cuda_scaled_mm(x.contiguous(), weight.t(), scale_b.to(torch.float32), bias if output_scale is None else None, x.dtype,
+                         per_tensor=output_scale is None)
     if output_scale is not None:
         out.mul_(output_scale.to(out.dtype).view(1, -1))
         if bias is not None:
@@ -232,14 +278,22 @@ class _FP8RowProjection:
             mode = "pytorch"
         elif mode == "cuda" and ((scaled and weight._force_full_precision_mm) or not _cuda_runs(weight._data, weight._data)):
             mode = "triton"
-        return "fp8_rows", mode, weight.dtype, weight._data.dtype
+        key = "fp8_rows_channel" if mode == "cuda" and weight._scale.numel() != 1 else "fp8_rows"
+        return key, mode, weight.dtype, weight._data.dtype
 
     @staticmethod
     def prepare(module, x):
         from shared.qtypes.scaled_fp8 import _quantize_activation
         _, mode, dtype, fp8_dtype = _FP8RowProjection.key(module)
         x = x.to(dtype).contiguous()
-        return (*_quantize_activation(x, fp8_dtype), dtype) if mode == "cuda" else x
+        if mode != "cuda":
+            return x
+        weight = module.qweight
+        wt = weight._data.t()
+        mx = _mx_projection(x, wt, weight._scale, module.bias, dtype)
+        if mx is not None and mx.preferred(x, wt, weight._scale.float(), module.bias, _quantize_activation, shared=True):
+            return mx.prepare_shared(x)
+        return (*_quantize_activation(x, fp8_dtype), dtype)
 
     @staticmethod
     def block_form(module, rows):
@@ -254,24 +308,50 @@ class _FP8RowProjection:
         return q, scales, _FP8RowProjection.key(module)[2]
 
     @staticmethod
+    def head_loop_unit(module):
+        from shared.qtypes import scaled_fp8
+        return scaled_fp8.head_loop_unit(module, _FP8RowProjection.key(module))
+
+    @staticmethod
+    def loop_projection(module):
+        from shared.qtypes import scaled_fp8
+        return scaled_fp8.loop_projection(module, _FP8RowProjection.key(module), _FP8RowProjection._project)
+
+    @staticmethod
     def rows(module, prepared, start, stop):
-        from shared.qtypes.scaled_fp8 import _scaled_mm_weight_scale
         weight = module.qweight
         data = weight._data[start:stop]
         scale = weight._scale if weight._scale.numel() == 1 else weight._scale.reshape(-1)[start:stop]
         bias = None if module.bias is None else module.bias[start:stop]
-        mode = _FP8RowProjection.key(module)[1]
+        return _FP8RowProjection._project(prepared, _FP8RowProjection.key(module)[1], data, scale, bias)
+
+    @staticmethod
+    def _project(prepared, mode, data, scale, bias, out=None):
+        from shared.qtypes.scaled_fp8 import _scaled_mm_weight_scale
         if mode == "cuda":
-            x, xs, dtype = prepared
-            count = stop - start
+            count = data.shape[0]
             ws, output_scale = _scaled_mm_weight_scale(scale, data)
+            if len(prepared) == 4:
+                from shared.qtypes import fp8_mx
+                if (count and count % 128 == 0 and output_scale is None and data.data_ptr() % 16 == 0
+                        and (bias is None or bias.is_contiguous() and bias.data_ptr() % 16 == 0)):
+                    y = fp8_mx.shared_linear(prepared, data.t(), ws, bias, out=out)
+                    if y is not None:
+                        return y
+                prepared = fp8_mx.tensor_rows(prepared)
+            x, xs, dtype = prepared
             # cuBLASLt requires an aligned N; pad only the requested row range.
             if count % 16:
                 padded = data.new_zeros(((count + 15) // 16 * 16, data.shape[1]))
                 padded[:count].copy_(data)
                 data = padded
-            fused_bias = bias if output_scale is None and dtype != torch.float32 and count % 16 == 0 else None
-            out = torch._scaled_mm(x, data.t(), xs, ws.to(torch.float32), bias=fused_bias, out_dtype=dtype)[:, :count]
+            # A head range can start at an unaligned bias address even with an aligned row width.
+            fused_bias = (bias if output_scale is None and dtype != torch.float32 and count % 16 == 0
+                          and bias is not None and bias.is_contiguous() and bias.data_ptr() % 16 == 0 else None)
+            if out is None:
+                out = torch._scaled_mm(x, data.t(), xs, ws.to(torch.float32), bias=fused_bias, out_dtype=dtype)[:, :count]
+            else:
+                torch.ops.aten._scaled_mm.out(x, data.t(), xs, ws.to(torch.float32), bias=fused_bias, out_dtype=dtype, out=out)
             if output_scale is not None:
                 out.mul_(output_scale.to(dtype).view(1, -1))
             if bias is not None and fused_bias is None:
@@ -286,7 +366,10 @@ class _FP8RowProjection:
         return out
 
     @staticmethod
-    def slice_input(prepared, start, stop):  # rows of the input (offload.linear_input_rows): one activation scale for the whole input
+    def slice_input(prepared, start, stop):
+        if isinstance(prepared, tuple) and len(prepared) == 4:
+            from shared.qtypes import fp8_mx
+            return fp8_mx.slice_shared(prepared, start, stop)
         return (prepared[0][start:stop], *prepared[1:]) if isinstance(prepared, tuple) else prepared[start:stop]
 
 

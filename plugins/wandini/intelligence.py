@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field, TypeAdapter
 
-from .store import Color, Contract
+from .store import Color, Contract, uid
 
 
 class Change(Contract):
@@ -107,13 +107,19 @@ def availability(client):
 
 def ask(client, prompt, instructions, job, preview, title):
     """Only the current preview can be inspected. Tool runs happen outside the Prime session."""
+    store, project = job.owner.store, job.req.project
+    # Keep each call independent, including retries and the steps of Execute.
+    directory = store.folder(project) / "sessions" / uid()
+    workspace = store.workspace(client, project)
+    if job.req.prompt.strip():
+        title = (title + " · " + " ".join(job.req.prompt.split()))[:120]
     if preview:
         job.owner.inspecting = job
     try:
         with client.run(prompt, instructions=INSPECT + instructions if preview else instructions,
                         media=[str(preview)] if preview else (), text_only=not preview,
                         deferred_tools=("wangp_plugins:wandini:inspect",) if preview else None,
-                        thinking=False, title=title, workspace="temporary", shared_memory=False) as run:
+                        thinking=False, title=title, workspace=workspace, session_dir=directory, shared_memory=False) as run:
             return job.wait_deepy(run).strip()
     finally:
         if preview:

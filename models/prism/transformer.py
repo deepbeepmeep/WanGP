@@ -71,6 +71,13 @@ def modulate_(x, shift, scale):
 
 
 class RMSNorm(nn.RMSNorm):
+    def cross_rows_(self, tensor, rope=None):
+        def transform(part, first, last):
+            part = self(part.flatten(2)).view_as(part)
+            return part if rope is None else rotate_rows(part, rope, first, last, bridge=True)
+        attention_kit.rows_(tensor, transform)
+        return tensor
+
     def forward(self, x, variance=None, heads=None):
         if variance is None:
             return super().forward(x)
@@ -112,7 +119,14 @@ class Attention(nn.Module):
         return attention_kit.qkv_attention(holder, self.q, self.k, self.v, self.heads, 128, self.norm_rope(rope), norm_spans_heads=True, attention_fn=attention_fn,
                                            out_proj=self.o)
 
-    def cross(self, x, context, q_rope=None, k_rope=None, capture=None, cached=None):
+    def cross(self, x, context, text_layer=None):
+        q = self.q(x)
+        del x
+        q = self.norm_q.cross_rows_(q).unflatten(-1, (self.heads, 128))
+        out = attention_kit.text_cross_attention(q, context, self.k, self.v, self.norm_k.cross_rows_, text_layer)
+        return self.o(out.flatten(2))
+
+    def bridge(self, x, context, q_rope, k_rope, capture=None, cached=None):
         q = self.q(x).unflatten(-1, (self.heads, 128))
         del x
         if cached is None:
@@ -121,18 +135,12 @@ class Attention(nn.Module):
         else:
             k, values = (tensor.to(q.device) for tensor in cached)
         del context
-        transforms = [(q, self.norm_q, q_rope)]
+        self.norm_q.cross_rows_(q, q_rope)
         if cached is None:
-            transforms.append((k, self.norm_k, k_rope))
-        for tensor, norm, rope in transforms:
-            def transform(part, first, last):
-                part = norm(part.flatten(2)).view_as(part)
-                return part if rope is None else rotate_rows(part, rope, first, last, bridge=True)
-            attention_kit.rows_(tensor, transform)
+            self.norm_k.cross_rows_(k, k_rope)
         if capture is not None:
             # One step's conditioning cache; keep its many video-token K/V on CPU.
             capture.extend((k.to('cpu'), values.to('cpu')))
-        del transforms, tensor
         tensors = [q, k, values]
         del q, k, values
         return self.o(pay_attention(tensors, recycle_q=True).flatten(2))
@@ -149,10 +157,10 @@ class DiTBlock(nn.Module):
         self.modulation = nn.Parameter(torch.empty(1, 6, dim))
         self.ffn_ratio = math.ceil(ffn_dim / dim)
 
-    def forward(self, x, context, time, rope, sparse=None):
+    def forward(self, x, context, time, rope, sparse=None, text_layer=None):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = (self.modulation + time).chunk(6, dim=1)
         x = x + gate_a * self.self_attn(modulate_(self.norm1(x), shift_a, scale_a), rope, sparse)
-        x.add_(self.cross_attn.cross(self.norm3(x), context))
+        x.add_(self.cross_attn.cross(self.norm3(x), context, text_layer=text_layer))
         # Bound the expanded visual FFN; small audio/text tensors stay unchunked.
         chunk = max(1024, math.ceil(x.shape[1] / self.ffn_ratio)) if x.shape[1] > 4096 else x.shape[1]
         for first in range(0, x.shape[1], chunk):
@@ -224,7 +232,7 @@ class Conditioner(nn.Module):
         self.inner = Attention(dim, dim // 128, kv_dim=kv_dim)
 
     def forward(self, x, y, x_rope, y_rope, capture=None, cached=None):
-        return self.inner.cross(x, self.y_norm(y) if cached is None else None, x_rope, y_rope, capture, cached)
+        return self.inner.bridge(x, self.y_norm(y) if cached is None else None, x_rope, y_rope, capture, cached)
 
 
 class FusionBlock(nn.Module):
@@ -235,14 +243,15 @@ class FusionBlock(nn.Module):
         self.a2v_conditioner = Conditioner(video_cfg['dim'], audio_cfg['dim'])
         self.v2a_conditioner = Conditioner(audio_cfg['dim'], video_cfg['dim'])
 
-    def forward(self, states, contexts, modulations, ropes, cross_ropes, sparse=None, audio_cache=None, audio_only=False):
+    def forward(self, states, contexts, modulations, ropes, cross_ropes, sparse=None, audio_cache=None, audio_only=False, text_layers=None):
         outputs = []
         # CFG branches are sequential inside this loaded fusion block.
         for branch, (v_context, a_context) in enumerate(contexts):
             video, audio = states.pop(0)
+            v_layer, a_layer = (None, None) if text_layers is None else text_layers[branch]
             if audio_only:
                 audio = audio + self.v2a_conditioner(audio, None, cross_ropes[1], None, cached=audio_cache)
-                outputs.append((None, self.audio_block(audio, a_context, modulations[1], ropes[1])))
+                outputs.append((None, self.audio_block(audio, a_context, modulations[1], ropes[1], text_layer=a_layer)))
                 check_abort()
                 continue
             v_residual = self.a2v_conditioner(video, audio, cross_ropes[0], cross_ropes[1])
@@ -250,9 +259,9 @@ class FusionBlock(nn.Module):
             video = video + v_residual
             audio = audio + a_residual
             del v_residual, a_residual
-            video = self.video_block(video, v_context, modulations[0], ropes[0], sparse)
+            video = self.video_block(video, v_context, modulations[0], ropes[0], sparse, v_layer)
             check_abort()
-            audio = self.audio_block(audio, a_context, modulations[1], ropes[1])
+            audio = self.audio_block(audio, a_context, modulations[1], ropes[1], text_layer=a_layer)
             outputs.append((video, audio))
             check_abort()
         return outputs
@@ -272,7 +281,7 @@ class PrismTransformer(nn.Module):
         from .lora import map_video_lora
         return map_video_lora(state, len(self.fusion_blocks), len(self.remaining_video_blocks))
 
-    def forward(self, video, audio, contexts, timestep, audio_timestep, fps, sparse=True, audio_cache=None, audio_only=False):
+    def forward(self, video, audio, contexts, timestep, audio_timestep, fps, sparse=True, audio_cache=None, audio_only=False, text_kv=None):
         tower = self.video_dit
         states, embedded_contexts = [], []
         for v_context, a_context in contexts:
@@ -292,15 +301,18 @@ class PrismTransformer(nn.Module):
         sparse = (block_layout(grid, audio.device), grid) if sparse and not audio_only else None
         for i, block in enumerate(self.fusion_blocks):
             cache = audio_cache['layers'][i] if audio_cache is not None else None
-            states = block(states, embedded_contexts, (vm, am), ropes, cross_ropes, sparse, cache, audio_only)
+            layers = [attention_kit.text_kv_layers(text_kv, i, branch, *pair)
+                      for branch, pair in enumerate(embedded_contexts)]
+            states = block(states, embedded_contexts, (vm, am), ropes, cross_ropes, sparse, cache, audio_only, layers)
             check_abort()
         if audio_only:
             return [self.audio_dit.finish(ax, at, audio_grid) for _, ax in states]
-        for block in self.remaining_video_blocks:
+        for i, block in enumerate(self.remaining_video_blocks, len(self.fusion_blocks)):
             outputs = []
-            for context in embedded_contexts:
+            for branch, context in enumerate(embedded_contexts):
                 video, audio = states.pop(0)
-                outputs.append((block(video, context[0], vm, ropes[0], sparse), audio))
+                layer, _ = attention_kit.text_kv_layers(text_kv, i, branch, context[0], None)
+                outputs.append((block(video, context[0], vm, ropes[0], sparse, layer), audio))
                 check_abort()
             states = outputs
         return [(tower.finish(vx, vt, grid), self.audio_dit.finish(ax, at, audio_grid)) for vx, ax in states]

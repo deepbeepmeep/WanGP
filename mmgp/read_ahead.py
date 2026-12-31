@@ -16,7 +16,8 @@ import string
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from pathlib import Path
 
 from tqdm import tqdm
@@ -164,18 +165,23 @@ def cold_ranges(ranges):
         return []
 
 
-def resident_bytes(ranges):
+def resident_bytes(ranges, *, segment=COLD_SEGMENT):
     """About how many bytes of ranges ([start, end] address pairs of mapped weights) are in this process' working set: RAM counted as used,
-    not as available, that the system takes back like the file cache. One page queried per COLD_SEGMENT; 0 without the system's hints, and
+    not as available, that the system takes back like the file cache. Sample inside each segment: the first page can be resident just
+    because the neighboring expert was copied to VRAM. Zero without the system's hints, and
     elsewhere than on Windows: the available RAM already counts the pages of mapped files."""
     if sys.platform != "win32":
         return 0
     hints = _hints()
-    segments = [(start, min(end, start + COLD_SEGMENT)) for first, end in ranges for start in range(first, end, COLD_SEGMENT)]
-    if not hints or not segments:
+    if not hints:
         return 0
+    segments = ((start, min(end, start + segment)) for first, end in ranges for start in range(first, end, segment))
+    total = 0
     try:
-        return sum(end - start for (start, end), present in zip(segments, hints[0]([start for start, _ in segments])) if present)
+        while batch := list(itertools.islice(segments, 32768)):
+            flags = hints[0]([(start + end) // 2 for start, end in batch])
+            total += sum(end - start for (start, end), present in zip(batch, flags) if present)
+        return total
     except OSError as error:
         _disable(error)
         return 0
@@ -500,13 +506,29 @@ class Ahead:
 DIRECT_MIN = 4 * 2**20  # tensors read directly: this size or more
 DIRECT_CHUNK = 64 * 2**20 - 2 * 4096  # data per slot read directly (the slot: 64 MB with a sector before and after)
 DIRECT_PART = 16 * 2**20  # a read is split into parts of this size, read at the same time
+MIXED_PART = 1 << 20  # Windows: buffered requests sharing a file with direct I/O
 DIRECT_DEPTH = 4  # by this many threads, each with its handles
 SECTOR = 4096  # the alignment of unbuffered reads (sectors of 512 or 4096 bytes)
 
 _views = []  # (address, end, path, file offset) of the registered views, by address
 _views_lock = threading.Lock()
-_handles = {}  # (thread id, path) -> an unbuffered handle of a direct read thread
-_direct_pool = None
+_handles = {}  # (thread id or shared role, path, buffered) -> file handle
+_direct_drives = {}  # path -> (volume, letter) for Windows Auto reads approved by direct_gain
+_direct_plans = {}  # volume -> (part bytes, queue depth), or None for synchronous reads
+_plan_lock = threading.Lock()
+_PLAN_KEY = "overlapped_v1"
+_CANDIDATES = ((16 * 2**20, 4), (32 * 2**20, 4), (64 * 2**20, 4), (16 * 2**20, 8))
+_stream_plans = {}
+_stream_reader = threading.local()
+_STREAM_WINDOW = 768 << 20
+_stream_reads = sys.platform == "win32" and os.environ.get("MMGP_STREAM_READS", "1") == "1"
+_native_cache = sys.platform == "win32" and os.environ.get("MMGP_MMAP_BACKEND", "").strip().lower() == "cpp"
+# Several expert batches can be in flight. A cached read must not queue behind a whole batch of direct requests.
+# Executors start their threads on first submission. Keep one stable set of per-thread file handles for each path.
+_direct_pool = ThreadPoolExecutor(max_workers=DIRECT_DEPTH, thread_name_prefix="mmgp_direct_read")
+_cached_pool = ThreadPoolExecutor(max_workers=DIRECT_DEPTH, thread_name_prefix="mmgp_cached_read")
+_active_direct = {}  # resolved checkpoint path -> concurrent Auto batches, including the native row reader
+_active_lock = threading.Lock()
 _env_mode = os.environ.get("MMGP_DIRECT_READS", "").strip().lower()
 # Linux: on x86-64, where it was validated; elsewhere (ARM: the GPUs sharing the system's memory, DGX Spark, Jetson) only when MMGP_DIRECT_READS asks for a mode
 _direct_off = not (sys.platform == "win32" or _LINUX and hasattr(os, "O_DIRECT") and hasattr(os, "preadv")
@@ -783,6 +805,14 @@ def direct_gain(view, uncached=False):
     if runtime.shared_memory():
         return True
     address, end, path, _ = view
+    # A registered Windows file keeps its volume until its last view closes. Asking the
+    # filesystem again for every tensor can wait behind a concurrent unbuffered read.
+    # Still apply the appropriate threshold for each range, including changes in the plan.
+    known = _direct_drives.get(path) if _stream_reads else None
+    if known is not None:
+        gain = _gains.get(known[0])
+        if gain is not None:
+            return gain >= (DIRECT_TIE if uncached else DIRECT_GAIN)
     drive = _drive_of(address)
     if drive is None:
         return False
@@ -799,7 +829,10 @@ def direct_gain(view, uncached=False):
                         _gains[(volume, path)] = False  # all of this file in RAM: another file of the drive probes it
                     else:
                         _gains[volume] = found
-    return found is not None and found is not False and found >= (DIRECT_TIE if uncached else DIRECT_GAIN)
+    allowed = found is not None and found is not False and found >= (DIRECT_TIE if uncached else DIRECT_GAIN)
+    if allowed and sys.platform == "win32":
+        _direct_drives[path] = (volume, letter)
+    return allowed
 
 
 def _load_speeds():
@@ -916,28 +949,39 @@ def _probe_gain(view, volume, letter):
     return gain
 
 
-def _direct_handle(path, buffered=False):
-    key = (threading.get_ident(), path, buffered)
+def _windows_handle(path, flags):
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.restype, kernel.CreateFileW.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+    handle = kernel.CreateFileW(path, 0x80000000, 7, None, 3, flags, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _direct_handle(path, buffered=False, *, overlapped=False):
+    if buffered and hasattr(path, "buffered_handle"):
+        return path.buffered_handle()
+    key = ("overlapped" if overlapped else threading.get_ident(), path, buffered)
     handle = _handles.get(key)
-    if handle is None:
-        if not (buffered or _LINUX):
-            # Windows drops a whole file from the file cache when a handle reading it through the cache is cleaned up while only unbuffered
-            # ones remain (the mapping's own, when its model is released: the next load read the drive again): a buffered handle stays open
-            # beside the unbuffered ones, closed after them (close_direct)
-            _direct_handle(path, True)
+    if handle is not None:
+        return handle
+    with _views_lock:
+        if key in _handles:
+            return _handles[key]
         if _LINUX:
             handle = os.open(path, os.O_RDONLY | os.O_CLOEXEC | (0 if buffered else os.O_DIRECT))  # through the page cache, or unbuffered
         else:
-            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel.CreateFileW.restype, kernel.CreateFileW.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+            # One companion per file, shared by every direct reader. Never leave only unbuffered handles open, even
+            # during mapping teardown: Windows can purge the cached weights. Actual synchronous buffered I/O still
+            # needs independent file positions on its worker threads. close_direct closes the direct handles first.
+            companion = (None, path, True)
+            if not buffered and companion not in _handles:
+                _handles[companion] = _windows_handle(path, 0x80)
             # Streamed weights are read again on the next pass. FILE_FLAG_SEQUENTIAL_SCAN
             # lets Windows reclaim the pages behind us first, even with ample standby RAM.
             flags = 0x80 if buffered else 0x20000000  # FILE_ATTRIBUTE_NORMAL or FILE_FLAG_NO_BUFFERING
-            handle = kernel.CreateFileW(path, 0x80000000, 7, None, 3, flags, None)
-            if handle in (None, ctypes.c_void_p(-1).value):
-                raise ctypes.WinError(ctypes.get_last_error())
-        with _views_lock:
-            _handles[key] = handle
+            handle = _windows_handle(path, flags | (0x40000000 if overlapped else 0))  # FILE_FLAG_OVERLAPPED
+        _handles[key] = handle
     return handle
 
 
@@ -961,33 +1005,44 @@ def _read_part(path, dst, position, size, buffered=False):
     return done.value
 
 
+def _disk_segments(resident, address, end, size=COLD_SEGMENT):
+    """Draw fresh pages inside the span. Subdivide only mixed segments, so a partially trimmed bank does not go
+    back to the drive in 16 MiB pieces for a few missing pages. A fully cold batch still takes a single query."""
+    page = mmap.PAGESIZE
+    segments = [(start, min(end, start + size)) for start in range(address, end, size)]
+    samples = []
+    for start, stop in segments:
+        first, last = (start + page - 1) // page, (stop - 1) // page + 1
+        count = min(SEGMENT_SAMPLES, last - first)
+        cuts = [first + (last - first) * i // count for i in range(count + 1)] if count else []
+        samples.append([_random.randrange(a, b) * page for a, b in zip(cuts, cuts[1:])] or [start])
+    flags = iter(resident([sample for drawn in samples for sample in drawn]))
+    for (start, stop), drawn in zip(segments, samples):
+        outside = [sample for sample in drawn if not next(flags)]
+        if size == COLD_SEGMENT and stop - start > size // SEGMENT_SAMPLES and 0 < len(outside) < len(drawn):
+            yield from _disk_segments(resident, start, stop, size // SEGMENT_SAMPLES)
+        else:
+            yield start, stop, outside, size == COLD_SEGMENT
+
+
 def disk_runs(address, nbytes):
-    """The parts of nbytes at address that a drive must read, as (start, end) runs of segments of COLD_SEGMENT: segments where one of
-    SEGMENT_SAMPLES pages drawn at random (one per equal part) is neither in this process' working set nor in the file cache (its first
-    touch slower than COLD_TOUCH_NS). Several: a segment of which only some pages are in RAM (the experts a warm-up pass touched, one in
-    ten of a bank) is read by the drive, not copied a fault at a time. At random: a page touched stays in RAM, a later call would find
-    it there. From the file cache the mapped copy is faster than a direct read (7.8 against 4.7 GB/s): those parts are left out. Empty
-    without the system's hints."""
+    """Runs of checkpoint bytes that need the drive. A page outside the working set may still be cached:
+    time first touches to distinguish standby pages from hard faults. Draw new samples on each call since
+    a touch itself brings a page into RAM. Merge adjacent cold pieces for the actual read."""
     hints = _hints()
     if not hints or nbytes <= 0:
         return []
     resident, _, on_disk = hints
-    page, end = mmap.PAGESIZE, address + nbytes
-    segments = [(start, min(end, start + COLD_SEGMENT)) for start in range(address, end, COLD_SEGMENT)]
     try:
-        samples = [sorted({_random.randrange(first, max(first + 1, last)) * page for first, last in
-                           ((start // page + (stop - start) // page * part // SEGMENT_SAMPLES, start // page + (stop - start) // page * (part + 1) // SEGMENT_SAMPLES)
-                            for part in range(SEGMENT_SAMPLES))}) for start, stop in segments]
-        flags = iter(resident([sample for drawn in samples for sample in drawn]))
         runs, cold, since = [], False, 0
-        for (start, stop), drawn in zip(segments, samples):
-            outside = [sample for sample, here in zip(drawn, flags) if not here]
+        for start, stop, outside, coarse in _disk_segments(resident, address, address + nbytes):
             if not outside:
+                cold = False
                 continue
             # a touch of a cold page waits behind the drive's other reads (2 ms during a placement): once one was read by the drive, the
             # next pages out of the working set are taken as on the drive too (the file cache keeps or drops a file's pages by long runs),
             # for VERIFY_SEGMENTS segments: then one is touched again, so that no long part the file cache holds is read by the drive
-            if not cold or since >= VERIFY_SEGMENTS:
+            if not coarse or not cold or since >= VERIFY_SEGMENTS:
                 # two pages read by the drive (a single slow touch may be this thread losing its turn: 128 MiB of the file cache went to the drive)
                 slow = 0
                 for sample in outside:
@@ -998,6 +1053,8 @@ def disk_runs(address, nbytes):
             if not cold:
                 continue
             since += 1
+            if not coarse:
+                cold = False  # never carry a cold result across a mixed region
             if runs and runs[-1][1] == start:
                 runs[-1][1] = stop
             else:
@@ -1012,23 +1069,7 @@ def read_direct(dst, source, nbytes):
     """The nbytes of source ((path, file offset): direct_source) read by the drive to dst, whose sector-aligned start (dst less the
     offset's place in its sector) is where the read starts: the bytes of their sectors before and after are written too. False when
     direct reads were turned off by an error of the system (the caller copies them)."""
-    global _direct_pool, _direct_off
-    path, file_offset = source
-    start, end = file_offset // SECTOR * SECTOR, -(-(file_offset + nbytes) // SECTOR) * SECTOR
-    base = dst - (file_offset - start)
-    if _direct_pool is None:
-        _direct_pool = ThreadPoolExecutor(max_workers=DIRECT_DEPTH, thread_name_prefix="mmgp_direct_read")
-    parts = [(position, min(DIRECT_PART, end - position)) for position in range(start, end, DIRECT_PART)]
-    try:
-        futures = [_direct_pool.submit(_read_part, path, base + position - start, position, size) for position, size in parts]
-        read = [future.result() for future in futures]
-        if parts[-1][0] + read[-1] < file_offset + nbytes or any(count < size for count, (_, size) in zip(read[:-1], parts)):
-            raise OSError(f"short read of {path} at {file_offset}")
-    except OSError as error:
-        _direct_off = True
-        tqdm.write(f"[MMGP] Direct reads of the weights turned off after an error of the system, their mapped copies are used: {error}")
-        return False
-    return True
+    return read_many([(dst, source, nbytes)], padded=True)
 
 
 # A destination laid out for other needs (a pinned block's buffer, aligned for the GPU) does not give each tensor its file offset's place in a
@@ -1053,35 +1094,270 @@ def _bounce_buffer():
     return buffer
 
 
-def _read_bounced(path, dst, position, size, skip, take):
-    bounce = _bounce_buffer()
-    if _read_part(path, bounce, position, size) < skip + take:
+def _read_into_part(path, dst, position, size, skip, take, padded):
+    direct = (padded or take == size) and (dst - skip) % SECTOR == 0
+    buffer = dst - skip if direct else _bounce_buffer()
+    if _read_part(path, buffer, position, size) < skip + take:
         raise OSError(f"short read of {path} at {position}")
-    ctypes.memmove(dst, bounce + skip, take)
+    if not direct:
+        ctypes.memmove(dst, buffer + skip, take)
+
+
+def _read_jobs(pool, function, jobs):
+    # A fallback copy (or the next use of a slot) must never race a worker still writing to it after another read failed.
+    futures = []
+    try:
+        for job in jobs:
+            futures.append(pool.submit(function, *job))
+        for future in futures:
+            future.result()
+    except BaseException:
+        wait(futures)
+        raise
 
 
 def read_into(dst, source, nbytes):
-    """The nbytes of source ((path, file offset): direct_source) read by the drive to dst, any address: through the bounce buffers, nothing
+    """The nbytes of source ((path, file offset): direct_source) read by the drive to dst, any address: nothing
     written outside [dst, dst + nbytes). False when direct reads were turned off by an error of the system (the caller copies them)."""
     return read_many([(dst, source, nbytes)])
 
 
-def read_many(reads):
-    """read_into for several (dst, source, nbytes) at once: all their requests in flight together on the DIRECT_DEPTH threads, so that the
-    drive does not wait at the end of each one (a block's tensors one after the other: 1.9 against 3.3 GB/s on a drive of 3.5)."""
-    global _direct_pool, _direct_off
-    if _direct_pool is None:
-        _direct_pool = ThreadPoolExecutor(max_workers=DIRECT_DEPTH, thread_name_prefix="mmgp_direct_read")
+def _read_sync(reads, padded):
     jobs = []
     for dst, (path, file_offset), nbytes in reads:
         start, end = file_offset // SECTOR * SECTOR, -(-(file_offset + nbytes) // SECTOR) * SECTOR
         for position in range(start, end, DIRECT_PART):
             size = min(DIRECT_PART, end - position)
             first, last = max(position, file_offset), min(position + size, file_offset + nbytes)
-            jobs.append((path, dst + first - file_offset, position, size, first - position, last - first))
+            jobs.append((path, dst + first - file_offset, position, size, first - position, last - first, padded))
+    _read_jobs(_direct_pool, _read_into_part, jobs)
+
+
+def _read_overlapped(reads, plan):
+    if _native_cache:
+        from . import checkpoint_cache
+        if checkpoint_cache.read(reads, plan, _direct_handle):
+            return
+    from . import windows_reads
+    part, depth = plan
+
+    def jobs():
+        for dst, (path, offset), nbytes in reads:
+            handle = _direct_handle(path, overlapped=True)
+            end = offset + nbytes
+            for position in range(offset // SECTOR * SECTOR, end, part):
+                take = min(part, end - position)
+                # The last sector can straddle EOF. Only the bytes through the end of the tensor must exist.
+                yield handle, dst + position - offset, position, -(-take // SECTOR) * SECTOR, take
+
+    windows_reads.read(jobs(), depth)
+
+
+def _tune_direct(reads, padded, letter):
+    """Compare the same cold file ranges in the caller's slot. No new staging, no cache population. The
+    original direct-vs-buffered probe still decides which ranges to send here, independently of this tuning."""
+    sample, left = [], DIRECT_PROBE_CALL
+    for dst, source, size in reads:
+        take = min(size, left)
+        sample.append((dst, source, take))
+        left -= take
+        if not left:
+            break
+    total = DIRECT_PROBE_CALL - left
+    plans = [None] + [plan for plan in _CANDIDATES if plan[1] <= 4 or total > 4 * plan[0]]
+    times = {plan: 0. for plan in plans}
+    started = time.perf_counter()
+    for passes, order in enumerate((plans, plans[::-1]), 1):
+        for plan in order:
+            begin = time.perf_counter()
+            if passes == 1 and begin - started > DIRECT_PROBE_SECONDS:
+                return None  # avoid repeated probes on slow drives
+            if plan is None:
+                _read_sync(sample, padded)
+            else:
+                _read_overlapped(sample, plan)
+            times[plan] += time.perf_counter() - begin
+        if time.perf_counter() - started > DIRECT_PROBE_SECONDS / 2:
+            break  # use the complete first pass if a second would exceed the time budget
+    best = min(times, key=times.get)
+    if times[best] >= 0.97 * times[None]:  # no clear advantage
+        best = None
+    way = f"overlapped, {best[0] // 2**20} MiB at depth {best[1]}" if best else "synchronous"
+    tqdm.write(f"[MMGP] Drive {letter} direct reads: {way} ({passes * total / times[best] / 1e9:.2f} GB/s, synchronous {passes * total / times[None] / 1e9:.2f} GB/s)")
+    return best
+
+
+class _StreamProbe:
+    """Compare sustained reads while doing useful work. Alternate the order on successive sweeps to
+    spread faster and slower parts of the file across the candidates. No barrier between readers.
+    Charge each of N overlapping calls 1/N of elapsed time. The sum is exactly the busy time,
+    including when the last reads of one window overlap the first reads of the next."""
+    def __init__(self, initial):
+        plans = list(dict.fromkeys([initial, (32 << 20, 4), (64 << 20, 4)]))
+        self.order = (plans + plans[::-1]) * 3
+        self.sizes = dict.fromkeys(plans, 0)
+        self.times = dict.fromkeys(plans, 0.)
+        self.active = self.window = self.count = self.peak = 0
+        self.clock = self.last = 0.
+
+    def _tick(self):
+        now = time.perf_counter()
+        if self.active:
+            self.clock += (now - self.last) / self.active
+        self.last = now
+        return self.clock
+
+    def begin(self, nbytes):
+        if self.window == len(self.order):
+            return None  # the last window is still draining
+        plan = self.order[self.window]
+        self.count += nbytes
+        if self.count >= _STREAM_WINDOW:
+            self.count = 0
+            self.window += 1
+        stamp = self._tick()
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        return plan, nbytes, stamp
+
+    def end(self, ticket):
+        plan, size, stamp = ticket
+        self.times[plan] += self._tick() - stamp
+        self.sizes[plan] += size
+        self.active -= 1
+        if self.active or self.window < len(self.order):
+            return
+        rates = {p: n / max(self.times[p], 1e-9) for p, n in self.sizes.items()}
+        best = max(rates, key=rates.get)
+        initial = self.order[0]
+        if rates[best] < rates[initial] * 1.01:
+            best = initial
+        return best, rates
+
+
+def _stream_read(reads, padded, drive, initial):
+    volume, letter = drive
+    # A single block loader and the parallel readers of a long stream can prefer different sizes.
+    key = "stream_parallel_v1" if getattr(_stream_reader, "parallel", False) else "stream_single_v1"
+    if _native_cache:
+        key += "_cpp"
+    index = volume, key
+    ticket = None
+    plan = initial
+    with _plan_lock:
+        if index not in _stream_plans:
+            saved = _load_speeds().get(volume, {}).get(key)
+            if saved == "sync":
+                _stream_plans[index] = None
+            elif isinstance(saved, (tuple, list)) and tuple(saved) in _CANDIDATES:
+                _stream_plans[index] = tuple(saved)
+            else:
+                _stream_plans[index] = _StreamProbe(initial)
+        probe = _stream_plans[index]
+        if isinstance(probe, _StreamProbe):
+            ticket = probe.begin(sum(n for _, _, n in reads))
+            if ticket is not None:
+                plan = ticket[0]
+        else:
+            plan = probe
+    if plan is None:
+        _read_sync(reads, padded)
+    else:
+        _read_overlapped(reads, plan)
+    if ticket is not None:
+        with _plan_lock:
+            result = probe.end(ticket)
+            if result and _stream_plans.get(index) is probe:
+                best, rates = result
+                _stream_plans[index] = best
+                entry = _load_speeds().setdefault(volume, {"drive": letter})
+                entry[key] = best or "sync"
+                label = lambda p: f"{p[0] >> 20} MiB x {p[1]}" if p else "sync"
+                entry[key + "_GBs"] = {label(p): round(rate / 1e9, 4) for p, rate in rates.items()}
+                _save_speeds(letter)
+                tqdm.write(f"[MMGP] Drive {letter} sustained reads ({probe.peak} concurrent): {label(best)}, {entry[key + '_GBs']} GB/s")
+
+
+def _auto_overlapped(reads, padded):
+    drive = _direct_drives.get(reads[0][1][0])
+    if drive is None:
+        return False
+    volume, letter = drive
+    for dst, (path, offset), size in reads:
+        # An unaligned packed destination needs the existing worker's bounce buffer. Never write into a neighbour's bytes.
+        if (_direct_drives.get(path) != drive or (dst - offset) % SECTOR or
+                not padded and (offset % SECTOR or size % SECTOR)):
+            return False
     try:
-        for future in [_direct_pool.submit(_read_bounced, *job) for job in jobs]:
-            future.result()
+        if volume not in _direct_plans:
+            with _plan_lock:
+                if volume not in _direct_plans:
+                    speeds = _load_speeds()
+                    entry = speeds.get(volume) or {"drive": letter}
+                    saved = entry.get(_PLAN_KEY)
+                    if saved == "sync":
+                        plan = None
+                    elif isinstance(saved, (list, tuple)) and tuple(saved) in _CANDIDATES:
+                        plan = tuple(saved)
+                    else:
+                        if sum(size for _, _, size in reads) < 2 * DIRECT_PART:
+                            return False  # wait for a representative read
+                        plan = _tune_direct(reads, padded, letter)
+                        entry[_PLAN_KEY] = plan or "sync"
+                        speeds[volume] = entry
+                        _save_speeds(letter)
+                    _direct_plans[volume] = plan
+        plan = _direct_plans[volume]
+        if _stream_reads and any(size > 32 << 20 for _, _, size in reads):
+            _stream_read(reads, padded, drive, plan)
+            return True
+        if plan is None:
+            return False
+        _read_overlapped(reads, plan)
+        return True
+    except OSError as error:
+        # All outstanding operations have completed. Retry the whole batch before resorting to mapped copies.
+        _direct_plans[volume] = None
+        with _plan_lock:
+            for key in list(_stream_plans):
+                if key[0] == volume:
+                    _stream_plans[key] = None
+        tqdm.write(f"[MMGP] Overlapped reads of drive {letter} failed, using synchronous direct reads: {error}")
+        return False
+
+
+@contextmanager
+def direct_batch(reads):
+    """Track only outstanding Windows Auto reads. Both mapped and native sources store resolved paths."""
+    if sys.platform != "win32" or direct_mode() != "auto":
+        yield
+        return
+    paths = {getattr(path, "path", path) for _, (path, _), _ in reads}
+    with _active_lock:
+        for path in paths:
+            _active_direct[path] = _active_direct.get(path, 0) + 1
+    try:
+        yield
+    finally:
+        with _active_lock:
+            for path in paths:
+                _active_direct[path] -= 1
+                if not _active_direct[path]:
+                    del _active_direct[path]
+
+
+def read_many(reads, *, padded=False):
+    """Read several (dst, source, nbytes) together. With padded=True the caller reserves the full first and last
+    sectors of every read. Both Auto modes can submit Windows I/O directly into these sectors."""
+    global _direct_off
+    try:
+        if sys.platform == "win32" and _direct_mode == "auto":
+            reads = list(reads)
+            with direct_batch(reads):
+                if not (reads and _direct_drives and _auto_overlapped(reads, padded)):
+                    _read_sync(reads, padded)
+                return True
+        _read_sync(reads, padded)
     except OSError as error:
         _direct_off = True
         tqdm.write(f"[MMGP] Direct reads of the weights turned off after an error of the system, their mapped copies are used: {error}")
@@ -1099,17 +1375,35 @@ def _read_cached(path, dst, position, size):
 
 def read_cached(reads):
     """Buffered reads of several (dst, source, nbytes), source as file_source gives it: through the file cache, to any destination, their
-    parts of DIRECT_PART in flight together on the DIRECT_DEPTH threads. False when buffered reads were turned off by an error of the system
+    parts in flight together on the DIRECT_DEPTH threads. False when buffered reads were turned off by an error of the system
     (the caller copies them from the mapping)."""
-    global _direct_pool, _cached_off
-    if _direct_pool is None:
-        _direct_pool = ThreadPoolExecutor(max_workers=DIRECT_DEPTH, thread_name_prefix="mmgp_direct_read")
-    jobs = [(path, dst + start, file_offset + start, min(DIRECT_PART, nbytes - start)) for dst, (path, file_offset), nbytes in reads for start in range(0, nbytes, DIRECT_PART)]
+    global _cached_off
+    # A direct reader can start or finish while this batch is in flight. Assign parts as workers
+    # become free so the change takes effect on the next request, without a Future per MiB.
+    def parts():
+        for dst, (path, offset), size in reads:
+            key = getattr(path, "path", path)
+            start = 0
+            while start < size:
+                part = min(size - start, MIXED_PART if key in _active_direct else DIRECT_PART)
+                yield path, dst + start, offset + start, part
+                start += part
+
+    jobs = parts()
+    lock = threading.Lock()
+
+    def worker(job):
+        while job is not None:
+            _read_cached(*job)
+            with lock:
+                job = next(jobs, None)
+
+    initial = list(itertools.islice(jobs, DIRECT_DEPTH))
     try:
-        if len(jobs) == 1:  # a small weight: on the calling thread, a handoff would cost more than its read
-            _read_cached(*jobs[0])
-        for future in [_direct_pool.submit(_read_cached, *job) for job in jobs] if len(jobs) > 1 else ():
-            future.result()
+        if len(initial) == 1:  # a small weight: on the calling thread, a handoff would cost more than its read
+            _read_cached(*initial[0])
+        else:
+            _read_jobs(_cached_pool, worker, [(job,) for job in initial])
     except OSError as error:
         _cached_off = True
         tqdm.write(f"[MMGP] Buffered reads of the weights turned off after an error of the system, their mapped copies are used: {error}")
@@ -1146,6 +1440,10 @@ def split_reads(copies, direct=True, mapped=True, uncached=False):
     (read_cached, where buffered reads are in use: they stay in the cache); the parts in RAM through the file cache too, unless mapped: the
     caller wants their pages in the working set (a block read again at every pass) and copies them from the mapping. Returns what is left
     to copy from memory, as (dst, src, nbytes), and the bytes read by the drive directly."""
+    return _issue_reads(*_plan_reads(copies, direct, mapped, uncached))
+
+
+def _plan_reads(copies, direct, mapped, uncached):
     drive, cache, rest, buffered = [], [], [], cached_reads()
     mapped = mapped or warm_mapped()
     for dst, src, nbytes in copies:
@@ -1171,9 +1469,13 @@ def split_reads(copies, direct=True, mapped=True, uncached=False):
                 way, origin = (drive, source) if source is not None else (cache, file)
                 way.append(((dst + start - src, (origin[0], origin[1] + start - src), end - start), (dst + start - src, start, end - start)))
             position = end
+    return drive, cache, rest
+
+
+def _issue_reads(drive, cache, rest, padded=False):
     read = 0
     if drive:
-        if read_many([read for read, _ in drive]):
+        if read_many([read for read, _ in drive], padded=padded):
             read = sum(read[2] for read, _ in drive)
         else:
             rest += [copy for _, copy in drive]  # turned off by an error of the system: copied
@@ -1181,6 +1483,60 @@ def split_reads(copies, direct=True, mapped=True, uncached=False):
         rest += [copy for _, copy in cache]
     return rest, read
 
+
+def _stream_drive(copies):
+    """All the runs of a dense group selected for repeated direct streaming.
+    Keep small scale tensors in the same request as the large tensors. Do not
+    probe mapped pages on this path, even if a previous pass cached them."""
+    drive = []
+    for dst, src, size in copies:
+        if not size:
+            continue
+        view = _view_of(src, size)
+        if view is None or not direct_gain(view, uncached=True):
+            return None
+        drive.append(((dst, (view[2], view[3] + src - view[0]), size), (dst, src, size)))
+    return drive
+
+
+def stage_reads(copies, base, capacity, uncached=False, stream_direct=False):
+    """Like split_reads for a reusable staging slot. Place the cold runs at their file offsets within separate whole sectors.
+    Return the remaining CPU copies and (GPU offset, slot offset, bytes) for the transfer, None for the original packed layout.
+    Small buffered reads and mapped pieces stay together, even for hundreds of individually routed experts."""
+    drive = _stream_drive(copies) if stream_direct and uncached and direct_mode() == "auto" else None
+    if drive is None:
+        drive, cache, rest = _plan_reads(copies, True, False, uncached)
+    else:
+        cache, rest = [], []
+    if not drive:
+        return _issue_reads(drive, cache, rest)[0], None
+
+    positions = {dst: position for (dst, (_, position), _), _ in drive}
+    targets, transfers, cursor = {}, [], base
+    pieces = [copy for _, copy in drive] + [copy for _, copy in cache] + rest
+    for dst, _, nbytes in sorted(pieces):
+        if dst in positions:
+            cursor = -(-cursor // SECTOR) * SECTOR + positions[dst] % SECTOR
+        targets[dst] = cursor
+        if transfers and transfers[-1][0] + transfers[-1][2] == dst - base and transfers[-1][1] + transfers[-1][2] == cursor - base:
+            transfers[-1][2] += nbytes
+        else:
+            transfers.append([dst - base, cursor - base, nbytes])
+        cursor += nbytes
+        if dst in positions:
+            cursor = -(-cursor // SECTOR) * SECTOR
+        if cursor > base + capacity:  # no room for sector padding: keep every write within its original destination
+            return _issue_reads(drive, cache, rest)[0], None
+
+    def place(copy):
+        dst, src, size = copy
+        return targets[dst], src, size
+
+    def relocate(reads):
+        return [(place(read), place(copy)) for read, copy in reads]
+
+    left, _ = _issue_reads(relocate(drive), relocate(cache), [place(copy) for copy in rest], padded=True)
+    return left, transfers
 
 
 def close_direct(path=None):
@@ -1194,6 +1550,10 @@ def close_direct(path=None):
     with _views_lock:
         if path is not None and any(view[2] == path for view in _views):
             return
+        if path is None:
+            _direct_drives.clear()
+        else:
+            _direct_drives.pop(path, None)
         for key in sorted((key for key in _handles if path is None or key[1] == path), key=lambda key: key[2]):  # the unbuffered ones first (_direct_handle)
             close(_handles.pop(key))
 

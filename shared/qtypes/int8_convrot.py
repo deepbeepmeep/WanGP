@@ -50,6 +50,11 @@ def _normalize_compute_dtype(dtype):
 
 class Int8ConvRotWeightTensor(WeightQBytesTensor):
     @staticmethod
+    def frame_mlp_supported(fc1, fc2, x, act, span):
+        """Group whole frames only with the original activation precision and a single gated output rounding."""
+        return isinstance(fc2.weight, Int8ConvRotWeightTensor) and int8_backend.frame_mlp_supported(fc1, fc2, x, act, span)
+
+    @staticmethod
     def create(qtype, axis, size, stride, data, scale, activation_qtype=None, requires_grad=False, compute_dtype=None):
         return Int8ConvRotWeightTensor(qtype, axis, size, stride, data, scale, activation_qtype, requires_grad, compute_dtype)
 
@@ -496,7 +501,7 @@ class QLinearInt8ConvRot(QModuleMixin, torch.nn.Linear):
             return int8_backend.linear_prequantized(qweight, self.bias, *prepared)
         fusion = getattr(self, '_wangp_linear_fusion', None)
         if fusion is not None:
-            return int8_backend.linear_fused(input, qweight, self.bias, self._convrot_group_size, *fusion)
+            return int8_backend.linear_fused(self, input, *fusion)
         if not torch.compiler.is_compiling() and _is_fake_tensor(input):
             return input.new_empty((*input.shape[:-1], qweight.shape[0]))
         original_input = input

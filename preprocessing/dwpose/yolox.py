@@ -2,6 +2,7 @@
 # https://github.com/Megvii-BaseDetection/YOLOX (yolox/models/darknet.py, network_blocks.py, yolo_pafpn.py, yolo_head.py).
 # WanGP changes: batch norms folded into the convolutions (as in the released DWPose export), export-mode head only
 # (raw box regressions, sigmoid objectness and class scores), training code removed.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -109,11 +110,13 @@ class YOLOXHead(nn.Module):
         self.reg_preds = nn.ModuleList(nn.Conv2d(width, 4, 1) for _ in channels)
         self.obj_preds = nn.ModuleList(nn.Conv2d(width, 1, 1) for _ in channels)
 
-    def forward(self, features):
+    def forward(self, features, people_only=False):
         outputs = []
         for k, x in enumerate(features):
             x = self.stems[k](x)
             cls_output = self.cls_preds[k](self.cls_convs[k](x))
+            if people_only:
+                cls_output = cls_output[:, :1]
             reg_feat = self.reg_convs[k](x)
             outputs.append(torch.cat([self.reg_preds[k](reg_feat), self.obj_preds[k](reg_feat).sigmoid(), cls_output.sigmoid()], 1).flatten(2))
         return torch.cat(outputs, 2).permute(0, 2, 1)
@@ -126,5 +129,5 @@ class YOLOX(nn.Module):
         super().__init__()
         self.backbone, self.head = YOLOPAFPN(), YOLOXHead()
 
-    def forward(self, x):
-        return self.head(self.backbone(x))
+    def forward(self, x, people_only=False):
+        return self.head(self.backbone(x), people_only=people_only)

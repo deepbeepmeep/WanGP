@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) Alibaba, Inc. and its affiliates.
+# Copyright (c) 2026 DeepBeepMeep - modifications and additions for WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 import cv2
 import numpy as np
 from .detection import inference_detector
@@ -41,10 +42,13 @@ class Wholebody:
     """Person boxes, then 133 whole-body keypoints per person (DWPose). Hold `native.pose_models()` around a loop of calls to keep
     the models on the GPU between frames."""
 
+    def __init__(self, *, single_crop=False):
+        self.single_crop = single_crop
+
     def __call__(self, ori_img):
         with pose_models() as models:
             det_result = inference_detector(models, ori_img)
-            keypoints, scores = inference_pose(models, det_result, ori_img)
+            keypoints, scores = inference_pose(models, det_result, ori_img, single_crop=self.single_crop)
 
         keypoints_info = np.concatenate(
             (keypoints, scores[..., None]), axis=-1)

@@ -148,7 +148,6 @@ def recommend_playback(run):
     video = run.details.get("Live video")
     if not browser or not video:
         return
-    margin, wait = browser["Tightest margin"], browser["Actual buffer"]
     arrival = browser.get("Tightest arrival margin")
     frames = run.details.get("Browser frames", {})
     lag = browser.get("Audio clock lag", 0)
@@ -158,6 +157,9 @@ def recommend_playback(run):
     elif lag > 100:
         run.finding("Audio clock fell behind", f"Web Audio advanced {lag:,.0f} ms less than wall time between the first and last draws.",
                     "Repeat without pausing. Compare the same line in another browser and check the audio output device.")
+    if frames.get("Partial measurement"):
+        return  # the unobserved frames could change the deadline or buffer recommendation
+    margin, wait = browser["Tightest margin"], browser["Actual buffer"]
     if arrival is not None and arrival < -50 and wait >= video["Minimum server buffer ms"]:
         run.finding("Check delivery to the browser", f"The buffer covered server publication gaps. A JPEG reached the browser {-arrival:,.0f} ms late.",
                     "Check JPEG encoding, transport and browser responsiveness. Repeat in a foreground tab on the WanGP computer.")
@@ -400,22 +402,41 @@ def install(app, service):
                       ("arrival", "Tightest arrival margin"), ("queueWait", "Longest JPEG queue wait"), ("decode", "Longest JPEG decode"),
                       ("drawGap", "Longest draw gap"), ("clockLag", "Audio clock lag"), ("overrun", "Playback overrun"))
                       if type(data.get(k)) in (float, int) and -3600 < data[k] < 3600}
-            if "Tightest margin" in values and "Actual buffer" in values and "Browser playback (ms)" not in run.details:
+            if "Browser playback (ms)" in run.details:
+                return {}
+            frames = {label: data[k] for k, label in (("frames", "Total"), ("received", "Received"), ("decoded", "Decoded"),
+                      ("drawn", "Displayed"), ("queued", "Waiting for display"), ("skipped", "Skipped"),
+                      ("backlog", "Peak waiting JPEGs"), ("hidden", "Drawn while hidden"))
+                      if type(data.get(k)) is int and 0 <= data[k] <= 100000}
+            partial = data.get("partial") is True
+            if partial:
+                if not frames.get("Total") or not 0 <= frames.get("Displayed", -1) <= frames.get("Decoded", -1) <= frames.get("Received", -1) <= frames["Total"]:
+                    return {}
+                frames["Partial measurement"] = True
+                frames["Missing"] = frames["Total"] - frames["Received"]
+                frames["Received but not decoded"] = frames["Received"] - frames["Decoded"]
+            elif "Tightest margin" not in values or "Actual buffer" not in values:
+                return {}
+            if frames:
+                run.record("Browser frames", **frames)
+            audio = {label: data[k] for k, label in (("pendingAudio", "Waiting to be scheduled"), ("playingAudio", "Scheduled or playing"))
+                     if type(data.get(k)) is int and 0 <= data[k] <= 100000}
+            if audio:
+                run.record("Browser audio packets", **audio)
+            run.record("Browser playback (ms)", **values)
+            if partial:
+                run.finding("Partial browser playback", f"The browser displayed {frames['Displayed']} of {frames['Total']} frames at the time of measurement.",
+                            "Compare received, decoded and displayed frames with the audio packets still waiting to be scheduled.")
+            else:
                 margin = values["Tightest margin"]
-                frames = {label: data[k] for k, label in (("frames", "Total"), ("skipped", "Skipped"),
-                          ("backlog", "Peak waiting JPEGs"), ("hidden", "Drawn while hidden"))
-                          if type(data.get(k)) is int and 0 <= data[k] <= 100000}
-                if frames:
-                    run.record("Browser frames", **frames)
-                run.record("Browser playback (ms)", **values)
                 display = f"Playback began {values['Input to display']/1000:.2f} s after input. " if "Input to display" in values else ""
                 evidence = f"The tightest decoded frame margin was {margin:,.0f} ms."
                 if "Tightest arrival margin" in values:
                     needed = max(0, values["Actual buffer"] - values["Tightest arrival margin"])
                     evidence += f" JPEG arrival times alone required {needed:,.0f} ms of initial buffer."
                 run.finding("Playback deadline", display + evidence)
-                if run.status == "done":
-                    recommend_playback(run)
+            if run.status == "done":
+                recommend_playback(run)
         return {}
 
     def validate(mode):

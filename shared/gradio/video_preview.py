@@ -14,6 +14,7 @@ from urllib.parse import quote
 import gradio as gr
 from gradio.data_classes import FileData
 
+from shared import media_process
 from shared.utils.video_decode import _build_hdr_tonemap_filter, probe_video_stream_metadata, resolve_media_binary
 
 
@@ -243,7 +244,7 @@ def ensure_fast_video_preview(video_path, cache_dir=None):
             _remember_preview(source_path, preview_path)
             return str(preview_path)
         try:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+            result = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
         except OSError:
             result = None
         if result is None or result.returncode != 0 or not tmp_path.is_file():

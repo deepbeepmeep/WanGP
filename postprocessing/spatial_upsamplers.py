@@ -473,11 +473,15 @@ def download_defs_for_value(spatial_upsampling) -> list[dict[str, Any]]:
     return [] if result is None else result if isinstance(result, list) else [result]
 
 
-def download_for_value(spatial_upsampling, process_files, **kwargs):
+def download_for_value(spatial_upsampling, process_files, *, generation_model_type=None, loaded_model_context=None, **kwargs):
     handler = find_upsampler(spatial_upsampling)
     if handler is None or not hasattr(handler, "download"):
         return False
     kwargs.setdefault("status_text", f"Downloading {_handler_def(handler)['name']} Model Files")
+    # Generation prepares assets before its model loads. Late processing can borrow only the actual loaded model.
+    for key, value in (("generation_model_type", generation_model_type), ("loaded_model_context", loaded_model_context)):
+        if value is not None and key in inspect.signature(handler.download).parameters:
+            kwargs[key] = value
     return handler.download(process_files, spatial_upsampling=spatial_upsampling, **kwargs)
 
 

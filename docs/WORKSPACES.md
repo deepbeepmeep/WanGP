@@ -53,6 +53,8 @@ For each category, the picker favors a live session, then the current conversati
 
 Showrunner and Studio use production titles. Avatar uses the cast names. A number such as **(2)** distinguishes galleries that would otherwise have the same name. You can rename a gallery without changing the app's project folder or session ID.
 
+**Deepy Jobs** uses one shared **Scheduled Jobs** gallery. In Deepy History, choose **Deepy Jobs** to browse the saved conversation for each job. Deleting the workspace leaves jobs, conversations, publications and files in place. The next run recreates the workspace.
+
 - Select a workspace to replace both galleries with its saved collection.
 - Click **+** to create a new, empty workspace.
 - Use the pencil to rename a workspace. Renaming a dedicated Deepy workspace also renames its conversation.

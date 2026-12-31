@@ -40,6 +40,11 @@ try:
 except:
     triton_installed = False
 
+try:
+    from sagegp import padding as _sage_padding
+except ImportError:
+    _sage_padding = None  # optional, including installations with older SageGP wheels
+
 # Select the SM120 / SM121 dense kernels of SageGP from tensor metadata. Experimental asymmetric paths retain their opt-in.
 _routed = None
 _wide = None
@@ -65,24 +70,41 @@ if (major, minor) in ((12, 0), (12, 1)) and triton_installed:
 
 # SageGP's RTX 50xx kernels are installed: they take priority over SageAttention 2 and 3 (sage_gp_redirect)
 sagegp_ready = _fp4_scores is not None
+
+
+def supports_indexed_rope(mode):
+    """Keep the original fused packing and rounding on backends without indexed frequencies."""
+    if mode == "sdpa":
+        return True
+    if mode != "sage2":
+        return False
+    from shared.kernels import kernel_policy
+    return not sagegp_ready or (getattr(_precise, "fused_indexed_rope", False)
+                                and kernel_policy.sage2_quality_override in (None, "regular"))
+
 _SAGE_GP_MODES = {"sage3": "fast", "sageadaptative": "adaptive"}
 
 
 def sage_gp_redirect(attn):
-    """(attention mode, Sage2 quality override) of a generation. With SageGP's RTX 50xx kernels, "sage3" runs SageGP Fast (every score
-    in NVFP4, SageAttention 3 speed at a fraction of its error) and "sageadaptative" SageGP Adaptive, both through the Sage2 path, which
-    then serves "sage2" with SageGP Precise."""
+    """Return the shared attention mode and the generation's SageGP precision.
+    Sage3 GP uses dense FP4 attention for eligible direct calls. Adaptive and Precise
+    retain their own selection and packing through the same Sage2 path.
+    """
     if attn == "sol3":
         return attn, "sol3"
     return ("sage2", _SAGE_GP_MODES[attn]) if sagegp_ready and attn in _SAGE_GP_MODES else (attn, None)
 
 
-def fp4_geometry(device, dtype, batch, queries, keys, heads, kv_heads, dim, force_attention=None):
+def fp4_geometry(device, dtype, batch, queries, keys, heads, kv_heads, dim, force_attention=None, sage3_layout=None):
     """Whether a direct kernel can consume these projections before the standard staged INT8 packing."""
     if sol3_mode(force_attention or offload.shared_state.get("_attention")) != "sage2":
         return False
     from shared.kernels import kernel_policy
-    return (_wide is not None and kernel_policy.sage2_execution_quality() in ("adaptive", "fast")
+    quality = kernel_policy.sage2_execution_quality()
+    if dim == 128 and quality == "fast" and hasattr(_fp4_scores, "dense_fp4_supported") and _fp4_scores.dense_fp4_supported(
+            device, dtype, batch, queries, keys, heads, kv_heads, dim, sage3_layout):
+        return True
+    return (_wide is not None and quality in ("adaptive", "fast")
             and _wide.preferred(device, dtype, batch, queries, keys, heads, kv_heads, dim))
 
 
@@ -560,7 +582,7 @@ def sage_staged(device, head_dim, force_attention=None, masked=False, *, dtype=N
     return None if settings is None else (sage2_core, settings)
 
 
-def indexed_window_plans(ring, steps, global_rows, max_global_keys, group_bytes):
+def indexed_window_plans(ring, steps, global_rows, max_global_keys, group_bytes, *, deferred=False):
     """Optional shared Sage2 plans over an interleaved (row, head, Q/K/V, channel) buffer, one per window step."""
     from shared.kernels import dispatch
     if ring.ndim != 4 or ring.shape[2] != 3 or not dispatch.cuda_inference(ring, dtypes=(torch.float16, torch.bfloat16), approximate=True):
@@ -568,7 +590,7 @@ def indexed_window_plans(ring, steps, global_rows, max_global_keys, group_bytes)
     staged = sage_staged(ring.device, ring.shape[-1])
     prepare = getattr(staged[0], "indexed_window_plans", None) if staged is not None else None
     if prepare is not None:
-        return prepare(staged[1], ring, steps, global_rows, max_global_keys, group_bytes)
+        return prepare(staged[1], ring, steps, global_rows, max_global_keys, group_bytes, deferred=deferred)
     return None
 
 __all__ = [
@@ -589,7 +611,7 @@ __all__ = [
 _WAVE_KEYS = 8192  # keys of the probe's launches: long enough for the attention kernel to outweigh what surrounds it
 
 
-def launch_waves(device, head_dim, force_attention=None, masked=False):
+def launch_waves(device, head_dim, force_attention=None, masked=False, *, tail_staged=None):
     """shared.kernels.launch_waves.LaunchWaves of the attention kernel that the staged functions (sage_staged) or pay_attention would
     run on this device, with this force_attention and head_dim (a mask when masked): the query rows of one head that one of its
     programs covers (.rows), how many programs the device runs at once and what a part-filled last wave costs. Probed once per
@@ -600,7 +622,7 @@ def launch_waves(device, head_dim, force_attention=None, masked=False):
     attn = force_attention or offload.shared_state["_attention"]
     if attn in sparge_core.MODES.values() or not masked and sol3_mode(attn) in ("sol", "sol3", "veda", "vsa"):
         return None
-    staged = sage_staged(device, head_dim, force_attention, masked)
+    staged = tail_staged if tail_staged is not None else sage_staged(device, head_dim, force_attention, masked)
     rows = None
 
     def scratch(length, width):  # only while probing (no generator may be made during CUDA graph recording); no FP32 copy of the whole: a block repeated
@@ -610,17 +632,31 @@ def launch_waves(device, head_dim, force_attention=None, masked=False):
     if staged is not None:
         core, settings = staged
         width = settings.get("padded_dim") or head_dim
-        rows = core.program_rows(settings, head_dim) if hasattr(core, "program_rows") else None
+        prefix = tail_staged is not None and core is _precise
+        if prefix or (tail_staged is not None and core is sage1_core):
+            rows = 128
+        elif hasattr(core, "program_rows"):
+            rows = core.program_rows(settings, head_dim)
         identity = f"{core.__name__.rsplit('.', 1)[-1]} {' '.join(f'{key}={settings[key]}' for key in sorted(settings) if key != 'padded_dim')} d{width}"
 
         def prepare(most):
             q = scratch(most, width)
-            mask = torch.ones((1, 1, 1, _WAVE_KEYS), device=device, dtype=torch.bool) if masked else None
-            staged_k, staged_v = core.staged_quantize_k([scratch(_WAVE_KEYS, width)], settings), core.staged_quantize_v([scratch(_WAVE_KEYS, width)], settings)
+            if tail_staged is not None and settings.get("prefix_mask"):
+                tail = torch.ones((1, 1, _WAVE_KEYS), device=device, dtype=torch.bool)
+            elif tail_staged is not None:
+                tail = torch.full((1,), _WAVE_KEYS - 1, device=device, dtype=torch.int32)
+            else:
+                mask = torch.ones((1, 1, 1, _WAVE_KEYS), device=device, dtype=torch.bool) if masked else None
+            probe = dict(settings, valid_lengths=tail) if prefix else settings
+            staged_k, staged_v = core.staged_quantize_k([scratch(_WAVE_KEYS, width)], probe), core.staged_quantize_v([scratch(_WAVE_KEYS, width)], probe)
 
             def stage(length):
                 query = q[:, :length]
-                staged_q = core.staged_quantize_q(query, settings)
+                staged_q = core.staged_quantize_q(query, probe)
+                if prefix:
+                    return lambda: core.staged_attention(query, [staged_q, staged_k, staged_v], probe)
+                if tail_staged is not None:
+                    return lambda: attend_masked_tail(query, [staged_q, staged_k, staged_v], tail, core, settings)
                 return lambda: core.staged_attention(query, [staged_q, staged_k, staged_v], settings, mask)
             return stage
     else:
@@ -734,6 +770,132 @@ def _constrained_attention(qkv, mask, causal, window, q_lens, k_lens, scale, dro
     return out.transpose(1, 2).to(out_dtype)
 
 
+def validate_padding(source, valid_lengths, padding_mode):
+    """Right tails only. A repeated suffix includes all rows and requires identical projected keys and values."""
+    if (padding_mode not in ("repeated", "masked") or not isinstance(valid_lengths, torch.Tensor)
+            or valid_lengths.dtype != torch.int32 or valid_lengths.device != source.device
+            or valid_lengths.shape != (source.size(0),) or not valid_lengths.is_contiguous()):
+        raise ValueError("Right padding requires a mode and one contiguous device int32 length per sample")
+
+
+def _padding_fp8(capability, tokens):
+    # Older SageGP wheels only shipped the Ada and GeForce device images.
+    if hasattr(_sage_padding, "supports_fp8"):
+        return _sage_padding.supports_fp8(capability, tokens)
+    return capability in ((8, 9), (12, 0), (12, 1)) and tokens % 64 == 0
+
+
+def padding_staged(device, dim, dtype, tokens, mode=None, masked=False):
+    from shared.kernels import kernel_policy
+    mode = mode or offload.shared_state["_attention"]
+    cc = torch.cuda.get_device_capability(device) if mode == "sage2" and device.type == "cuda" else None
+    fp8 = _padding_fp8(cc, tokens)
+    # Strict precision retains the original masked FP16 path.
+    native_mask = fp8 and cc in ((9, 0), (10, 0), (10, 3)) and kernel_policy.allow_approximate()
+    staged = sage_staged(device, dim, mode, masked=masked and not native_mask, dtype=dtype)
+    if mode == "sage2" and sage2_core is not None and (staged is None or not fp8):
+        settings = sage2_core.staged_settings(device, True, offload.shared_state.get("_sage_v_scaling", False), dim)
+        staged = (sage2_core, settings) if settings is not None else None
+    if staged is None:
+        return None
+    core, settings = staged
+    native = settings.get("qk_quant_gran") in ("per_warp", "per_thread")
+    if native and (settings["pv_accum_dtype"] != ("fp32+fp32" if cc == (9, 0) else "fp32+fp16") or settings["smooth_v"]):
+        return None
+    return staged
+
+
+def supports_graph_bucket(device, dtype, tokens, heads, dim, mode):
+    """Whether right-padded self-attention has a staged kernel for this graph layout."""
+    from shared.kernels import kernel_policy
+    if mode == "sage2" and kernel_policy.sage2_quality_override not in (None, "regular"):
+        # Fast and Adaptive can start with one Precise step. Keep the same layout for all steps.
+        return False
+    staged = staged_masked_tail(device, dim, dtype, tokens, mode, heads=heads, kv_heads=heads)
+    # A general mask can switch Sage versions. Automatic bucketing must
+    # preserve the version selected for the unpadded call.
+    if staged is None or (mode == "sage") != (staged[0] is sage1_core):
+        return False
+    # Keep dense Precise on older installations lacking its device-length kernel.
+    return not (mode == "sage2" and _precise is not None and staged[0] is not _precise
+                and _sagegp_dense_core(device, dtype, 1, tokens, tokens, heads, heads, dim) is _precise)
+
+
+def staged_masked_tail(device, dim, dtype, tokens, mode, *, batch=1, heads=0, kv_heads=0):
+    """Keep the masked core's packing and broadcast mask on the portable path."""
+    from shared.kernels import kernel_policy
+    if (_sage_padding is None or mode not in ("sage", "sage2") or device.type != "cuda" or torch.version.hip
+            or dim not in (64, 128) or tokens <= 0 or dtype not in (torch.float16, torch.bfloat16)
+            or not kernel_policy.allow_approximate()):
+        return None
+    capability = torch.cuda.get_device_capability(device)
+    if capability < (7, 5) or (tokens % 128 and capability not in ((9, 0), (10, 0), (10, 3))):
+        return None
+    if mode == "sage2" and _padding_fp8(capability, tokens):
+        if (heads and hasattr(_precise, "supports_masked_tail")
+                and _sagegp_dense_core(device, dtype, batch, tokens, tokens, heads, kv_heads, dim) is _precise
+                and _precise.supports_masked_tail(device)):
+            return _precise, {"int8_scores": True, "masked_tail": True}
+        staged = padding_staged(device, dim, dtype, tokens, mode)
+        if staged is not None and staged[1].get("qk_quant_gran") in ("per_warp", "per_thread"):
+            settings = {**staged[1], "masked_tail": True}
+            if capability in ((9, 0), (10, 0), (10, 3)):
+                settings["prefix_mask"] = True
+            return staged[0], settings
+    if tokens % 128 or not hasattr(_sage_padding, "masked_per_block"):
+        return None
+    # Sage1 on Turing has flattened rows and block-major scales. Sage2 uses
+    # 64 or 128 query rows per scale depending on available shared memory.
+    staged = sage_staged(device, dim, mode, masked=True, dtype=dtype)
+    if staged is None:
+        return None
+    core, settings = staged
+    if core is not sage1_core and settings.get("qk_quant_gran") != "per_block":
+        return None
+    return core, {**settings, "prefix_mask": True}
+
+
+def attend_masked_tail(out, quantized, tail, core, settings):
+    q, k, v = quantized
+    quantized.clear()
+    if settings.get("masked_tail"):
+        return _sage_padding.fp8(out, q, k, v, tail, "masked")
+    _sage_padding.masked_per_block(out, q, k, v[0], tail, settings.get("block_m", 128))
+    return out if v[1] is None else core.scale_output(out, v[1], 2)
+
+
+def _padded_attention(qkv, lengths, padding_mode, mode, recycle_q):
+    """Use the selected Sage core's packing and the physical bank's normal scale strides."""
+    q, k, v = qkv
+    if (_sage_padding is None or not q.is_cuda or mode not in ("sage", "sage2")
+            or q.ndim != 4 or k.ndim != 4 or k.shape != v.shape or q.size(0) != k.size(0)
+            or q.size(3) != k.size(3) or q.size(3) not in (64, 128) or not min(*k.shape, *q.shape)
+            or q.size(2) % k.size(2) or q.dtype not in (torch.float16, torch.bfloat16)
+            or not all(t.device == q.device and t.dtype == q.dtype and t.is_contiguous() for t in (q, k, v))):
+        return None
+    staged = padding_staged(q.device, q.size(3), q.dtype, k.size(1), mode, padding_mode == "masked")
+    if staged is None:
+        return None
+    core, settings = staged
+    native = settings.get("qk_quant_gran") in ("per_warp", "per_thread")
+    recycle_q = recycle_q and not (torch._C._overlaps(q, k) or torch._C._overlaps(q, v))
+    if recycle_q:
+        core, settings = owned_query_staged(staged)
+    qkv.clear()
+    if padding_mode == "masked":
+        k, v = _sage_padding.exclude_tail(k, v, lengths)
+    elif settings.get("qk_quant_gran") != "per_warp":
+        k = k.clone()  # smoothing in place, the original K may belong to a cache
+    kp, vp = core.staged_quantize_k([k], settings), core.staged_quantize_v([v], settings)
+    del k, v
+    qp = core.staged_quantize_q(q, settings)
+    out = q if recycle_q else torch.empty_like(q)
+    if native:
+        return _sage_padding.fp8(out, qp, kp, vp, lengths, padding_mode)
+    _sage_padding.per_block(out, qp, kp, vp[0], lengths, padding_mode, settings.get("block_m", 128))
+    return out if vp[1] is None else core.scale_output(out, vp[1], 2)
+
+
 def pay_attention(
     qkv_list,
     dropout_p=0.,
@@ -751,6 +913,9 @@ def pay_attention(
     sol3_suffix_tokens=0,
     sol_tau=None,
     sol_blocks=None,
+    valid_lengths=None,
+    padding_mode=None,
+    sage3_layout=None,
 ):
     global _HEAD_DIM_SDPA_WARNED
     # format : torch.Size([batches, tokens, heads, head_features])
@@ -761,6 +926,20 @@ def pay_attention(
     mode = force_attention or offload.shared_state["_attention"]
     if mode in ("veda", "vsa"):  # attention of their own model's layers: every other call of the generation takes the selected mode
         mode = force_attention = offload.shared_state.get("_attention_fallback") or get_default_attention_mode()
+    if valid_lengths is not None or padding_mode is not None:
+        validate_padding(qkv_list[0], valid_lengths, padding_mode)
+        if (causal or attention_mask is not None or q_lens is not None or k_lens is not None
+                or window_size != (-1, -1) or dropout_p):
+            raise ValueError("Right padding cannot be combined with other masks or dropout")
+        if softmax_scale is None and not deterministic and not (torch.is_grad_enabled() and any(t.requires_grad for t in qkv_list)):
+            result = _padded_attention(qkv_list, valid_lengths, padding_mode, sage_gp_redirect(mode)[0], recycle_q)
+            if result is not None:
+                return result
+        if padding_mode == "masked":
+            cols = torch.arange(qkv_list[1].size(1), device=valid_lengths.device)
+            attention_mask = cols[None, None, :] < valid_lengths[:, None, None]
+        elif mode == "sdpa" and qkv_list[0].size(2) != qkv_list[1].size(2):
+            return _constrained_attention(qkv_list, None, False, window_size, None, None, softmax_scale, 0., mode, deterministic)
     if mode in sparge_core.MODES.values():
         if causal or window_size != (-1, -1) or dropout_p or q_lens is not None or k_lens is not None or softmax_scale is not None:
             if attention_mask is not None:
@@ -827,6 +1006,8 @@ def pay_attention(
             projections = [q, k, v]
             del q, k, v
             options = {"int8_scores": True} if core is _precise else {}
+            if core is _fp4_scores and hasattr(core, "dense_fp4_supported"):
+                options["conditioning"] = sage3_layout
             return core.attention_owned(projections, recycle_q=recycle_q, **options).to(out_dtype)
     # a block recorded for a CUDA graph: Sage 3 kernels, which are not known to run on PyTorch's current stream, give way to Sage 2
     if attn == "sage3" and sageattn2 is not None and cuda_graphs.recording(): attn = "sage2"

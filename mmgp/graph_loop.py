@@ -6,11 +6,11 @@ node of an instantiated graph, and a long graph takes longer to capture and inst
     with graph_loop.loop(iterations, counter):
         ...kernels of one turn...
 
-runs during a capture: the counter (one int64 on the device) is zeroed, the body is recorded on a stream of its own into the WHILE node's
-graph, and a step kernel ends each turn (counter += 1, another turn while counter < iterations). Kernels of the body address their turn's
-data through the counter (row offsets read on the device); their other pointers are fixed. The body runs once at least: iterations >= 1.
+runs during a capture: one kernel initializes the counter (one int64 on the device) and the WHILE condition. The body is recorded
+on a stream of its own into the WHILE node's graph. A step kernel increments the counter and requests another turn while the counter
+is below the iteration count. The body's kernels use this counter to select their rows. Their other pointers are fixed.
 The body allocates nothing: allocators do not see its capture, so a tensor allocated there could be reused while the graph still uses it.
-Requires an NVIDIA driver of CUDA 12.3 or later (available()); the driver API is reached through ctypes and the step kernel is a
+Requires an NVIDIA driver of CUDA 12.3 or later (available()); the driver API is reached through ctypes and both kernels ship in a
 fatbin for sm_75 to sm_120 (graph_loop_step.cu), so nothing is compiled."""
 import contextlib
 import ctypes
@@ -22,9 +22,9 @@ from pathlib import Path
 import torch
 from tqdm import tqdm
 
-_CONDITIONAL, _WHILE, _ASSIGN_DEFAULT, _SET_DEPENDENCIES, _RELAXED, _CAPTURING = 13, 1, 1, 1, 2, 1
+_CONDITIONAL, _WHILE, _SET_DEPENDENCIES, _RELAXED, _CAPTURING = 13, 1, 1, 2, 1
 _state = None  # None: not loaded yet, False: unavailable, else the driver library
-_modules = {}  # CUcontext -> the step kernel's CUfunction in that context
+_modules = {}  # CUcontext -> (start, step) CUfunctions in that context
 _streams = {}  # device index -> the stream bodies are recorded on
 _available = {}  # device index -> whether loops can be recorded there
 stats = {"loops": 0, "body_nodes": 0}  # loops recorded and the nodes of their bodies (a graph's node count leaves them out)
@@ -75,20 +75,27 @@ def _driver():
     return _state
 
 
-def _step_function(lib):
+def _loop_functions(lib):
     context = ctypes.c_void_p()
     _check(lib.cuCtxGetCurrent(ctypes.byref(context)), "cuCtxGetCurrent")
-    function = _modules.get(context.value)
-    if function is None:
+    functions = _modules.get(context.value)
+    if functions is None:
         image = (Path(__file__).with_name("graph_loop_step.fatbin")).read_bytes()
-        module, function = ctypes.c_void_p(), ctypes.c_void_p()
+        module, start, step = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
         buffer = ctypes.create_string_buffer(image, len(image))
         if lib.cuModuleLoadData(ctypes.byref(module), buffer):  # no code for this GPU in the fatbin
-            function = False
+            functions = False
         else:
-            _check(lib.cuModuleGetFunction(ctypes.byref(function), module, b"mmgp_loop_step"), "cuModuleGetFunction")
-        _modules[context.value] = function
-    return function
+            _check(lib.cuModuleGetFunction(ctypes.byref(start), module, b"mmgp_loop_start"), "cuModuleGetFunction")
+            _check(lib.cuModuleGetFunction(ctypes.byref(step), module, b"mmgp_loop_step"), "cuModuleGetFunction")
+            functions = start, step
+        _modules[context.value] = functions
+    return functions
+
+
+def _launch(lib, function, stream, *args):
+    pointers = (ctypes.c_void_p * len(args))(*(ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in args))
+    _check(lib.cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, stream.cuda_stream, pointers, None), "cuLaunchKernel")
 
 
 def available(device=None):
@@ -101,7 +108,7 @@ def available(device=None):
     if known is None:
         with torch.cuda.device(index):
             torch.cuda.synchronize()  # the device's context exists (PyTorch creates it lazily)
-            known = _available[index] = bool(_step_function(lib))
+            known = _available[index] = bool(_loop_functions(lib))
     return known
 
 
@@ -192,19 +199,28 @@ def loop(iterations, counter, pool=None):
     the memory the capture freed before the loop and leaves its own to the rest of the capture."""
     if iterations < 1:
         raise ValueError("a CUDA graph loop runs its body once at least")
+    if not counter.is_cuda or counter.dtype != torch.int64 or counter.numel() != 1:
+        raise ValueError("a CUDA graph loop counter must be one int64 on the GPU")
     from . import allocator
     lib = _driver()
     outer = torch.cuda.current_stream(counter.device)
-    counter.zero_()
     status, capture_id, graph, size = ctypes.c_int(), ctypes.c_uint64(), ctypes.c_void_p(), ctypes.c_size_t()
-    dependencies, edges = ctypes.c_void_p(), ctypes.c_void_p()
-    _check(lib.cuStreamGetCaptureInfo_v3(outer.cuda_stream, ctypes.byref(status), ctypes.byref(capture_id), ctypes.byref(graph), ctypes.byref(dependencies),
-                                         ctypes.byref(edges), ctypes.byref(size)), "cuStreamGetCaptureInfo")
+    _check(lib.cuStreamGetCaptureInfo_v3(outer.cuda_stream, ctypes.byref(status), ctypes.byref(capture_id), ctypes.byref(graph), None, None, None),
+           "cuStreamGetCaptureInfo")
     if status.value != _CAPTURING:
         raise RuntimeError("[mmgp] a CUDA graph loop is recorded during a capture")
     context, handle = ctypes.c_void_p(), ctypes.c_uint64()
     _check(lib.cuCtxGetCurrent(ctypes.byref(context)), "cuCtxGetCurrent")
-    _check(lib.cuGraphConditionalHandleCreate(ctypes.byref(handle), graph, context, 1, _ASSIGN_DEFAULT), "cuGraphConditionalHandleCreate")
+    # A default assigned by CUDA at each graph launch adds a gap between replays (~50 us on a 5090 under Windows).
+    # Initialize the condition in the counter reset node instead. The WHILE must depend on this kernel on every replay.
+    _check(lib.cuGraphConditionalHandleCreate(ctypes.byref(handle), graph, context, 0, 0), "cuGraphConditionalHandleCreate")
+    start, step = _loop_functions(lib)
+    address = ctypes.c_void_p(counter.data_ptr())
+    _launch(lib, start, outer, address, handle)
+    torch.autograd.graph.increment_version(counter)
+    dependencies, edges = ctypes.c_void_p(), ctypes.c_void_p()
+    _check(lib.cuStreamGetCaptureInfo_v3(outer.cuda_stream, ctypes.byref(status), ctypes.byref(capture_id), ctypes.byref(graph), ctypes.byref(dependencies),
+                                         ctypes.byref(edges), ctypes.byref(size)), "cuStreamGetCaptureInfo")
     params = _NodeParams(type=_CONDITIONAL)
     conditional = _ConditionalParams.from_buffer(params.union)
     conditional.handle, conditional.type, conditional.size, conditional.ctx = handle.value, _WHILE, 1, context.value
@@ -213,7 +229,6 @@ def loop(iterations, counter, pool=None):
     _check(lib.cuStreamUpdateCaptureDependencies_v2(outer.cuda_stream, ctypes.byref(node), None, 1, _SET_DEPENDENCIES), "cuStreamUpdateCaptureDependencies")
     body_graph = conditional.graph_out[0]
     body = stream(counter.device)
-    function = _step_function(lib)
     device = counter.device.index
     with torch.cuda.stream(body):
         _check(lib.cuStreamBeginCaptureToGraph(body.cuda_stream, body_graph, None, None, 0, _RELAXED), "cuStreamBeginCaptureToGraph")
@@ -222,9 +237,7 @@ def loop(iterations, counter, pool=None):
             allocator.alias_capture_stream(body, outer)
         try:
             yield
-            arguments = (ctypes.c_void_p(counter.data_ptr()), ctypes.c_longlong(iterations), ctypes.c_uint64(handle.value))
-            pointers = (ctypes.c_void_p * 3)(*(ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in arguments))
-            _check(lib.cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, body.cuda_stream, pointers, None), "cuLaunchKernel")
+            _launch(lib, step, body, address, ctypes.c_longlong(iterations), handle)
         finally:
             if pool is not None:  # as torch.cuda.use_mem_pool: the use this routing took is given back (the capture keeps its own)
                 allocator.alias_capture_stream(body, None)

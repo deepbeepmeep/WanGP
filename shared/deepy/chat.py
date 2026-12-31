@@ -210,8 +210,9 @@ def _shell_markup(deepy_type: str = "", sessions: list[dict[str, Any]] | None = 
 
 
 def render_shell_html(deepy_type: str = "", sessions: list[dict[str, Any]] | None = None, active_id: str = "", multi_session_enabled: bool = False) -> str:
+    from shared.deepy.documents import EXTENSIONS
     catalog = html.escape(json.dumps(list(sessions or []), ensure_ascii=False), quote=True)
-    return f"<div id='{CHAT_HOST_ID}' data-wangp-assistant-chat-mounted='true' data-deepy-type='{html.escape(normalize_deepy_type(deepy_type))}' data-session-catalog='{catalog}' data-active-session-id='{html.escape(active_id, quote=True)}' data-multi-session-enabled='{str(bool(multi_session_enabled)).lower()}'>{_shell_markup(deepy_type, sessions, active_id, multi_session_enabled)}</div>"
+    return f"<div id='{CHAT_HOST_ID}' data-wangp-assistant-chat-mounted='true' data-deepy-type='{html.escape(normalize_deepy_type(deepy_type))}' data-document-types='{','.join(sorted(EXTENSIONS))}' data-session-catalog='{catalog}' data-active-session-id='{html.escape(active_id, quote=True)}' data-multi-session-enabled='{str(bool(multi_session_enabled)).lower()}'>{_shell_markup(deepy_type, sessions, active_id, multi_session_enabled)}</div>"
 
 
 def render_stats_html() -> str:
@@ -229,26 +230,28 @@ def render_launcher_html() -> str:
 
 def render_settings_launcher_html() -> str:
     return (
+        "<div class='chat__settings-launchers'>"
         f"<button id='{SETTINGS_TOGGLE_ID}' class='chat__settings-toggle' type='button' "
         "aria-label='Toggle Deepy settings' aria-expanded='false'>"
         "<span class='chat__settings-toggle-text'>Settings</span>"
-        "</button>"
+        "</button></div>"
     )
 
 
 def get_css() -> str:
-    return '\n'.join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ('chat.css', 'workspaces.css', 'workspace_viewer.css', 'app_player.css'))
+    return '\n'.join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ('chat.css', 'workspaces.css', 'workspace_viewer.css', 'app_player.css', 'session_browser.css'))
 
 
 def embed_plugin_chat(page: str) -> str:
     """Provide mountDeepyChat in a plugin page without a plugin-specific asset route."""
+    from shared.deepy.documents import EXTENSIONS
     script = (Path(__file__).with_name("web") / "plugin_chat.js").read_text(encoding="utf-8")
-    return page.replace("<!-- DEEPY CHAT -->", f"<script>{script}</script>")
+    return page.replace("<!-- DEEPY CHAT -->", f"<script>window.deepyDocumentTypes = {json.dumps(sorted(EXTENSIONS))};\n{script}</script>")
 
 
 def get_javascript() -> str:
     shared_scripts = '\n'.join((Path(__file__).parents[1] / 'gradio' / name).read_text(encoding='utf-8') for name in ('page_gpu.js', 'form_sync.js', 'generation_state.js'))
-    return shared_scripts + '\n' + "\n".join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ("transport.js", "gradio_transport.js", "chat.js", "compact_actions.js", "voice.js", "workspaces.js", "gallery_selection.js", "media_view.js", "workspace_viewer.js", "app_player.js", "hybrid_transport.js"))
+    return shared_scripts + '\n' + "\n".join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ("transport.js", "gradio_transport.js", "chat.js", "compact_actions.js", "voice.js", "workspaces.js", "gallery_selection.js", "media_view.js", "workspace_viewer.js", "app_player.js", "plugin_chat.js", "session_browser.js", "hybrid_transport.js"))
 
 
 def _touch_chat(session) -> int:
@@ -352,7 +355,16 @@ def _message_has_renderable_output(record: dict[str, Any]) -> bool:
 
 def _chat_upload_attachments(media: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
     # Uploads saved before they kept their path, or whose file is gone, have no card.
-    return [(item['media_id'], attachment) for item in media if item.get('chat_upload') and (attachment := _attachment_from_path(item.get('path', ''), item['title']))]
+    cards = []
+    for item in media:
+        if not item.get('chat_upload'):
+            continue
+        attachment = _attachment_from_path(item.get('path', ''), item['title'], upload=bool(item.get('document')))
+        if attachment:
+            if item.get('document'):
+                attachment.update(kind='upload', subtitle=f"{item['size']:,} bytes")
+            cards.append((item['media_id'], attachment))
+    return cards
 
 
 def pending_uploads(session) -> list[dict[str, str]]:
@@ -426,7 +438,10 @@ def add_user_message(session, text: str, queued: bool = False, client_submission
             if media:
                 record["runtime_media"] = media
         elif session.pending_chat_media:
-            record["runtime_media"] = [{key: value for key, value in item.items() if key not in ('chat_upload', 'path')} for item in session.pending_chat_media]
+            record["runtime_media"] = [{key: value for key, value in item.items() if key not in ('chat_upload', 'path')} for item in session.pending_chat_media if not item.get('document')]
+            documents = [{'name': item['title'], 'read': item['document']} for item in session.pending_chat_media if item.get('document')]
+            if documents:
+                record['documents'] = documents
             record["attachments"] = [attachment for _media_id, attachment in _chat_upload_attachments(session.pending_chat_media)]
             session.pending_chat_media = []
         session.chat_transcript.append(record)
@@ -493,6 +508,11 @@ def build_user_model_message(session, text: str, *, toolbox=None) -> dict[str, A
         )
     runtime_context_getter = getattr(toolbox, "get_runtime_context", None)
     runtime_context = runtime_context_getter() if callable(runtime_context_getter) else ""
+    if record and record.get('documents'):
+        from shared.deepy.documents import references
+        policy = session.file_access_policy
+        root = policy.virtualize_path(policy.workspace)
+        runtime_context = '\n'.join(filter(None, (runtime_context, references(record['documents'], root))))
     if turn and turn.get("generation_notification"):
         runtime_context = "\n".join(filter(None, (runtime_context, turn["generation_notification"])))
     if getattr(session, "plugin_turn_state", None):
@@ -1742,19 +1762,21 @@ def _physical_attachment_path(value: Any, file_access_policy=None) -> str:
         return path
 
 
-def _attachment_from_path(path: str, label: str | None = None) -> dict[str, Any] | None:
+def _attachment_from_path(path: str, label: str | None = None, *, upload=False) -> dict[str, Any] | None:
     clean_path = str(path or "").strip()
     if len(clean_path) == 0:
         return None
     normalized_path = clean_path
     if normalized_path.startswith("/gradio_api/file="):
         normalized_path = normalized_path.split("=", 1)[1]
-    normalized_path = urllib.parse.unquote(normalized_path).replace("\\", "/")
+    if not upload:
+        normalized_path = urllib.parse.unquote(normalized_path)
+    normalized_path = normalized_path.replace("\\", "/")
     normalized_path = os.path.normpath(normalized_path).replace("\\", "/")
     path_key = normalized_path.lower()
     from shared.utils.downloads import register_file_download
     try:
-        href = register_file_download(normalized_path)["url"]
+        href = register_file_download(normalized_path, 'application/octet-stream' if upload else None)["url"]
     except FileNotFoundError:  # a path the model wrote that is not a local file here (an @alias path, a typo): no attachment, never a broken chat
         return None
     ext = os.path.splitext(normalized_path)[1].lower()
@@ -2235,10 +2257,12 @@ def _render_pending_upload(media_id: str, attachment: dict[str, Any]) -> str:
     label = html.escape(attachment["label"])
     kind = html.escape(attachment["kind"])
     thumb_url = attachment["thumb_url"]
+    title = f"<span class='chat__attachment-title'>{label}</span>"
+    details = f"<span>{title}<small>{html.escape(attachment['subtitle'])}</small></span>" if kind == 'upload' else f"<span hidden>{title}</span>"
     thumb_html = f"<img class='chat__attachment-thumb' src='{html.escape(thumb_url)}' alt=''>{_attachment_icon(attachment['kind'], hidden=True)}" if thumb_url else _attachment_icon(attachment["kind"])
     return (
         f"<span class='chat__pending-upload' title='{label}'>"
-        f"<a class='chat__pending-upload-link' data-media-kind='{kind}' href='{html.escape(attachment['href'])}' target='_blank' rel='noopener'>{thumb_html}<span class='chat__attachment-title' hidden>{label}</span></a>"
+        f"<a class='chat__pending-upload-link' data-media-kind='{kind}' href='{html.escape(attachment['href'])}' target='_blank' rel='noopener'>{thumb_html}{details}</a>"
         f"<button type='button' data-unattach='{html.escape(media_id)}' aria-label='Remove {label}'>×</button>"
         "</span>"
     )

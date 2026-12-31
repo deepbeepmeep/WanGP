@@ -71,7 +71,7 @@ export function openMedia(item, { items = [item], actions = [], onClose = null, 
     onClose?.();
   };
   const keys = event => {
-    if (event.key === 'Escape') { event.stopPropagation(); close(); }
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
     else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.stopPropagation(); step(event.key === 'ArrowLeft' ? -1 : 1); }
   };
   back.addEventListener('pointerdown', event => { pressedOutside = event.target === back; });  // moving a picture and letting go outside it keeps the viewer open

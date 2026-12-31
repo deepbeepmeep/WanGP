@@ -3,9 +3,11 @@
 # Modifications Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 import cv2
 import torch
 import numpy as np
+from mmgp import cuda_graphs
 from . import util
 from .wholebody import Wholebody, HWC3, resize_image
 from .native import pose_models
@@ -24,7 +26,7 @@ def convert_to_numpy(image):
         raise f'Unsurpport datatype{type(image)}, only surpport np.ndarray, torch.Tensor, Pillow Image.'
     return image
 
-def draw_pose(pose, H, W, use_hand=False, use_body=False, use_face=False):
+def draw_pose(pose, H, W, use_hand=False, use_body=False, use_face=False, *, rgb=False):
     bodies = pose['bodies']
     faces = pose['faces']
     hands = pose['hands']
@@ -33,9 +35,9 @@ def draw_pose(pose, H, W, use_hand=False, use_body=False, use_face=False):
     canvas = np.zeros(shape=(H, W, 3), dtype=np.uint8)
 
     if use_body:
-        canvas = util.draw_bodypose(canvas, candidate, subset)
+        canvas = util.draw_bodypose(canvas, candidate, subset, rgb=rgb)
     if use_hand:
-        canvas = util.draw_handpose(canvas, hands)
+        canvas = util.draw_handpose(canvas, hands, rgb=rgb)
     if use_face:
         canvas = util.draw_facepose(canvas, faces)
 
@@ -43,7 +45,8 @@ def draw_pose(pose, H, W, use_hand=False, use_body=False, use_face=False):
 
 
 def _to_uint8_rgb(image):
-    image = convert_to_numpy(image)
+    if not isinstance(image, np.ndarray):
+        image = convert_to_numpy(image)
     if image.ndim == 3 and image.shape[0] in (1, 3, 4) and image.shape[0] != image.shape[-1]:
         image = np.transpose(image, (1, 2, 0))
     if image.ndim == 2:
@@ -292,9 +295,9 @@ def _apply_pose_alignment(pose: dict, scales: dict, offset: np.ndarray, ref_rati
 def _render_pose_map(pose: dict, render_shape, orig_shape, *, use_face=True):
     render_h, render_w = render_shape
     orig_h, orig_w = orig_shape
-    canvas = draw_pose(pose, render_h, render_w, use_hand=True, use_body=True, use_face=use_face)
+    canvas = draw_pose(pose, render_h, render_w, use_hand=True, use_body=True, use_face=use_face, rgb=True)
     interpolation = cv2.INTER_LANCZOS4 if orig_h * orig_w > render_h * render_w else cv2.INTER_AREA
-    return cv2.resize(canvas[..., ::-1], (orig_w, orig_h), interpolation=interpolation)
+    return cv2.resize(canvas, (orig_w, orig_h), interpolation=interpolation)
 
 
 def _render_pose_map_overscan(pose: dict, render_shape, orig_shape, overscan: float, *, use_face=True):
@@ -328,11 +331,11 @@ def _render_pose_map_overscan(pose: dict, render_shape, orig_shape, overscan: fl
     pose_for_draw["hands"] = _remap_points(pose_for_draw["hands"])
     pose_for_draw["faces"] = _remap_points(pose_for_draw["faces"])
 
-    canvas = draw_pose(pose_for_draw, expanded_h, expanded_w, use_hand=True, use_body=True, use_face=use_face)
+    canvas = draw_pose(pose_for_draw, expanded_h, expanded_w, use_hand=True, use_body=True, use_face=use_face, rgb=True)
     canvas = canvas[pad_y:pad_y + render_h, pad_x:pad_x + render_w]
     orig_h, orig_w = orig_shape
     interpolation = cv2.INTER_LANCZOS4 if orig_h * orig_w > render_h * render_w else cv2.INTER_AREA
-    return cv2.resize(canvas[..., ::-1], (orig_w, orig_h), interpolation=interpolation)
+    return cv2.resize(canvas, (orig_w, orig_h), interpolation=interpolation)
 
 
 def _build_single_person_pose(candidate, subset):
@@ -388,95 +391,72 @@ def _build_single_person_pose(candidate, subset):
 
 class PoseAnnotator:
     def __init__(self, cfg):
-        self.pose_estimation = Wholebody()
+        self.pose_estimation = Wholebody(single_crop=cfg.get("SINGLE_CROP", False))
         self.resize_size = cfg.get("RESIZE_SIZE", 1024)
         self.use_body = cfg.get('USE_BODY', True)
         self.use_face = cfg.get('USE_FACE', True)
         self.use_hand = cfg.get('USE_HAND', True)
+        self.framing = None
 
     @torch.no_grad()
     @torch.inference_mode
-    def forward(self, image):
-        image = convert_to_numpy(image)
-        input_image = HWC3(image[..., ::-1])
-        return self.process(resize_image(input_image, self.resize_size), image.shape[:2])
+    def forward(self, image, *, only=None):
+        return self.process(*self.prepare(image), only=only)
 
-    def process(self, ori_img, ori_shape):
-        ori_h, ori_w = ori_shape
-        ori_img = ori_img.copy()
-        H, W, C = ori_img.shape
+    def prepare(self, image):
+        if not isinstance(image, np.ndarray):
+            image = convert_to_numpy(image)
+        input_image = cv2.cvtColor(HWC3(image), cv2.COLOR_RGB2BGR)
+        if self.framing is not None:
+            # The detector and estimator already resample to their own input
+            # sizes. Keep the whole field of view until we have the landmarks.
+            return input_image, self.framing.output_shape
+        return resize_image(input_image, self.resize_size), image.shape[:2]
+
+    def process(self, ori_img, ori_shape, *, only=None):
         with torch.no_grad():
-            candidate, subset, det_result = self.pose_estimation(ori_img)
-            
-            if len(candidate) == 0:
-                # No detections - return empty results
-                empty_ret_data = {}
-                if self.use_body:
-                    empty_ret_data["detected_map_body"] = np.zeros((ori_h, ori_w, 3), dtype=np.uint8)
-                if self.use_face:
-                    empty_ret_data["detected_map_face"] = np.zeros((ori_h, ori_w, 3), dtype=np.uint8)
-                if self.use_body and self.use_face:
-                    empty_ret_data["detected_map_bodyface"] = np.zeros((ori_h, ori_w, 3), dtype=np.uint8)
-                if self.use_hand and self.use_body and self.use_face:
-                    empty_ret_data["detected_map_handbodyface"] = np.zeros((ori_h, ori_w, 3), dtype=np.uint8)
-                return empty_ret_data, np.array([])
-            
-            nums, keys, locs = candidate.shape
+            return self.render(self.pose_estimation(ori_img), ori_img.shape[:2], ori_shape, only=only)
+
+    def render(self, prediction, render_shape, ori_shape, *, only=None):
+        if self.framing is not None:
+            prediction = self.framing.apply(prediction, render_shape, self.canvas_shape)
+            render_shape = self.canvas_shape
+        ori_h, ori_w = ori_shape
+        H, W = render_shape
+        candidate, subset, det_result = prediction
+        if len(candidate):
             candidate[..., 0] /= float(W)
             candidate[..., 1] /= float(H)
-            body = candidate[:, :18].copy()
-            body = body.reshape(nums * 18, locs)
-            score = subset[:, :18]
-            for i in range(len(score)):
-                for j in range(len(score[i])):
-                    if score[i][j] > 0.3:
-                        score[i][j] = int(18 * i + j)
-                    else:
-                        score[i][j] = -1
+            body = candidate[:, :18].reshape(-1, 2).copy()
+            indices = np.arange(len(body)).reshape(-1, 18)
+            score = np.where(subset[:, :18] > 0.3, indices, -1)
+            candidate[subset < 0.3] = -1
+            hands = np.vstack((candidate[:, 92:113], candidate[:, 113:]))
+            pose = dict(bodies=dict(candidate=body, subset=score), hands=hands, faces=candidate[:, 24:92])
 
-            un_visible = subset < 0.3
-            candidate[un_visible] = -1
+        # The video path consumes just the combined map. Keep the four-map
+        # API for callers that request the components as well.
+        ret_data = {}
+        for name in ("body", "face", "bodyface", "handbodyface"):
+            if only is not None and name != only:
+                continue
+            if ("body" in name and not self.use_body or "face" in name and not self.use_face or "hand" in name and not self.use_hand):
+                continue
+            if len(candidate):
+                canvas = draw_pose(pose, H, W, "hand" in name, "body" in name, "face" in name, rgb=True)
+                interpolation = cv2.INTER_LANCZOS4 if ori_h * ori_w > H * W else cv2.INTER_AREA
+                result = cv2.resize(canvas, (ori_w, ori_h), interpolation=interpolation)
+            else:
+                result = np.zeros((ori_h, ori_w, 3), dtype=np.uint8)
+            ret_data["detected_map_" + name] = result
 
-            foot = candidate[:, 18:24]
-            faces = candidate[:, 24:92]
-            hands = candidate[:, 92:113]
-            hands = np.vstack([hands, candidate[:, 113:]])
-
-            bodies = dict(candidate=body, subset=score)
-            pose = dict(bodies=bodies, hands=hands, faces=faces)
-
-            ret_data = {}
-            if self.use_body:
-                detected_map_body = draw_pose(pose, H, W, use_body=True)
-                detected_map_body = cv2.resize(detected_map_body[..., ::-1], (ori_w, ori_h),
-                                               interpolation=cv2.INTER_LANCZOS4 if ori_h * ori_w > H * W else cv2.INTER_AREA)
-                ret_data["detected_map_body"] = detected_map_body
-
-            if self.use_face:
-                detected_map_face = draw_pose(pose, H, W, use_face=True)
-                detected_map_face = cv2.resize(detected_map_face[..., ::-1], (ori_w, ori_h),
-                                               interpolation=cv2.INTER_LANCZOS4 if ori_h * ori_w > H * W else cv2.INTER_AREA)
-                ret_data["detected_map_face"] = detected_map_face
-
-            if self.use_body and self.use_face:
-                detected_map_bodyface = draw_pose(pose, H, W, use_body=True, use_face=True)
-                detected_map_bodyface = cv2.resize(detected_map_bodyface[..., ::-1], (ori_w, ori_h),
-                                                   interpolation=cv2.INTER_LANCZOS4 if ori_h * ori_w > H * W else cv2.INTER_AREA)
-                ret_data["detected_map_bodyface"] = detected_map_bodyface
-
-            if self.use_hand and self.use_body and self.use_face:
-                detected_map_handbodyface = draw_pose(pose, H, W, use_hand=True, use_body=True, use_face=True)
-                detected_map_handbodyface = cv2.resize(detected_map_handbodyface[..., ::-1], (ori_w, ori_h),
-                                                       interpolation=cv2.INTER_LANCZOS4 if ori_h * ori_w > H * W else cv2.INTER_AREA)
-                ret_data["detected_map_handbodyface"] = detected_map_handbodyface
-
-            # convert_size
-            if det_result.shape[0] > 0:
-                w_ratio, h_ratio = ori_w / W, ori_h / H
-                det_result[..., ::2] *= h_ratio
-                det_result[..., 1::2] *= w_ratio
-                det_result = det_result.astype(np.int32)
-            return ret_data, det_result
+        # convert_size
+        if det_result.shape[0] > 0:
+            w_ratio, h_ratio = ori_w / W, ori_h / H
+            det_result[..., ::2] *= h_ratio
+            det_result[..., 1::2] *= w_ratio
+            det_result = det_result.astype(np.int32)
+        return ret_data, det_result
 
 
 class OptimizedPoseAnnotator(PoseAnnotator):
@@ -491,25 +471,78 @@ class PoseBodyFaceAnnotator(PoseAnnotator):
     @torch.no_grad()
     @torch.inference_mode
     def forward(self, image):
-        ret_data, det_result = super().forward(image)
+        ret_data, _ = super().forward(image, only="bodyface")
         return ret_data['detected_map_bodyface']
 
 
 class OptimizedPoseBodyFaceVideoAnnotator:
-    """Hands, body and face map of each frame. Frames run one after the other in the calling thread: worker threads only slow the
-    GPU pose models down (per-thread CUDA handles, and the drawing code holds the GIL between their kernel launches)."""
+    """Keep both networks on the calling thread. Overlap CPU resizing and drawing with inference."""
     def __init__(self, cfg):
         self.annotator = OptimizedPoseAnnotator(cfg)
         self.use_body, self.use_face, self.use_hand = True, True, True
 
-    def _process_frame(self, frame):
-        frame = convert_to_numpy(frame)
-        ret_data, _ = self.annotator.process(resize_image(HWC3(frame[..., ::-1]), self.annotator.resize_size), frame.shape[:2])
-        return ret_data.get('detected_map_handbodyface', np.zeros((*frame.shape[:2], 3), dtype=np.uint8))
+    def align_to(self, reference, output_shape, *, face_only=False):
+        """Calibrate once on the inference thread, before processing a file or live stream."""
+        from .framing import PoseFraming
+        image = cv2.cvtColor(_to_uint8_rgb(reference), cv2.COLOR_RGB2BGR)
+        with pose_models(), cuda_graphs.scope(gated=False):
+            prediction = self.annotator.pose_estimation(image)
+        framing = PoseFraming(prediction, image.shape[:2], output_shape, face_only)
+        if not framing.reference:
+            self.annotator.framing = None
+            return False
+        # Match the existing stroke widths regardless of camera resolution.
+        ratio = self.annotator.resize_size / min(output_shape)
+        self.annotator.canvas_shape = tuple(max(64, round(side * ratio / 64) * 64) for side in output_shape)
+        self.annotator.framing = framing
+        return True
 
-    def forward(self, frames):
+    def _process_frame(self, frame):
+        if not isinstance(frame, np.ndarray):
+            frame = convert_to_numpy(frame)
+        ret_data, _ = self.annotator.forward(frame, only="handbodyface")
+        result = ret_data.get("detected_map_handbodyface")
+        return result if result is not None else np.zeros((*frame.shape[:2], 3), dtype=np.uint8)
+
+    def stream(self, frames):
+        """Process incoming camera frames immediately, including when their total count is unknown."""
+        with pose_models(), cuda_graphs.scope(gated=False):
+            for frame in frames:
+                yield self._process_frame(frame)
+
+    def forward(self, frames, *, stopping=None):
         with pose_models():
-            return [self._process_frame(frame) for frame in frames]
+            if not isinstance(frames, (list, tuple, np.ndarray)) or len(frames) < 8:
+                return [self._process_frame(frame) for frame in frames]
+            with cuda_graphs.scope(gated=False):
+                if not all(isinstance(frame, (np.ndarray, Image.Image)) for frame in frames):
+                    return [self._process_frame(frame) for frame in frames]
+                return self._video(frames, stopping)
+
+    def _video(self, frames, stopping=None):
+        # At most one prepared frame and one pending rendering. No CUDA
+        # tensors or model calls cross threads, even when aborted.
+        results = []
+        with ThreadPoolExecutor(max_workers=1) as cpu:
+            prepared = cpu.submit(self.annotator.prepare, frames[0])
+            rendered = None
+            for i in range(len(frames)):
+                if stopping is not None and stopping():
+                    return None
+                image, shape = prepared.result()
+                if i + 1 < len(frames):
+                    prepared = cpu.submit(self.annotator.prepare, frames[i + 1])
+                prediction = self.annotator.pose_estimation(image)
+                if rendered is not None:
+                    results.append(rendered.result())
+                rendered = cpu.submit(self._render_frame, prediction, image.shape[:2], shape)
+            results.append(rendered.result())
+        return results
+
+    def _render_frame(self, prediction, render_shape, shape):
+        maps, _ = self.annotator.render(prediction, render_shape, shape, only="handbodyface")
+        result = maps.get("detected_map_handbodyface")
+        return result if result is not None else np.zeros((*shape, 3), dtype=np.uint8)
 
 
 class OptimizedPoseBodyFaceHandVideoAnnotator(OptimizedPoseBodyFaceVideoAnnotator):
@@ -533,7 +566,7 @@ class AlignedPoseBodyFaceVideoAnnotator:
     def _detect_pose(self, frame):
         try:
             frame_rgb = _to_uint8_rgb(frame)
-            input_image = HWC3(frame_rgb[..., ::-1])
+            input_image = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
             resized_image = resize_image(input_image, self.resize_size)
             render_shape = resized_image.shape[:2]
 
@@ -561,7 +594,7 @@ class AlignedPoseBodyFaceVideoAnnotator:
     def forward(self, frames):
         if len(frames) == 0:
             return []
-        with pose_models():
+        with pose_models(), cuda_graphs.scope(enabled=len(frames) >= 8, gated=False):
             return self._forward(frames)
 
     def _forward(self, frames):

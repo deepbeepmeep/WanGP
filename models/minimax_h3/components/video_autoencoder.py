@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from mmgp import cuda_graphs, transfer
 
+import diffusers  # Wait for concurrent package initialization before importing its configuration submodule.
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.attention import AttentionMixin
 from diffusers.models.autoencoders.vae import AutoencoderMixin, DecoderOutput, DiagonalGaussianDistribution
@@ -489,12 +490,12 @@ class MiniMaxH3VideoFeedForward(nn.Module):
         gate = vae_ops.swiglu(x_list)
         return self.w2(gate)
 
-    def forward(self, hidden_states: list[torch.Tensor], pre_norm=None, residual_scale=None) -> torch.Tensor:
+    def forward(self, hidden_states: list[torch.Tensor], pre_norm=None, residual_scale=None, *, graph_chunks=True) -> torch.Tensor:
         hidden_states = _take(hidden_states)
         # chunks of whole rows of the flattened tokens (contiguous: no input or residual copies, linears with their bias fused), each
         # expanded projection about as large as the input; the output overwrites its own rows
         rows = hidden_states.view(-1, hidden_states.shape[-1])
-        if pre_norm is not None and cuda_graphs.is_enabled(self):
+        if pre_norm is not None and graph_chunks and cuda_graphs.is_enabled(self):
             # Whole GEMM tiles, bounded by the expansion room of a full decoder call.
             limit = AutoencoderKLMiniMaxH3.MAX_CALL_ROWS * rows.shape[-1] // self.w1.out_features
             chunk_rows = min(limit, kernels.mlp_chunk_rows(rows.shape[0], self.w1.out_features * rows.element_size(), rows.device))

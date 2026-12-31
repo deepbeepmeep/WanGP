@@ -1,0 +1,18 @@
+{
+    "type": "YiMu v1 Talking Avatar",
+    "model_type": "minimax_h3_ref2va_pruned_yimu",
+    "settings_version": 2.73,
+    "image_mode": 0,
+    "prompt": "smiles at the camera and waves. \"Hello, welcome back!\" / lowers one hand and listens with a smile.",
+    "resolution": "832x480",
+    "video_length": 102,
+    "video_prompt_type": "I",
+    "audio_prompt_type": "A",
+    "num_inference_steps": 4,
+    "guidance_scale": 1,
+    "guidance_phases": 1,
+    "flow_shift": 12,
+    "sample_solver": "yimu",
+    "prompt_enhancer": "",
+    "remove_background_images_ref": 0
+}

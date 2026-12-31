@@ -12,7 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from .experts import ExpertBank
-from .expert_stream import pair_seconds
+from .expert_stream import batch_experts, pair_seconds
 from .read_ahead import cold_ranges, prefetch_ranges
 from . import allocator, pinned
 
@@ -663,7 +663,14 @@ class RoutedExperts(ExpertBank):
             resident, late = np.nonzero((self._flags != 0) & ~planned)[0], np.nonzero((self._flags == 0) & ~planned)[0]  # late: lost its GPU copy since the plan
             lanes = [batch.experts for batch in batches]
             job = self._pass(x, None, weights, np.concatenate((resident, *lanes, late)), ids=ids)
-            job.run(self._pointers(x.device), 0, len(resident))
+            pointers = self._pointers(x.device)
+            if stream.retain is not None and len(resident) > batch_experts(self):
+                # Preserve the reduction boundaries used before the stream retained these batches.
+                width = batch_experts(self)
+                for first in range(0, len(resident), width):
+                    job.run(pointers, first, min(first + width, len(resident)))
+            else:
+                job.run(pointers, 0, len(resident))
             start = len(resident)
             table = stream.addresses(self, batches)
             for batch, lane in zip(batches, lanes):

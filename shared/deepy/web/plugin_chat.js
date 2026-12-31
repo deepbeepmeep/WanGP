@@ -1,7 +1,7 @@
 // Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 // Deepy's read-only window for plugins. Only saved events advance the journal cursor.
 // Live chat payloads stay verbatim, including while a snapshot is on the way.
-window.mountDeepyChat = function (root, {read, onMedia, onError, seed, compact = true}) {
+window.mountDeepyChat = function (root, {read, onMedia, onError, seed, compact = true, copyRequests = false, windowUrl = '../deepy/window', theme = document.documentElement.dataset.theme}) {
   let frame, view, open = false, after = 0, pending, gap, version = 0, catchUp = false;
   async function load() {
     if (!view || !open || !root.isConnected) return;
@@ -37,9 +37,9 @@ window.mountDeepyChat = function (root, {read, onMedia, onError, seed, compact =
       if (frame) return;
       frame = document.createElement('iframe');
       frame.setAttribute('aria-label', 'Deepy conversation');
-      const params = new URLSearchParams({contour:0, input:0, avatars:0, stop:0, actions:0,
-        wide:1, font:0.84, compact:Number(compact), theme:document.documentElement.dataset.theme});
-      frame.src = '../deepy/window?' + params;
+      const params = new URLSearchParams({contour:0, input:0, avatars:0, stop:0, actions:copyRequests ? 'copy' : 0,
+        wide:1, font:0.84, compact:Number(compact), theme});
+      frame.src = windowUrl + '?' + params;
       frame.addEventListener('load', () => {
         view = frame.contentWindow.DeepyWindow;
         if (!view || !root.isConnected) return;

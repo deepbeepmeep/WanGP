@@ -3,6 +3,7 @@
 tool), speaking in chunks of about half a second (generate(audio_stream=...)) resampled to the avatar's 48 kHz; and the transcriber."""
 import math
 import re
+import secrets
 import threading
 import time
 from collections import deque
@@ -204,6 +205,52 @@ def voice_cues(text, *, emphasize=False):
     return said, shown if re.sub(r"\[[^\[\]]*\]", "", said).strip() else ""
 
 
+class SpeechDraft:
+    """One private first line. Keep the same PCM chunks, reading offsets and gain as normal streaming."""
+
+    def __init__(self, avatar, text, timing):
+        self.key = self._key(avatar, text)
+        self.timing = timing
+        self.chunks, self.readings = [], []
+        self.video = None
+        self.seed = self.level = None
+
+    @staticmethod
+    def _key(avatar, text):
+        voice = avatar.get("voice")
+        return avatar["id"], text, voice, avatar.get("voice_sample") if voice == "sample" else None
+
+    def synthesize(self, voice, turn, cancelled):
+        _, text, preset, sample = self.key
+        started = time.perf_counter()
+        try:
+            self.seconds = voice.speak(text, preset, self.chunks.append, turn=turn, sample=sample, cancelled=cancelled,
+                                       on_reading=lambda *args: self.readings.append(args), preview=self)
+        finally:
+            self.timing["audio_seconds"] = time.perf_counter() - started
+        if self.seconds and self.chunks:
+            return self
+
+    def matches(self, avatar, text):
+        return self.timing.get("accepted") and self.key == self._key(avatar, text)
+
+    def play(self, voice, run, sink, on_reading, cancelled):
+        if cancelled():
+            return 0
+        self.timing["audio_reused"] = True
+        run.voice_seed = self.seed
+        for point in self.readings:
+            on_reading(*point)
+        for chunk in self.chunks:
+            if cancelled():
+                return 0
+            sink(chunk)
+        if self.level is not None:
+            key, history = self.level
+            voice.levels[key] = history
+        return self.seconds
+
+
 class Voice:
     stays = False  # a voice-only session: between its lines the voice keeps the VRAM that no other model needs, where it otherwise rests in RAM
 
@@ -285,7 +332,7 @@ class Voice:
             self.pipeline = self.offloadobj = self.checkpoint = None
             self.awake = self.parked = False
 
-    def speak(self, text, voice, sink, turn=None, cancelled=lambda: False, ahead=lambda: None, rest=True, sample=None, on_reading=None, on_seed=None):
+    def speak(self, text, voice, sink, turn=None, cancelled=lambda: False, ahead=lambda: None, rest=True, sample=None, on_reading=None, on_seed=None, preview=None):
         """Voices text with one of the presets' voices, or the voice of an audio sample (ZONOS3's voice reference: its speaker embedding,
         computed once per file): sink(audio) gets mono float32 chunks at 48 kHz as they are made (the first after about 0.3 s). turn: a context manager factory giving the GPU to the voice (the avatar's feed), taken around each chunk. Returns the seconds of
         speech."""
@@ -318,6 +365,10 @@ class Voice:
 
         def offer_turn():
             nonlocal first_turn, offering
+            if preview is not None:
+                if cancelled():
+                    pipeline._interrupt = True
+                return
             # The face may still be waking up from sink(). Retry at the next row instead of
             # generating another half second of speech. Never block waiting for a reader to appear.
             if offering and handle[0].pause():
@@ -330,7 +381,7 @@ class Voice:
             if len(clock) == 2:  # timing of the line's first audio: waiting for the GPU, then making it
                 clock.append(time.perf_counter())
                 tqdm.write(f"[Soulmancer] ZONOS only: first audio in {clock[2] - clock[0]:.2f} s (GPU wait {clock[1] - clock[0]:.2f} s, synthesis {clock[2] - clock[1]:.2f} s)")
-            if cancelled():
+            if preview is None and cancelled():
                 pipeline._interrupt = True
                 return
             part = resample(audio.numpy().astype(np.float32, copy=False))
@@ -338,33 +389,53 @@ class Voice:
                 part = leveler(part)
             if len(part):
                 emit(part)
+                if preview is not None:
+                    return
                 lead = None if first_turn else ahead()
                 offering = handle[0] is not None and (lead is None or lead >= AHEAD_SECONDS)
                 offer_turn()
 
         with self.speaking, (turn.hold() if turn is not None else _NoTurn()) as held, torch.inference_mode():
+            if preview is not None and cancelled():
+                return 0
             clock.append(time.perf_counter())
-            interleave = turn is not None and (self.before_resume is None or self.before_resume())
+            # Private speech never feeds the avatar. Leave its residency and scheduling alone.
+            interleave = preview is None and turn is not None and (self.before_resume is None or self.before_resume())
             handle[0] = held if interleave else None
             # Generation can load part of the voice even if the line is interrupted or fails.
             self.awake, self.parked = True, False
             pipeline._interrupt = False  # as WanGP does before each generation: a line cut off left it set, and generate()'s wrapper reads it first
-            pipeline.generate(text, alt_prompt="" if sample else preset["controls"], duration_seconds=60, seed=-1, audio_guide=sample, audio_prompt_type="A" if sample else "",
-                              custom_settings={"language": "en_us", "speaking_rate": "auto", "dialogue_voices": "", "voice": preset["voice"]}, callback=None,
-                              single_voice=bool(sample), stream_release=True, on_seed=on_seed, audio_stream=on_audio,
-                              on_reading=reading if on_reading is not None else None, on_audio_step=offer_turn if interleave else None)
+            if preview is not None:
+                preview.seed = secrets.randbits(31)  # a discarded draft must not advance the global torch seed
+            try:
+                result = pipeline.generate(text, alt_prompt="" if sample else preset["controls"], duration_seconds=60, seed=-1 if preview is None else preview.seed,
+                                           audio_guide=sample, audio_prompt_type="A" if sample else "",
+                                           custom_settings={"language": "en_us", "speaking_rate": "auto", "dialogue_voices": "", "voice": preset["voice"]}, callback=None,
+                                           single_voice=bool(sample), stream_release=True, on_seed=on_seed, audio_stream=on_audio,
+                                           on_reading=reading if on_reading is not None else None, on_audio_step=offer_turn if interleave or preview is not None else None)
+            finally:
+                if preview is not None:
+                    self.park()
+            # Stop private decoding at row boundaries. When confirmation arrives during the
+            # final codec flush, keep the already-complete line for the prompt check.
+            if preview is not None and (result is None or pipeline._interrupt):
+                return 0
             if turn is None:
                 if rest:
                     self.rest()
-            elif rest or not interleave:
+            elif preview is None and (rest or not interleave):
                 # A non-interleaved line must give video access to the voice's memory even within a batch.
                 self.park()
         tail = leveler(resample(np.zeros(0, np.float32), last=True), last=True)  # (with what the leveler held: a line shorter than LEVEL_HOLD)
-        if len(tail) and not cancelled():
+        if len(tail) and (preview is not None or not cancelled()):
             emit(tail)
         level = leveler.level()
-        if level is not None and level > MINIMUM_DB - 12 and not cancelled():  # (the voice's usual level: a line made almost silent left out)
-            self.levels[key] = (history + [level])[-LEVEL_HISTORY:]
+        if level is not None and level > MINIMUM_DB - 12 and (preview is not None or not cancelled()):  # leave out an almost silent line
+            updated = (history + [level])[-LEVEL_HISTORY:]
+            if preview is None:
+                self.levels[key] = updated
+            else:
+                preview.level = key, updated
         return produced[0] / AVATAR_RATE
 
     def park(self):

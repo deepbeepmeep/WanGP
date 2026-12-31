@@ -34,7 +34,7 @@ import types
 import inspect
 
 from mmgp import safetensors2, runtime, row_views, pinned, memory_pressure, import_hooks
-from .auto_preload import single_pass_encoder
+from .auto_preload import finished_input_block, single_pass_encoder
 from .read_ahead import MAX_RANGES, COLD_PIECE, cold_ranges, prefetch_ranges
 from . import read_ahead
 from . import diagnostics, lora_schedule
@@ -825,11 +825,16 @@ class _ReadAheadPinningCopier(_PinningCopier):
             self.outstanding.clear()
 
 
-def _safetensors_load_file(file_path, writable_tensors = False):
+def _safetensors_load_file(file_path, writable_tensors = False, expert_rows=None):
     from collections import OrderedDict
     sd = OrderedDict()    
 
     with safetensors2.safe_open(file_path, framework="pt", device="cpu", writable_tensors =writable_tensors) as f:
+        if expert_rows and not writable_tensors and read_ahead._native_cache and read_ahead.direct_mode() == "auto":
+            from .checkpoint_rows import load_rows
+            rows = load_rows(f, expert_rows)
+            if rows is not None:
+                return rows, f.metadata()
         for k in f.keys():
             sd[k] = f.get_tensor(k)
         metadata = f.metadata()
@@ -1379,7 +1384,7 @@ def _call_rows(args, kwargs):
     for value in (*args, *kwargs.values()):
         if isinstance(value, (list, tuple)):
             value = next((item for item in value if torch.is_tensor(item)), None)
-        if torch.is_tensor(value):
+        if torch.is_tensor(value) and value.ndim:
             return value.numel() // max(1, value.shape[-1])
     return 0
 
@@ -1498,8 +1503,11 @@ def _copy_runs(base, runs, helpers, direct=False, mapped=True, uncached=False, t
     # uncached: runs that the file cache does not keep until their next read (towards VRAM), see read_ahead.direct_source. drop: the pages
     # of the mapping copied leave the working set on the copy threads (_copy_dropped)
     copy = _copy_dropped if drop else ctypes.memmove
+    warm = True
     if direct or read_ahead.cached_reads(): # what the file reads take, all requests in flight together; the rest below, from memory
-        rest, _ = read_ahead.split_reads([(base + offset, src, size) for src, size, offset, _ in runs], direct, mapped, uncached)
+        requests = [(base + offset, src, size) for src, size, offset, _ in runs]
+        rest, _ = read_ahead.split_reads(requests, direct, mapped, uncached)
+        warm = rest == requests  # a file read, even a buffered one, is not a sample of RAM bandwidth
         runs = sorted((src, nbytes, dst - base, None) for dst, src, nbytes in rest)
     if not cold_ranges([(src, size) for src, size, _, _ in runs if size >= STAGING_PARALLEL_MIN_SIZE]):
         futures = []
@@ -1511,7 +1519,7 @@ def _copy_runs(base, runs, helpers, direct=False, mapped=True, uncached=False, t
                 futures += [helpers.submit(copy, base + offset + start, src + start, min(part, size - start)) for start in range(0, size, part)]
         for future in futures:
             future.result()
-        return
+        return warm
     pieces = [(base + offset + start, src + start, min(COLD_PIECE, size - start)) for src, size, offset, _ in runs for start in range(0, size, COLD_PIECE)]
     prefetch_ranges([(pieces[0][1], pieces[0][1] + pieces[0][2])])
     for index, (dst, src, size) in enumerate(pieces):
@@ -1643,6 +1651,9 @@ class _StagingRing:
     before them, and their transfers then run at pinned speed. Each block takes one region of the ring, freed in block order once the
     transfer that read it has completed. The ring is normal RAM locked in place, much faster than allocating pinned memory."""
 
+    class Region(list):
+        __slots__ = ("ram_seconds",)
+
     def __init__(self, size):
         self.size = size
         self.regions = collections.deque() # [start, end, event of the transfer that reads it, None until issued], in block order
@@ -1688,7 +1699,8 @@ class _StagingRing:
                     self.regions.popleft()
                 start = self._fit(nbytes)
                 if start is not None:
-                    region = [start, start + nbytes, None]
+                    region = self.Region((start, start + nbytes, None))
+                    region.ram_seconds = 0
                     self.regions.append(region)
                     return region
                 transfer = self.regions[0][2]
@@ -1732,7 +1744,11 @@ class _StagingRing:
             nbytes = runs[-1][2] + source.numel()
         region = self._reserve(nbytes)
         if layout is not None:
-            _copy_runs(self.buffer.data_ptr() + region[0], layout[0], self.helpers, direct, mapped, True)
+            # Time only the weight copy. Waiting for the GPU to return a region
+            # is backpressure, and the optional state has its own cost.
+            start = time.perf_counter()
+            if _copy_runs(self.buffer.data_ptr() + region[0], layout[0], self.helpers, direct, mapped, True):
+                region.ram_seconds = time.perf_counter() - start
         if runs:
             _copy_runs(self.buffer.data_ptr() + region[0], runs, self.helpers)
             region.append([(ring, block, generation, offset, size) for _, size, offset, (ring, block, generation) in runs])
@@ -1834,6 +1850,11 @@ POOL_RECLAIMS_PINNED = True # comparison switch: what is still short then comes 
 DROP_ONCE_PER_GENERATION_PAGES = True # after each transfer of a block of a model that runs once or twice per generation, the checkpoint pages it read leave the working set (when the RAM is short)
 ONCE_PER_GENERATION_MODELS = ("text_encoder", "text_encoder_2", "vae") # unless the model sets _mm_pinned_pool (e.g. a language model registered as a text encoder)
 DROP_UNREFERENCED_PAGES = True # comparison switch: once the models are profiled, the checkpoint pages that nothing reads any more (sources of the copies made at load) leave the working set
+
+
+def _stream_floor(manager, model_id):
+    return builtins.max(POOL_RAM_FLOOR, getattr(manager.models[model_id], "_mm_stream_floor", 0))
+
 
 if os.name == "nt":
     class _RegionInformation(ctypes.Structure): # WIN32_MEMORY_REGION_INFORMATION
@@ -2166,12 +2187,13 @@ class _PinnedPool:
         registrations, device = [], torch.cuda.current_device()
         try:
             reserved, added = pinned.fits(plan.nbytes, cap), plan.copy_nbytes if plan.added is None else plan.added
-            if reserved and psutil.virtual_memory().available - added < POOL_RAM_FLOOR:
-                self._drop_idle_pages(manager, POOL_RAM_FLOOR + added)
-                if psutil.virtual_memory().available - added < POOL_RAM_FLOOR: # the pages of its own experts in VRAM, before refusing
+            floor = _stream_floor(manager, model_id)
+            if reserved and psutil.virtual_memory().available - added < floor:
+                self._drop_idle_pages(manager, floor + added)
+                if psutil.virtual_memory().available - added < floor: # the pages of its own experts in VRAM, before refusing
                     for residency in manager.expert_residency.values():
                         residency.release_copied_pages(wait=True)
-            if reserved and psutil.virtual_memory().available - added >= POOL_RAM_FLOOR:  # also for an entry locked in place: under the floor its pages stay the system's to trim
+            if reserved and psutil.virtual_memory().available - added >= floor:  # also for an entry locked in place: under the floor its pages stay the system's to trim
                 for start, end, storages in plan.ranges:
                     registration = pinned.Registration(storages, start, end - start, device, kind="pool")
                     if int(registration.register()) != 0:
@@ -4339,8 +4361,9 @@ def filter_state_dict_basic(state_dict, base_model_prefix, keep_prefix = False):
             new_state_dict[k[ start:]] = v
     return new_state_dict
 
-def load_sd(file_path, filters = None, keep_prefixes = False, writable_tensors = False):
-    state_dict, metadata = _safetensors_load_file(file_path, writable_tensors =writable_tensors)
+def load_sd(file_path, filters = None, keep_prefixes = False, writable_tensors = False, *, expert_rows=None):
+    kwargs = {"expert_rows": expert_rows} if expert_rows else {}
+    state_dict, metadata = _safetensors_load_file(file_path, writable_tensors=writable_tensors, **kwargs)
     quantization_map = None
     tied_weights_map = None
     if metadata !=  None:
@@ -4910,6 +4933,33 @@ class _PlainRowProjection:
         bias = module.bias
         return torch.nn.functional.linear(x, module.weight[start:stop], None if bias is None else bias[start:stop])
 
+    @staticmethod
+    def head_loop_unit(module):
+        # Mixed checkpoints can keep their first and last blocks in the activation dtype.
+        weight, bias = module.weight, module.bias
+        if (_row_copy_at is None or not weight.is_cuda or weight.dtype not in (torch.float16, torch.bfloat16)
+                or not weight.is_contiguous() or bias is not None and (not bias.is_contiguous() or bias.dtype != weight.dtype)):
+            return 0
+        return 128
+
+    @staticmethod
+    def loop_projection(module):
+        unit = _PlainRowProjection.head_loop_unit(module)
+        if not unit:
+            return None
+
+        def stage(counter, width):
+            weight = _row_copy_at(module.weight, counter, 0, width, width)
+            bias = None if module.bias is None else _row_copy_at(module.bias.view(-1, 1), counter, 0, width, width).view(-1)
+
+            def project(prepared, start, stop):
+                return torch.nn.functional.linear(prepared.x, weight[start:stop], None if bias is None else bias[start:stop])
+
+            return project
+
+        stage.unit = unit
+        return stage
+
 
 _PLAIN_ROW_PROJECTION = _PlainRowProjection()
 
@@ -5019,11 +5069,17 @@ ROW_SOURCE_BYTES = 64 << 20  # 16-bit rows of a RowSource made at a time by prep
 PREPARE_IN_PLACE = True  # comparison switch: False prepares every input apart from it (prepare_linear_input)
 
 
-def prepares_in_place(modules, dtype, device):
+def prepares_in_place(modules, dtype, device, head_units=None):
     """Whether prepare_linear_input(..., in_place=True) of an input for these modules may prepare it in its own memory: one activation
-    format for all of them, which has prepare_in_place."""
+    format for all of them, which has prepare_in_place. An optional head_units list collects the providers'
+    alignment for moving output channels with an ordinary attention destination, using the same metadata lookup.
+    Zero means unsupported. Each projection can use a different activation key in this case."""
     probe = torch.empty((128, modules[0].in_features), dtype=dtype, device=device)
     providers = [_row_projection(module, probe) for module in modules]
+    if head_units is not None:
+        for module, provider in zip(modules, providers):
+            unit = getattr(provider, "head_loop_unit", None)
+            head_units.append(unit(module) if unit is not None else 0)
     keys = {None if provider is None else provider.key(module) for module, provider in zip(modules, providers)}
     return PREPARE_IN_PLACE and None not in providers and len(keys) == 1 and None not in keys and hasattr(providers[0], "prepare_in_place")
 
@@ -5131,6 +5187,10 @@ def _prepare_row_ranges_loop(source, providers, modules, prepared, products, row
     if turns < 2:
         row_loop_refusals["short ranges"] += 1
         return 0
+    if not ROW_RANGE_LOOP_PER_TURN:
+        # Keep the measured number of WHILE turns. Move as many complete ranges
+        # as fit into each turn, leaving fewer individual launches after the loop.
+        per_turn = (full - 1) // turns
     fills = [source.fill_at(step * (1 + index), per_turn * step, step) for index in range(per_turn)]
     if None in fills:
         row_loop_refusals["no fill_at form"] += 1
@@ -5229,15 +5289,17 @@ def _block_group(source, modules, rows):
     return next(iter(groups)) if len(groups) == 1 and None not in groups else None
 
 
-def loop_row_projections(source, modules, rows):
+def loop_row_projections(source, modules, rows, *, providers=None):
     """Factories for reading a moving range of each projection's output channels in a CUDA graph loop.
     A factory(counter, width) stages width rows of weights once per turn, starting at counter * width.
     Its result projects (prepared, start, stop) for each token range, with start and stop relative to those rows.
+    A resulting callable declaring rows_into=True also accepts out=, a contiguous (tokens, stop - start)
+    slice in the source dtype and device that it fills directly, with the same rounding as the ordinary call.
     Unhandled providers and adapters retain ordinary linear_rows, including the adapter contributions."""
-    probe = _row_probe(source, rows)
+    probe = _row_probe(source, rows) if providers is None else None
     factories = []
     for module in modules:
-        provider = _row_projection(module, probe)
+        provider = _row_projection(module, probe) if providers is None else providers[module]
         factory = getattr(provider, "loop_projection", None)
         if factory is None or _row_lora_adapters(module) != [] or (getattr(module, "_mm_lora_data", None) or {}).get("joined_GPU") is not None:
             return None
@@ -5790,6 +5852,7 @@ class offload:
         self.pool_direct = {} # entry name -> (its plan, the reads mode, whether its entry is read from its file by the pool itself): _pool_reads_drive
         self.cached_blocks = {} # model id -> {entry: [its copies from the mapping since the model's load, (start, end) of mapped pages that tell whether it is still in RAM]}: the base and blocks with no reserved RAM that the file cache keeps for their next read (_plan_cached, direct reads in auto mode); the drive reads the others at each use
         self.cache_reports = {} # model id -> (parts kept in the file cache, parts read by the drive) last printed
+        self.plan_reports = {} # verbose summaries, scalars only (no model, tensor or stream references)
         self.mapped_pages = {} # entry name -> (layout, the pages of its tensors mapped from a checkpoint file), of the models that run once or twice per generation
         self.mapped_bytes = {} # model id -> bytes of these pages, of all its blocks
         self.used = {} # model id -> stamp of its last use (memory_pressure.stamp): the least recently used models give their VRAM first
@@ -6318,8 +6381,17 @@ class offload:
     def _transfer(self, stream, entry_name, cpu_to_gpu, *, prefetch=False):
         # Queues the transfer of a block on stream and returns the event of its completion, or the future of this event for a block that is
         # neither pinned nor in a staging ring: the prefetch thread stages it while the GPU computes, as for the one block shuttle
-        self._pin_kept(entry_name.split("/", 1)[0], entry_name)
+        model_id = entry_name.split("/", 1)[0]
+        self._pin_kept(model_id, entry_name)
+        policy = self.auto_preload.policy(model_id) if self.auto_preload is not None and self.ring is not None else None
+        mark = None
+        if policy is not None and policy.sample_wait() and not torch.cuda.is_current_stream_capturing():
+            job = self.ring.jobs.get(entry_name)
+            if job is not None and not job.done():
+                mark = policy.wait_start()
         staged = None if self.ring is None else self.ring.take(entry_name)
+        if policy is not None and staged is not None:
+            policy.staged(staged[2][2] if staged[1] else 0, getattr(staged[0], "ram_seconds", 0), mark)
         if staged is not None and staged[0] is None: # it entered the pinned pool: moved from there
             staged = None
         if staged is not None:
@@ -6379,6 +6451,8 @@ class offload:
         pool = self._graph_pool(model_id) if slot is None and kept is None and not held and self._kept_in_vram(model_id, block_name) else None
         self.transfers = self.transfers + 1
         timed = self.transfers % PCIE_TIMED_TRANSFERS == 0 and model_id in self.cpu_compute and not torch.cuda.is_current_stream_capturing()
+        policy = self.auto_preload.policy(model_id) if self.auto_preload is not None else None
+        sample = policy is not None and not timed and nbytes >= ONE_MB and policy.wants_copy() and not torch.cuda.is_current_stream_capturing()
         from . import allocator
         with torch.cuda.stream(stream), allocator.weight_allocations():
             if slot is not None or kept is not None or adopted is not None:
@@ -6390,17 +6464,22 @@ class offload:
                 # a kept buffer is not an inference tensor, as blocks are also loaded outside inference mode (as the slots)
                 with torch.inference_mode(pool is None and torch.is_inference_mode_enabled()), allocator.pool_allocations(pool, weights=True):
                     buffer = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
-            if timed:
-                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            if timed or sample:
+                # CPU compute retains its pairs separately. The placement planner
+                # recycles a pair only after both events have completed.
+                start, end = (policy.event(), policy.event()) if sample else (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
                 start.record(stream)
             if staged is None:
                 for offset, source in sources:
                     buffer[offset:offset + source.numel()].copy_(source, non_blocking=True)
             else:
                 buffer[:nbytes].copy_(self.ring.buffer[region[0]:region[0] + nbytes], non_blocking=True)
-            if timed:
+            if timed or sample:
                 end.record(stream)
-                _pcie_timed.append((nbytes, start, end))
+                if timed:
+                    _pcie_timed.append((nbytes, start, end))
+                if sample:
+                    policy.copied(nbytes, start, end)
         if kept is not None:
             return kept[2]
         if slot is None:
@@ -6822,6 +6901,7 @@ class offload:
         # a block in RAM enters the pool beside its ring copy, which this pass reads (new pinned pages take twice as long): while the copier is ahead of the
         # GPU, or at once if the copies hold the passes back
         beside = self.auto_preload is not None and self.auto_preload.planning(model_id)
+        prefer_pool = beside and self.auto_preload._stream_to_pool(model_id)
         while entry is not None and entry not in seen:
             seen.add(entry)
             if entry not in self.inflight and (only is None or entry in only):
@@ -6850,7 +6930,7 @@ class offload:
                     if entry not in self.ring.jobs: # a copy issued now: read by the drive into the ring, or from the mapping for what the file cache keeps
                         self.ring.schedule(entry, items, layout, state=state, direct=self._kept_in_vram(model_id, entry[len(model_id) + 1:]) if self.in_place else self._reads_drive(model_id, entry),
                                            mapped=self._mapped(model_id, entry))
-                    if beside and entry in wanted and not _pool.pending and (self.ring.waiting or self.copy_bound.get(model_id)):
+                    if beside and entry in wanted and not _pool.pending and (prefer_pool or self.ring.waiting or self.copy_bound.get(model_id)):
                         _pool.prepare(self, model_id, entry, self._pool_plan(entry), direct=False)
                 elif state and state_bytes <= self.ring.size:
                     budget -= state_bytes
@@ -6882,6 +6962,9 @@ class offload:
             del self.block_slots[model_id]
         if read_ahead.direct_mode() == "auto" and not self.in_place:
             self._plan_cached(model_id)
+        elif self.verboseLevel >= 2:
+            from . import plan_report
+            plan_report.blocks(self, model_id, _stream_floor(self, model_id))
 
     def _run_order(self, model_id, entries):
         # entries (blocks of the towers) in the order the model runs them
@@ -6936,7 +7019,8 @@ class offload:
         if auto is not None and (auto.measuring or auto.pending) and not planned:
             return ()
         limit, admits = self._pool_limit(model_id), self._pool_admits(model_id)
-        key = (self._kept_blocks(model_id), limit, _pool.epoch, _pool.full, admits)
+        target = self.auto_preload.pin_target(model_id) if planned and limit is None else None
+        key = (self._kept_blocks(model_id), limit, _pool.epoch, _pool.full, admits, target)
         cached = self.pool_wanted.get(model_id)
         if cached is None or cached[0] != key:
             ranked, others = self._pool_ranked(model_id), self._pool_others(model_id)
@@ -6947,7 +7031,17 @@ class offload:
                 sizes = {entry: self._pool_plan(entry).nbytes for entry in candidates}
                 left = room - builtins.sum(sizes[entry] for entry in others if entry in sizes)
                 tower = [entry for entry in ranked if entry in sizes]
-                if builtins.sum(sizes[entry] for entry in tower) > left: # the others, then an even share of the towers' blocks
+                if target is not None:
+                    held = builtins.sum(self.blocks_of_modules_sizes[entry] for entry in ranked if entry in wanted)
+                    left = builtins.min(left, builtins.max(0, target - held))
+                    # The reverse preload ranking is already interleaved. Take
+                    # its prefix so later VRAM growth consumes pageable blocks first.
+                    candidates = [entry for entry in others if entry in sizes]
+                    for entry in tower:
+                        if sizes[entry] <= left:
+                            candidates.append(entry)
+                            left -= sizes[entry]
+                elif builtins.sum(sizes[entry] for entry in tower) > left: # the others, then an even share of the towers' blocks
                     candidates = [entry for entry in others if entry in sizes] + _spread_share(self._run_order(model_id, [entry for entry in ranked if entry in sizes or entry in wanted]), sizes, left, wanted)
                     short += builtins.sum(sizes[entry] for entry in tower if entry not in candidates)
             for entry in candidates:
@@ -6974,13 +7068,27 @@ class offload:
         need = whole = 0
         if model_id in self.pool_models:
             admits = self._pool_admits(model_id)
-            for entry in self._pool_others(model_id) + self._pool_ranked(model_id)[:self._pool_limit(model_id)]:
+            target = self.auto_preload.pin_target(model_id) if self.auto_preload is not None and self.auto_preload.planning(model_id) else None
+            tower = self._pool_ranked(model_id)[:self._pool_limit(model_id)]
+            tower_held = tower_need = 0
+            others = self._pool_others(model_id)
+            for index, entry in enumerate(others + tower):
                 held = _pool.entry(self, entry)
                 if held is not None:
                     whole += held.nbytes
+                    if index >= builtins.len(others):
+                        tower_held += held.nbytes
                 elif admits and self.needs_staging(entry): # not pinned for good
                     size = self._pool_plan(entry).nbytes
-                    whole, need = whole + size, need + (0 if _pool.involved(self, entry) else size)
+                    whole += size
+                    if index >= builtins.len(others):
+                        if _pool.involved(self, entry):
+                            tower_held += size
+                        else:
+                            tower_need += size
+                    elif not _pool.involved(self, entry):
+                        need += size
+            need += tower_need if target is None else builtins.min(tower_need, builtins.max(0, target - tower_held))
             if admits and self._pool_limit(model_id) is None:
                 whole += builtins.sum(self.blocks_of_modules_sizes.get(model_id + "/" + name, 0) for name in self._kept_blocks(model_id).difference(self.preloaded_blocks_per_model[model_id]))
             if admits and model_id in self.expert_residency: # the experts it streams, once it streamed some
@@ -7021,7 +7129,10 @@ class offload:
         so that a pass larger than the RAM left no longer pushes every block out before its next read. As many as fit in the RAM available
         above POOL_RAM_FLOOR (the model's mapped pages in the working set count as available: they are that cache) once the pinned pool, the
         buffers pinned ahead and a staging ring to make (ring) have taken theirs: the blocks out of VRAM first, in the order the pinned pool
-        takes them (spread evenly), then those kept in VRAM and the base, read once per load."""
+        takes them (spread evenly), then those kept in VRAM and the base, read once per load. The latter can give room
+        to streamed experts once their placement is known at the first long pass (Residency._file_banks)."""
+        if self.auto_preload is not None and self.auto_preload.planning(model_id):
+            self.auto_preload.plans[model_id].placed_pins = self.auto_preload.pin_target(model_id)
         self.cached_blocks.pop(model_id, None)
         read_ahead.set_cache_kept((id(self), model_id), ())
         if model_id in self.expert_residency:
@@ -7036,7 +7147,8 @@ class offload:
                  if entry in self.blocks_of_modules and entry not in takes and entry not in self.pins_ahead and entry not in self.pin_jobs and self.needs_staging(entry)]
         pages = {entry: self._view_pages(entry) for entry in order}
         sizes = {entry: builtins.sum(end - start for start, end in spans) for entry, spans in pages.items()}
-        room = lambda: psutil.virtual_memory().available + read_ahead.resident_bytes([span for spans in pages.values() for span in spans]) - POOL_RAM_FLOOR - reserved
+        floor = _stream_floor(self, model_id)
+        room = lambda: psutil.virtual_memory().available + read_ahead.resident_bytes([span for spans in pages.values() for span in spans]) - floor - reserved
         if room() < builtins.sum(sizes.values()):
             # short: the checkpoint pages its other models that do not run keep in the working set (a text encoder, read once per
             # generation) go to the standby list first, where they count as available and give way to this model's
@@ -7075,6 +7187,19 @@ class offload:
                 tqdm.write(f"RAM is short to keep '{model_id}' in the file cache: {report[0]} of its {builtins.sum(report)} parts read from its checkpoint stay there "
                            f"({builtins.sum(sizes[entry] for entry in cached) / ONE_MB:0.0f} MB), the drive reads the {report[1]} others straight to the GPU at each use")
         self.cache_reports[model_id] = report
+        if self.verboseLevel >= 2:
+            from . import plan_report
+            plan_report.blocks(self, model_id, floor, takes, left)
+
+    def _preload_cache(self, model_id, pages):
+        """Cache entries useful only at the next load, in the order to give them up. Keep the reservation for
+        ordinary blocks that still stream, including those outside the towers and infrequently used blocks."""
+        # The expert stream can start before the first block opens its cycle.
+        # At that point the load plan already knows which blocks will stay.
+        planned = self._kept_blocks(model_id)
+        return {entry: builtins.sum(end - start for start, end in pages[entry])
+                for entry in reversed(pages)
+                if entry == model_id or entry[len(model_id) + 1:] in planned or self._kept_in_vram(model_id, entry[len(model_id) + 1:])}
 
     def _direct(self, model_id, entry_name):
         # whether the parts of a base or block that are not in RAM are read by the drive itself (read_ahead) on their way to VRAM, rather
@@ -7606,6 +7731,20 @@ class offload:
             self.gpu_unload_blocks(model_id, loaded)
             self.loaded_blocks[model_id] = None
         return True
+
+    def _prepare_graph_input(self, model_id, owner):
+        """A top-level input producer, before the first block of a previously measured pass.
+        Its adopted input may return before the weight plan settles. Keep the plan and all its slots intact."""
+        eligible, loaded = finished_input_block(self, model_id, owner)
+        if loaded is not None:
+            # The last streamed block before the tower (e.g. a token refiner) has finished.
+            # Retire it as the next streamed block would, so the pool can reuse its pages
+            # before the streaming slots remap. Order the transfer stream without a host sync.
+            self.wait_prefetch()
+            if self.async_transfers:
+                self.transfer_stream.wait_stream(torch.cuda.current_stream())
+            self.gpu_unload_blocks(model_id, loaded)
+        return eligible
 
     def _graph_ready(self, model_id):
         # the weights are where they stay: the automatic preload does not measure a new workload (it may keep other blocks after it). Asked
@@ -8658,6 +8797,13 @@ class offload:
 
     def _gpu_load(self, model_id):
         _active()
+        if self.verboseLevel >= 2:
+            from . import plan_report
+            if "machine" not in self.plan_reports:
+                plan_report.machine(self)
+                self.plan_reports["machine"] = True
+            self.plan_reports.pop(("experts", model_id), None)
+            self.plan_reports.pop(("blocks", model_id), None)
         self._purge_kept_if_ram_short([model_id])
         from .auto_preload import end_open_cycles
         end_open_cycles(self, model_id)  # the VRAM this model takes is not the activations of the cycles other models left open
@@ -8686,6 +8832,8 @@ class offload:
             self._unload(keep=[other for other in self.active_models_ids if other != model_id])
             raise
         if self.verboseLevel >= 2:
+            if self.in_place or read_ahead.direct_mode() != "auto":
+                plan_report.blocks(self, model_id, _stream_floor(self, model_id))
             self._trace(f"'{model_id}' loaded: {self._placement(model_id)} in {time.perf_counter() - load_started:0.2f} s{self._staging_counts()} (for {self._caller()})")
 
     def _quiet_point(self, model_id):
@@ -8694,7 +8842,8 @@ class offload:
         alone = builtins.all(self.idle(other) for other in self.active_models_ids if other != model_id)
         if whole and self.ring is not None and alone and not self.ring.jobs and self.ring.size < 2 * self._ring_bound(model_id):
             self._release_ring(on_demand=True) # made for the smaller blocks of another model: made again for this one's if it needs one
-        ring = RING_DEFAULT_BLOCKS * self._ring_bound(model_id) if need and self.ring is None and self.ring_on_demand is not None else 0
+        staging = need or (whole and self.auto_preload is not None and self.auto_preload.pin_target(model_id) is not None)
+        ring = RING_DEFAULT_BLOCKS * self._ring_bound(model_id) if staging and self.ring is None and self.ring_on_demand is not None else 0
         reclaimed = self._reclaimed_bytes(model_id) # its buffers pinned for good that the pinned pool took while it did not run
         ram = 0 if model_id in self.pool_models else self._mapped_bytes(model_id) # the checkpoint pages its transfers read (a pool model's: in need)
         _pool.make_room(self, model_id, need + reclaimed, whole, ring, ram)
@@ -8963,6 +9112,8 @@ class offload:
             torch.cuda.synchronize() # blocks may still be read or written by queued work
         self._undefer() # the blocks deferred and not run: unloaded as they were (read in place, or streamed)
         unloaded = [model_id for model_id in self.active_models_ids if model_id not in keep]
+        if diagnostics.enabled:
+            diagnostics.finish_graph_buffers(self, unloaded)
         self.fresh_slots.difference_update(unloaded)
         if builtins.any(self.read_ahead_asked.pop(model_id, None) for model_id in unloaded):
             read_ahead.cancel_reads(id(self)) # their blocks no longer come next
@@ -9831,6 +9982,10 @@ def {fname}(module, *args, **kwargs):
                     self.empty_cache_if_needed()
             elif blocks_name != self.loaded_blocks[model_id] and blocks_name not in self.preloaded_blocks_per_model[model_id] and blocks_name != self.cpu_blocks.get(model_id):
                 self.gpu_load_blocks(model_id, blocks_name)
+            if tower and self.auto_preload is not None:
+                policy = self.auto_preload.policy(model_id)
+                if policy is not None:
+                    policy.started()
             # if qint4quantization and dtype !=None:
             #     args, kwargs = self.move_args_to_gpu(dtype, *args, **kwargs)
 
@@ -9897,7 +10052,25 @@ def {fname}(module, *args, **kwargs):
             run_block = check_load_into_GPU_needed_module
             def check_load_into_GPU_needed_module(module, *args, **kwargs):
                 _pace_block(model_id, args, kwargs)
-                return run_block(module, *args, **kwargs)
+                auto = self.auto_preload
+                if auto is None:
+                    return run_block(module, *args, **kwargs)
+                plan = auto.plans.get(model_id)
+                if (plan is not None and blocks_name == plan.first and model_id not in self.expert_residency
+                        and getattr(self, "profile_no", None) == 0 and not _cuda_graphs().recording()):
+                    from . import stream_plan
+                    plan.block_policy = stream_plan.ordinary(self, plan, args, kwargs)
+                policy = auto.policy(model_id)
+                if policy is None or _cuda_graphs().recording() or torch.cuda.is_current_stream_capturing():
+                    return run_block(module, *args, **kwargs)
+                policy.begin(blocks_name, args, kwargs)
+                try:
+                    result = run_block(module, *args, **kwargs)
+                finally:
+                    policy.end()
+                if plan is not None and policy is plan.block_policy and blocks_name == plan.final:
+                    policy.finish()
+                return result
 
         self._set_hook_attr(target_module, "_mm_id", model_id)
         self._set_hook_attr(target_module, "_mm_manager", self)
@@ -10012,6 +10185,7 @@ def {fname}(module, *args, **kwargs):
         window = self.prefetch_window
         if window is None:
             window = 2 if builtins.sum(preload_counts(current_budget - 3 * largest)) > 0 else 1
+        window = min(window, getattr(self.models[model_id], "_mm_prefetch_limit", window))
         self.planned_windows[model_id] = window
         # the other blocks of the model (a Sequential, a list of fewer layers than a tower: refiners, embeddings, heads), but those it loads
         # only while they run: each runs at every pass as a block of the towers does, and keeping it frees no slot. Preloaded first, as the
@@ -11011,6 +11185,9 @@ def profile(pipe_or_dict_of_modules, profile_no: profile_type =  profile_type.Ve
     if profile_no in (profile_type.HighRAM_HighVRAM, profile_type.LowRAM_HighVRAM):
         kwargs["autoPreload"] = True
     if profile_no == profile_type.AutoRAM_AutoVRAM:
+        from .auto_preload import residency_preference
+        for model_id, model in modules.items():
+            residency_preference(model, model_id)  # validate explicit choices before installing any hooks
         kwargs.update(pinPool=True, cpuCompute="auto")
         # a text encoder or a VAE runs once or twice per generation: entering the pinned pool would cost as much as staging its blocks
         # through the ring, and push out the entries of the models that run many passes (a transformer, a language model), which then copy
@@ -11018,7 +11195,7 @@ def profile(pipe_or_dict_of_modules, profile_no: profile_type =  profile_type.Ve
         # also at run time
         for model_id in ONCE_PER_GENERATION_MODELS:
             if model_id in modules and getattr(modules[model_id], "_mm_pinned_pool", None) is None:
-                modules[model_id]._mm_pinned_pool = False
+                modules[model_id]._mm_pinned_pool = residency_preference(modules[model_id], model_id) == "ram"
 
     if verboseLevel>=2:
         info = info  + f"Profile '{profile_type.tostr(profile_no)}' sets the following options:" #CrLf 
@@ -11034,4 +11211,12 @@ def profile(pipe_or_dict_of_modules, profile_no: profile_type =  profile_type.Ve
     if info:
         print(info)
 
-    return all(pipe_or_dict_of_modules, verboseLevel = verboseLevel, **kwargs)
+    manager = all(pipe_or_dict_of_modules, verboseLevel = verboseLevel, **kwargs)
+    manager.profile_no = int(profile_no)
+    if manager.profile_no == 0 and manager.auto_preload is not None:
+        for mid, plan in manager.auto_preload.plans.items():
+            # Honor a caller's preload (including a shared minimum and the model's
+            # own byte budget). The built-in startup guesses are disposable.
+            if "budgets" in overrideKwargs or overrideKwargs.get("minimumBudget") or hasattr(manager.models[mid], "_budget"):
+                plan.protected = frozenset(plan.ranking[:plan.floor])
+    return manager

@@ -33,6 +33,7 @@ class Exploration:
     def __init__(self, world_path, viewer=None, custom_settings=None):
         self.world_path, self.token = world_path, uuid.uuid4().hex
         self.viewer = viewer
+        self.scene = None  # optional paged geometry for a continuous camera in the splat viewer
         self.custom_settings = dict(custom_settings or {})
         self.requests, self._events, self._published = queue.Queue(), [], threading.Condition()
         self.left = threading.Event()
@@ -53,13 +54,13 @@ class Exploration:
                 self.requests.put(self._moves.pop(self._next_move))
                 self._next_move += 1
 
-    def render(self, record):
+    def render(self, record, sample=None):
         """The whole video explored so far (the world's own video, then the moves), to record in the Video gallery or to replay."""
-        self.requests.put({"render": record})
+        self.requests.put({"render": record} if sample is None else {"render": record, "sample": sample})
 
-    def save(self):
+    def save(self, sample=None):
         """The world as explored so far (its own segments, then the moves), as a new world file to explore or continue later."""
-        self.requests.put({"save": True})
+        self.requests.put({"save": True} if sample is None else {"save": True, "sample": sample})
 
     def leave(self):
         self.left.set()

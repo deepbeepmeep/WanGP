@@ -1,0 +1,12 @@
+{
+    "activated_loras": [
+        "https://huggingface.co/Alissonerdx/MAGI-2-ComfyUI/resolve/main/loras/magi2_dmd2_v3_4-6step_WIP_g0042.safetensors"
+    ],
+    "loras_multipliers": "1.0",
+    "num_inference_steps": 6,
+    "sample_solver": "euler",
+    "flow_shift": 7,
+    "guidance_scale": 1,
+    "custom_sigmas": "",
+    "skip_steps_cache_type": ""
+}

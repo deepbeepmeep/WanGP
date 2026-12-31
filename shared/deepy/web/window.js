@@ -5,6 +5,7 @@
   const query = new URLSearchParams(location.search), body = document.body;
   // What the URL can leave out with <name>=0.
   for (const name of ['contour', 'input', 'stats', 'avatars', 'stop', 'actions']) body.classList.toggle(`no-${name}`, query.get(name) === '0');
+  body.classList.toggle('copy-only', query.get('actions') === 'copy');
   body.classList.toggle('wide', query.get('wide') === '1');  // messages use the whole width
   body.classList.toggle('dark', query.get('theme') === 'dark');
   if (query.get('font')) document.querySelector('#assistant_chat_dock').style.setProperty('--dock-font-scale', query.get('font'));
@@ -20,7 +21,7 @@
   // A picture, video or sound of the conversation opens over the page showing the window, when that page shows media: in a new tab otherwise.
   WAC.openAttachment = link => {
     const kind = link.dataset.mediaKind;
-    if (link.hasAttribute('download') || !['image', 'video', 'audio'].includes(kind) || !window.DeepyWindow.onMedia) return false;
+    if (link.hasAttribute('download') || !['image', 'video', 'audio', 'upload'].includes(kind) || !window.DeepyWindow.onMedia) return false;
     window.DeepyWindow.onMedia({kind, url: link.href, name: (link.querySelector('.chat__attachment-title') || link).textContent.trim()});
     return true;
   };

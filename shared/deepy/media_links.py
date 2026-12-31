@@ -11,24 +11,27 @@ from shared.utils.downloads import register_file_download, register_gallery_down
 from shared.utils.gallery_media import gallery_media_ids
 
 
-def restore_media_links(transcript, replay_commands, media_records):
+def restore_media_links(transcript, replay_commands, media_records, *, preview=False):
     from shared.deepy.chat import media_link_attributes
 
     paths, replacements, thumbnails = {}, {}, {}
 
-    def register(path):
+    def register(path, upload=False):
         if not path or not os.path.isfile(path):
             return None
         key = os.path.normcase(os.path.abspath(path))
-        url = register_file_download(path)["url"]
+        url = register_file_download(path, "application/octet-stream" if upload else None)["url"]
         paths[key] = url
         return url
 
     for record in media_records:
-        if register(record["path"]):
+        if url := register(record["path"]):
             gallery = "audio" if record["media_type"] == "audio" else "visual"
             for media_id in gallery_media_ids(record["path"], gallery, record.get("settings")):
-                register_gallery_download(media_id, record["path"])
+                if preview:
+                    replacements[f"/wangp_api/gallery/media/{media_id}"] = url
+                else:
+                    register_gallery_download(media_id, record["path"])
 
     def collect(value):
         if isinstance(value, list):
@@ -41,7 +44,7 @@ def restore_media_links(transcript, replay_commands, media_records):
                     replacements[old] = url
             if "href" in value and "path_key" in value:
                 path = value.get("path") or value["path_key"]
-                url = register(path)
+                url = register(path, value.get("kind") == "upload")
                 if url:
                     replacements[value["href"]] = url
                     if value.get("kind") in {"image", "video"} and value.get("thumb_url"):

@@ -54,7 +54,7 @@ class EditBlock(CausalBlock):
     # The rest are the layer's fixed bank and writable video ring.
     cuda_graph_cache_inputs = slice(4, None)
 
-    def cuda_graph_replay_key(self, first, bank, video, patches, planes, following=None):
+    def cuda_graph_replay_key(self, first, bank, video, patches, planes, following=None, text_lengths=None):
         if type(self) is not EditBlock or following is not None:
             return None
         _, _, context, _, _, step, visible = first
@@ -63,16 +63,16 @@ class EditBlock(CausalBlock):
         return (self.dim, self.ffn_dim, self.num_heads, self.eps, patches, planes,
                 step, visible, context is not None, self.final and bool(visible))
 
-    def forward(self, first, bank, video, patches, planes, following=None):
+    def forward(self, first, bank, video, patches, planes, following=None, text_lengths=None):
         bank = kv_history.History.unpack(bank, planes[0])
         video = kv_history.History.unpack(video, planes[1])
-        x = self._run(bank, video, patches, *first)
+        x = self._run(bank, video, patches, *first, text_lengths)
         if following is None:
             return x
         check_abort()
-        return x, self._run(bank, video, patches, *following)
+        return x, self._run(bank, video, patches, *following, text_lengths)
 
-    def _run(self, bank, video, patches, x, modulation, context, rope, window, step, visible):
+    def _run(self, bank, video, patches, x, modulation, context, rope, window, step, visible, text_lengths):
         attn, cross = self.self_attn, self.cross_attn
         shift, scale, gate, ff_shift, ff_scale, ff_gate = frame_modulation(self.modulation, modulation)
         residual = x
@@ -124,7 +124,7 @@ class EditBlock(CausalBlock):
         attend(*sources, attn.q, attn.k, attn.v, self.num_heads, 128, normalize, norm_spans_heads=True,
                kv_prefix=prefix, out_proj=attn.o, residual=x.view(-1, self.dim), gate=gate[0], segments=[(0, tokens, 0)])
         q = normalize_rows(cross.q(self.norm3(x)), cross.norm_q).view(1, tokens, self.num_heads, 128)
-        q = self.text_attention(q, context, bank, text)
+        q = self.text_attention(q, context, bank, text, text_lengths)
         x.add_(cross.o(q.flatten(2)))
         del q
         ops.frame_mlp([modulate_frames_rows(x, self.norm2, ff_shift, ff_scale, x.dtype)],
@@ -170,6 +170,7 @@ class Expert(nn.Module):
         self.bank.open(self, device)
         self.history.open(self, device)
         self.rope = position_tables(self, h, w, device, window)
+        self.text_lengths = torch.tensor([context.size(1)], device=device, dtype=torch.int32)
         self.context = F.pad(context, (0, 0, 0, self.text_len - context.size(1)))
         half = self.freq_dim // 2
         times = torch.tensor(TIMES[2*self.stage:2*self.stage+2], device=device, dtype=torch.float32)
@@ -190,7 +191,7 @@ class Expert(nn.Module):
                 cache.close(self)
         cuda_graphs.park_state(self, "Loxi Positions")
         self.inputs.park(self)
-        self.rope = self.times = self.timing = self.context = None
+        self.rope = self.times = self.timing = self.context = self.text_lengths = None
 
     def _timing(self):
         e = self.time_embedding(self.times)
@@ -244,9 +245,9 @@ class Expert(nn.Module):
                 args = (x, modulation, context, self.rope[visible], window, step, visible)
                 if following is not None:
                     next_args = (y, mod[:1], None, self.rope[ahead], next_window, 0, ahead)
-                    x, y = block(args, bank, history, p, planes, next_args)
+                    x, y = block(args, bank, history, p, planes, next_args, self.text_lengths)
                 else:
-                    x = block(args, bank, history, p, planes)
+                    x = block(args, bank, history, p, planes, text_lengths=self.text_lengths)
                 if chunk == 0:
                     start = self.text_len + 2 * p if step else 0
                     self.bank.commit(i, start, self.text_len + (step + 1) * 2 * p, not step)

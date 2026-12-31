@@ -22,6 +22,10 @@ class LiveWords:
         self.session, self.ears, self.rate, self.show = session, session.service.ears, rate, show
         self.sound, self.changed = bytearray(), threading.Condition()
         self.end = None  # the samples of a message that may be over, to read next
+        self.preview = self.candidate = None
+        self.confirmed = None
+        self.draft_timings = []
+        self.finishing = False
         self.read, self.samples = 0, None  # length of the last reading and its mono 16 kHz sound
         self.words_at, self.text = 0, ""  # last nonempty reading of this message
         self.no_voice = False
@@ -36,20 +40,42 @@ class LiveWords:
         """More of the message: mono 16-bit samples at `rate`."""
         with self.changed:
             self.sound += data
+            if self.preview is not None and self.count > self.preview[0]:
+                self.resume()
             self.changed.notify_all()
         if self.count > LONGEST * self.rate:
             self.close()
 
-    def pause(self, samples):
+    def pause(self, samples, preview=None, remaining_ms=0):
         """The message may be over after that many samples."""
         with self.changed:
+            self.resume()
+            if preview in ("", "adaptive") and samples == self.count:
+                self.preview = samples, preview, time.monotonic() + min(1000, max(0, int(remaining_ms))) / 1000
             self.end = samples
             self.changed.notify_all()
+
+    def resume(self):
+        with self.changed:
+            self.preview = None
+            if self.candidate is not None:
+                self.candidate.cancel()
+                self.candidate = None
+
+    def confirm(self, samples):
+        with self.changed:
+            if self.candidate is not None and self.preview[0] == samples == self.words_at:
+                self.candidate.confirmed = True
+                self.confirmed = self.candidate
+                self.candidate = None
 
     def finish(self, samples):
         """The message ends after that many samples: (its text, "" without a voice; its mono 16 kHz sound), None when it was not all read here."""
         from shared.deepy.audio_inspection import SPEECH_FRAME, SPEECH_RATE, has_voice
         with self.changed:
+            self.finishing = True
+            if self.preview is not None and samples != self.preview[0]:
+                self.resume()
             if not self.changed.wait_for(lambda: self.closed or self.count >= samples, 2):
                 self.closed = True
             if self.read != samples:
@@ -81,6 +107,8 @@ class LiveWords:
 
     def close(self):
         with self.changed:
+            if not self.finishing:
+                self.resume()
             self.closed = True
             self.changed.notify_all()
 
@@ -133,6 +161,16 @@ class LiveWords:
                     self.words_at, self.text = count, text
                 if self.end == count:
                     self.end = None
+                preview = self.preview
                 self.changed.notify_all()
             if text:
                 self.show(text)
+                if preview is not None and count == preview[0] and not self.finishing:
+                    candidate = self.session.preview_voice(text, samples, preview[1], preview[2])
+                    with self.changed:
+                        if self.preview is preview and not self.closed:
+                            self.candidate = candidate
+                            if candidate is not None:
+                                self.draft_timings.append(candidate.timing)
+                        elif candidate is not None:
+                            candidate.cancel()

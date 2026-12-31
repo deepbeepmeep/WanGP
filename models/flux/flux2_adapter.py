@@ -1,4 +1,6 @@
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -111,7 +113,22 @@ def default_prep(
     return img_tensor
 
 
+_reference_tile_size = ContextVar("flux2_reference_tile_size", default=None)
+
+
+@contextmanager
+def reference_tiling(tile_size):
+    """Keep the two-argument encoder hook used by plugins, including for tiled MOSSFET references."""
+    token = _reference_tile_size.set(tile_size)
+    try:
+        yield
+    finally:
+        _reference_tile_size.reset(token)
+
+
 def encode_image_refs(ae, img_ctx: list[Image.Image], *, tile_size=None):
+    if tile_size is None:
+        tile_size = _reference_tile_size.get()
     scale = 10
 
     if len(img_ctx) > 1:

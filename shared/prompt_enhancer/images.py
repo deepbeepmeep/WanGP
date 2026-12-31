@@ -343,7 +343,8 @@ def select_images(mode, image_start, image_refs, batch_images, contexts):
 
 def caption_input_info(image_start, image_end, image_refs, control_image=None, main_reference=False):
     starts, ends, refs = [[image for image in image_list(values) if image is not None] for values in (image_start, image_end, image_refs)]
-    return dict(count=len(starts) + len(ends) + len(refs) + int(control_image is not None), anchor="Start Image" if starts else "End Image" if ends else "Control Image", main_reference=main_reference)
+    return dict(count=len(starts) + len(ends) + len(refs) + int(control_image is not None), reference_count=len(refs),
+                anchor="Start Image" if starts else "End Image" if ends else "Control Image", main_reference=main_reference)
 
 
 def warn_florence_images(server_config, mode, image_start, image_refs, batch_images, prompt_count, input_info=None):

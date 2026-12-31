@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 import math
 
 import torch
-from mmgp import cuda_graphs, runtime
+from mmgp import cuda_graphs, offload, runtime
 from shared import attention_kit
 from shared.kernels import ops
 from torch import Tensor, nn
@@ -217,7 +217,7 @@ class Flux(nn.Module):
             self.logweights_channels = self.proj_out_logweights.out_features // self.num_gaussians
             self.piflow_patch_size = int(math.sqrt(self.logweights_channels))
 
-    def _apply_final_layer(self, tokens: Tensor, vec):
+    def _apply_final_layer(self, tokens: Tensor, vec, *, pooled=False):
         final_layer = self.final_layer
         normed = final_layer.norm_final(tokens)
         if self.chroma:
@@ -230,6 +230,12 @@ class Flux(nn.Module):
         modulated = ops.scale_shift(normed_list, scale[:, None, :], shift[:, None, :], fused_add=True)  # over the norm's output: one buffer
         if final_layer.linear is None:
             raise RuntimeError("Final layer projection is not available.")
+        if pooled:
+            # The projection may return a view. Allocate its storage outside
+            # the scratch pool so the prediction survives the next replay.
+            from mmgp import allocator
+            with allocator.normal_allocations():
+                return final_layer.linear(modulated)
         base_tokens = final_layer.linear(modulated)
         return modulated, base_tokens
 
@@ -408,6 +414,7 @@ class Flux(nn.Module):
         reference_latents=None,
         reference_ids=None,
         kv_cache=None,
+        conditioning_cache=None,
     ) -> Tensor:
 
         sz = len(txt_list)
@@ -455,12 +462,23 @@ class Flux(nn.Module):
             vec_list = base_vec_list
 
         img = None
-        txt_list = [self.txt_in(txt) for txt in txt_list ]
-        if siglip_embedding is not None:
-            txt_list = [torch.cat((siglip_embedding, txt) , dim=1) for txt in txt_list]
-            txt_ids_list = [torch.cat((siglip_embedding_ids, txt_id) , dim=1) for txt_id in txt_ids_list]
-
-        pe_list = [self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1)) for txt_ids in txt_ids_list] 
+        # Opt in with an empty cache scoped to one denoising loop with fixed
+        # conditioning, coordinates and weights. Blocks update text in place.
+        if conditioning_cache is not None and offload.lora_active(self.txt_in):
+            # A scheduled adapter can change the projection at each step.
+            conditioning_cache = None
+        if conditioning_cache:
+            txt_list, pe_list = conditioning_cache["text_and_positions"]
+        else:
+            txt_list = [self.txt_in(txt) for txt in txt_list]
+            if siglip_embedding is not None:
+                txt_list = [torch.cat((siglip_embedding, txt), dim=1) for txt in txt_list]
+                txt_ids_list = [torch.cat((siglip_embedding_ids, txt_id), dim=1) for txt_id in txt_ids_list]
+            pe_list = [self.pe_embedder(torch.cat((txt_ids, img_ids), dim=1)) for txt_ids in txt_ids_list]
+            if conditioning_cache is not None:
+                conditioning_cache["text_and_positions"] = txt_list, pe_list
+        if conditioning_cache is not None:
+            txt_list = [txt.clone() for txt in txt_list]
         txt_len = txt_list[0].shape[1] if len(txt_list) > 0 else 0
 
         if self.is_flux2:
@@ -512,7 +530,16 @@ class Flux(nn.Module):
                     if pipeline._interrupt:
                         return [None] * sz
 
-            img_list = [torch.cat((txt, img), 1) for txt, img in zip(txt_list, img_list)]
+            reuse = (getattr(self, "pool_denoising_buffers", False) and sz == 1
+                     and not torch.is_grad_enabled() and cuda_graphs.is_enabled(self))
+            if reuse:
+                # Write directly to the single-stream tower's input when free.
+                batch, length, channels = img_list[0].shape
+                target = cuda_graphs.free_buffer(self, (batch, txt_len + length, channels), img_list[0].dtype, img_list[0].device)
+                img_list = [torch.cat((txt_list[0], img_list[0]), 1, out=target)]
+                del target
+            else:
+                img_list = [torch.cat((txt, img), 1) for txt, img in zip(txt_list, img_list)]
 
             if self.is_flux2:
                 single_vec_list = [self.single_stream_modulation(base_vec_list[i])[0] for i in range(sz)]
@@ -569,6 +596,9 @@ class Flux(nn.Module):
                     modulated, pred_tokens = self._apply_piflow_final_layer(
                         hidden_seq, vec, img_ids, img_len
                     )
+                elif reuse:
+                    with cuda_graphs.scope():
+                        pred_tokens = cuda_graphs.pooled(self, self._apply_final_layer, hidden_seq, vec, pooled=True, existing_pool_only=True)
                 else:
                     modulated, pred_tokens = self._apply_final_layer(hidden_seq, vec)
                 img_list[i] = hidden_seq = vec = modulated = None

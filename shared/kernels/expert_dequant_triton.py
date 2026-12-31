@@ -70,6 +70,38 @@ def nvfp4_columns(pointers, experts, hidden, intermediate):
     return outputs
 
 
+@triton.jit
+def _nvfp4_tiled_kernel(PTR, Experts, Out, STRIDE: tl.constexpr, FIELD: tl.constexpr, FIRST: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    # One [32, 64] tile of the [output, input] matrix. Read one 128x4 scale tile in cuBLAS order,
+    # writing the transposed BF16 weights directly in the dense expert kernel's layout.
+    e = tl.program_id(0)
+    ptr = PTR + tl.load(Experts + e).to(tl.int64) * STRIDE + FIELD
+    codes = tl.load(ptr).to(tl.pointer_type(tl.uint8))
+    blocks = tl.load(ptr + 1).to(tl.pointer_type(tl.float8e4nv))
+    factor = tl.load(tl.load(ptr + 2).to(tl.pointer_type(tl.float32)))
+    tile = tl.program_id(1)
+    n = tile // (K // 64) * 32 + tl.arange(0, 32)
+    k = tile % (K // 64) * 64 + tl.arange(0, 64)
+    row = n + FIRST
+    data = tl.load(codes + row[:, None] * (K // 2) + k[None, :] // 2).to(tl.int32)
+    code = tl.where(k[None, :] % 2 == 0, data >> 4, data & 15)
+    block_row = (row // 128) * (K // 64) * 512 + (row % 32) * 16 + (row % 128 // 32) * 4
+    scale = tl.load(blocks + block_row[:, None] + (k[None, :] // 64) * 512 + k[None, :] % 64 // 16)
+    weights = _e2m1_decode(code) * (scale.to(tl.float32) * factor)
+    tl.store(Out + e * (N * K) + k[:, None] * N + n[None, :], tl.trans(weights).to(tl.bfloat16))
+
+
+def nvfp4_tiled(pointers, experts, hidden, intermediate):
+    """Read the selected experts only. Pointer fields per matrix are codes, tiled scales and global scale."""
+    count = experts.numel()
+    outputs = []
+    for field, first, n, k in ((0, 0, intermediate, hidden), (0, intermediate, intermediate, hidden), (3, 0, hidden, intermediate)):
+        out = torch.empty((count, k, n), dtype=torch.bfloat16, device=pointers.device)
+        _nvfp4_tiled_kernel[(count, n // 32 * (k // 64))](pointers, experts, out, pointers.shape[1], field, first, n, k)
+        outputs.append(out)
+    return outputs
+
+
 @triton.jit(do_not_specialize=("STRIDE",))
 def _int8_rows_kernel(PTR, Experts, Out, STRIDE, MATRIX: tl.constexpr, ROWS: tl.constexpr, COLS: tl.constexpr):
     # pointer table columns: w13, w2, their row scales

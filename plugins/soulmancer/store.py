@@ -5,7 +5,6 @@ import copy
 import io
 import json
 import re
-import subprocess
 import threading
 import time
 import uuid
@@ -13,6 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import NamedTuple
 
+from shared import media_process
 from shared.utils.file_moves import write_synced
 
 from . import presets
@@ -442,8 +442,8 @@ class SoulmancerStore:
         source = path.with_name(f"{path.stem}.upload{suffix}")
         source.write_bytes(data)
         try:
-            result = subprocess.run([resolve_media_binary("ffmpeg"), "-y", "-loglevel", "error", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
-                                     "-t", str(SAMPLE_SECONDS), "-c:a", "pcm_s16le", str(path.with_suffix(".tmp.wav"))], capture_output=True, text=True)
+            result = media_process.run([resolve_media_binary("ffmpeg"), "-y", "-loglevel", "error", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
+                                        "-t", str(SAMPLE_SECONDS), "-c:a", "pcm_s16le", str(path.with_suffix(".tmp.wav"))], capture_output=True, text=True)
             if result.returncode:
                 raise ValueError(f"This voice sample could not be read as audio ({result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'unknown format'}).")
             seconds = soundfile.info(str(path.with_suffix(".tmp.wav"))).duration
@@ -551,8 +551,21 @@ class SoulmancerStore:
 
     @staticmethod
     def conversation_title(info, lines):
-        first = next((line for line in lines if line.get("role") == "user" and line.get("text") != UNHEARD), lines[0] if lines else None)
-        return info.get("title") or " ".join(str((first or {}).get("text", "")).split())
+        if info.get("title"):
+            return info["title"]
+        first = None
+        for line in lines:
+            if first is None:
+                first = line
+            if line.get("role") == "user" and line.get("text") != UNHEARD:
+                first = line
+                break
+        return " ".join(str((first or {}).get("text", "")).split())
+
+    def history_title(self, identity):
+        # History only needs the first user line. Leave clips and the rest of the dialogue on disk.
+        lines = self._iter_lines(self.conversation_dir(identity) / "transcript.jsonl")
+        return self.conversation_title(self.conversation_info(identity), lines)
 
     def _conversations(self, wanted, theater=False, studio=False):
         result = []
@@ -614,21 +627,36 @@ class SoulmancerStore:
             self._write_json(path, info)
 
     def workspace_conversations(self, folder):
-        if folder.parent != self.media.resolve():
-            raise ValueError("This workspace is outside the app's media folder.")
-        if folder.name.startswith("theater-"):
-            identity = folder.name.removeprefix("theater-")
-            return [identity] if self.is_production(identity) else []
+        return sorted(identity for _, identity in self.conversations_by_workspace((folder,)))
+
+    def conversations_by_workspace(self, folders):
+        """Find the requested galleries' conversations in one pass, including the original single-chat layout."""
+        casts = {}
+        media = self.media.resolve()
+        for folder in folders:
+            if folder.parent != media:
+                raise ValueError("This workspace is outside the app's media folder.")
+            if folder.name.startswith("theater-"):
+                identity = folder.name.removeprefix("theater-")
+                if self.is_production(identity):
+                    yield folder, identity
+            else:
+                casts[folder.name] = folder
+        if not casts:
+            return
         # A cast shares one gallery across fresh starts. Never include a Studio production with the same cast.
-        matches = []
         for directory in self.sessions.iterdir():
             info = self._read_json(directory / "conversation.json")
             if info:
-                if not info.get("theater") and not info.get("performance") and self.cast_key(info.get("cast", [])) == folder.name:
-                    matches.append(directory.name)
-            elif directory.name == folder.name and (directory / "session.json").is_file():
-                matches.append(directory.name)
-        return sorted(matches)
+                if info.get("theater") or info.get("performance"):
+                    continue
+                key = self.cast_key(info.get("cast", []))
+            elif (directory / "session.json").is_file():
+                key = directory.name
+            else:
+                continue
+            if key in casts:
+                yield casts[key], directory.name
 
     def trash_workspace(self, folder, conversations):
         from shared.deepy.session_store import session_folder_in_use
@@ -819,8 +847,9 @@ class SoulmancerStore:
             media = []
             text = lines[point]["text"]
             for item in (state or {}).get("uploads", []):
-                path = (folder / "uploads" / item["file"]).resolve()
-                if path.parent != (folder / "uploads").resolve() or not path.is_file():
+                uploads = folder / "documents" / "uploads" if item["kind"] == "document" else folder / "uploads"
+                path = (uploads / item["file"]).resolve()
+                if path.parent != uploads.resolve() or not path.is_file():
                     raise ValueError("The original upload is missing. Rewind and attach it again.")
                 media.append({"path": str(path), **{key: item[key] for key in ("id", "kind", "name")}})
             if media:
@@ -909,16 +938,19 @@ class SoulmancerStore:
             self._replace_text(path, "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries if entry is not None))
 
     @staticmethod
-    def _read_lines(path):
+    def _iter_lines(path):
         if not path.is_file():
-            return []
-        entries = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                entries.append(json.loads(line))
-            except ValueError:  # a line cut by a crash
-                pass
-        return entries
+            return
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    yield json.loads(line)
+                except ValueError:  # a line cut by a crash
+                    pass
+
+    @classmethod
+    def _read_lines(cls, path):
+        return list(cls._iter_lines(path))
 
     @staticmethod
     def _read_json(path):

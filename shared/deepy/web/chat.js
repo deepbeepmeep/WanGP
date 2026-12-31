@@ -1161,6 +1161,7 @@ WAC.syncDockLayout = function () {
   const dock = WAC.dock();
   if (!dock) return;
   if (window.innerWidth <= 900) {
+    dock.classList.add('is-narrow');
     dock.style.removeProperty('--dock-panel-width');
     dock.style.removeProperty('--dock-settings-panel-width');
     return;
@@ -1186,6 +1187,7 @@ WAC.syncDockLayout = function () {
   const settingsPanelOffset = parseFloat(dockStyle.getPropertyValue('--dock-settings-panel-offset')) || 44;
   const maxSettingsWidth = Math.max(320, window.innerWidth - panelLeft - panelWidth - settingsPanelOffset - 12);
   const settingsWidth = Math.min(maxSettingsWidth, Math.max(320, Math.min(panelWidth + 112, 660)));
+  dock.classList.toggle('is-narrow', panelWidth <= 440);
   dock.style.setProperty('--dock-panel-width', `${panelWidth}px`);
   dock.style.setProperty('--dock-settings-panel-width', `${settingsWidth}px`);
 };
@@ -2272,6 +2274,7 @@ WAC.uploadMediaFiles = async function (files, request, notice, updateGallery, fr
     const form = new FormData(); form.append('file', file);
     if (fromChat) form.append('from_chat', 'true');
     const result = await request('media', form);
+    if (result.document) continue;
     updateGallery?.(result.gallery);
     lastId = result.id;
   }
@@ -2336,11 +2339,14 @@ WAC.mountChatUpload = function (request, notice, updateGallery) {
   if (!controls || document.getElementById('assistant_chat_upload_button')) return;
   const button = document.createElement('button');
   button.id = 'assistant_chat_upload_button'; button.type = 'button';
-  button.title = 'Upload images, videos or audio'; button.setAttribute('aria-label', button.title);
+  const documents = WAC.host().dataset.deepyType === 'prime' && WAC.host().dataset.documentTypes;
+  button.title = documents ? 'Upload media, text, PDF or Office documents' : 'Upload images, videos or audio';
+  button.setAttribute('aria-label', button.title);
   button.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
   const input = document.createElement('input');
   // Audio by extension: iOS Safari filters audio/* as video and greys out audio files.
   input.type = 'file'; input.accept = 'image/*,video/*,.wav,.mp3,.aac,.flac,.m4a,.ogg,.opus,.wma'; input.multiple = true; input.hidden = true;
+  if (documents) input.accept += ',' + documents;
   const status = document.createElement('span');
   status.id = 'assistant_chat_upload_status'; status.setAttribute('role', 'status'); status.hidden = true;
   const uploadNotice = text => { status.textContent = text; status.hidden = !text; };
@@ -2361,8 +2367,9 @@ WAC.mountChatUpload = function (request, notice, updateGallery) {
     const uploading = (async () => {
       const list = await files;
       if (!list.length) return;
-      const id = await WAC.uploadMediaFiles(list, request, uploadNotice, updateGallery, true);
-      await request('media/' + encodeURIComponent(id) + '/select', {});
+      // The import selects its item in Deepy's gallery. A separate selection
+      // would try to switch the main workspace during a render.
+      await WAC.uploadMediaFiles(list, request, uploadNotice, updateGallery, true);
     })();
     WAC.pendingChatUpload = uploading;
     try {
@@ -2421,6 +2428,7 @@ WAC.setStatus = function (status, restoreAnchor) {
   clearTimeout(WAC.pendingToolStatus?.timer);
   WAC.pendingToolStatus = null;
   WAC.renderStatus(status, restoreAnchor);
+  WAC.sessionBrowser?.availability();
 };
 
 WAC.syncStatusLayout = function (scrollState = WAC.captureAutoscrollState()) {
@@ -2859,6 +2867,12 @@ WAC.installDockBridge = function () {
       WAC.finishQueuedRequestEdit();
       return;
     }
+    const sessionButton = resetButton || event.target?.closest?.('#assistant_chat_session_resume_button, [data-wac-session-resume]');
+    if (sessionButton && WAC.multiSessionEnabled && WAC.confirmSessionButton?.(sessionButton)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const askButton = event.target && event.target.closest ? event.target.closest('#assistant_chat_ask_button') : null;
     if (!askButton) return;
     if (WAC.finishVoiceBeforeSubmit?.()) { event.preventDefault(); event.stopPropagation(); return; }
@@ -2897,15 +2911,16 @@ WAC.installDockBridge = function () {
     }
   }, true);
   document.addEventListener('keydown', (event) => {
-    // Escape in a full-screen viewer only leaves full screen.
-    if (event.target.closest?.('dialog[open]') || document.fullscreenElement) return;
-    if (event.key === 'Escape' && WAC.queuedEditMessageId) {
+    if (event.key !== 'Escape') return;
+    // A viewer can replace its focused controls when stepping through media.
+    // Escape still belongs to the top dialog even when the target is the body.
+    if (document.fullscreenElement || document.querySelector('dialog:modal') || event.target.closest?.('dialog[open]')) return;
+    if (WAC.queuedEditMessageId) {
       event.preventDefault();
       event.stopPropagation();
       WAC.finishQueuedRequestEdit();
       return;
     }
-    if (event.key !== 'Escape') return;
     if (WAC.settingsOpen) {
       WAC.setSettingsOpen(false);
       return;

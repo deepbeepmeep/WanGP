@@ -4,6 +4,7 @@ The quick start downloads the Wan VAE, T5Gemma and wav2vec2 weights from their u
 
 | Component | Source and applicable terms |
 | --- | --- |
+| Live VTuber | [DiffSynth-Studio Vidu-S3-VTuber](https://www.modelscope.cn/models/DiffSynth-Studio/Vidu-S3-VTuber) supplies the Avatar Mini LoRA. WanGP adapts the [pose conditioning protocol](https://github.com/modelscope/DiffSynth-Studio/blob/6bca5727541b64d80af11476bd028b6a172892a4/diffsynth/pipelines/vidu_s3_streaming.py) to its own streaming VAE, split projections and attention cache. [Vidu S3 agreement](LICENSE) |
 | Wan2.2 video VAE | Avatar and Editing use the encoder from `Wan2.2_VAE.pth`. The Wan-derived code in this repository includes changes for checkpoint loading and distributed inference. [Upstream weights](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) · [Apache License 2.0](engine/video_vae/LICENSE.Apache-2.0) · [Code attribution and modifications](engine/video_vae/NOTICE) |
 | LightVAE (0.75 pruning rate) | Shengshu adapted the Wan VAE architecture and trained a pruned decoder. The upstream Wan portions retain their Apache-2.0 terms. Consult the terms accompanying the specific decoder weights. [Apache License 2.0](engine/video_vae/LICENSE.Apache-2.0) · [Implementation notes](engine/video_vae/NOTICE) |
 | wav2vec2-base-960h | Avatar extracts audio features using the original checkpoint published by Meta. [Upstream model card](https://huggingface.co/facebook/wav2vec2-base-960h) · [Apache License 2.0](engine/video_vae/LICENSE.Apache-2.0) |

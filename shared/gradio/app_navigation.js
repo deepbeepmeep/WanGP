@@ -67,7 +67,12 @@
             if (frame.getAttribute('src')) frame.contentWindow?.postMessage({wangpWebView: shown ? 'shown' : 'hidden'}, location.origin);
             else if (shown) {
                 frame.addEventListener('load', () => syncWebViews(null), {once: true});  // a tab left while the app was loading
-                frame.src = frame.dataset.src;
+                // A direct link to an app can name a project in its fragment. Forward it only to that app.
+                const url = new URL(frame.dataset.src, document.baseURI);
+                if (!url.hash && url.origin === location.origin && url.pathname.replace(/\/$/, '') === location.pathname.replace(/\/$/, '')) {
+                    url.hash = location.hash;
+                }
+                frame.src = url.href;
             }
         });
     }

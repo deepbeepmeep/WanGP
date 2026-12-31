@@ -30,7 +30,7 @@ def save_direction(run, read, batches):
         handle.write(json.dumps(dict(read=read, batches=batches, references=references)) + "\n")
 
 
-def _replay(service, run, end, folder, size, config, progress, cancel):
+def _replay(service, run, end, folder, size, config, progress, cancel, *, solo):
     """Keep the original audio index. Only the export reads the new picture track."""
     import cv2
     from PIL import Image
@@ -110,7 +110,7 @@ def _replay(service, run, end, folder, size, config, progress, cancel):
         with output.open("wb") as data:
             service.face.generate(str(first), placeholder, opening["caption"], resolution, run.meta["seed"],
                                   1 + count * CHUNK_FRAMES, video_kv_cache(config, server), upscale, idle_cache_modes(config, server),
-                                  size=size, references=refs, dlss_stabilize=config.get("dlss_stabilize", True),
+                                  size=size, solo=solo, references=refs, dlss_stabilize=config.get("dlss_stabilize", True),
                                   identity_portrait=str(portrait) if opening["identity"] else None)
     finally:
         feed.close()
@@ -151,7 +151,8 @@ def render_play(service, conversation, segments, temp, progress, cancel):
     sources = [folder / f"source-{i+1}" for i in range(len(service.store.conversation_info(conversation)["cast"]))]
     if not all(path.is_file() for path in sources):
         raise ValueError("The draft is missing an original cast portrait.")
-    size = min((service.face.size(str(path), resolution, spec[0]) for path in sources), key=lambda s: s[1] / s[0])
+    solo = len(sources) == 1
+    size = min((service.face.size(str(path), resolution, spec[0], solo=solo) for path in sources), key=lambda s: s[1] / s[0])
     total = sum(ends.values())
     if shutil.disk_usage(temp).free < total * size[0] * size[1] * 16:
         raise ValueError("Not enough disk space for the Ultra picture tracks.")
@@ -182,7 +183,7 @@ def render_play(service, conversation, segments, temp, progress, cancel):
             def update(fraction):
                 progress(.85 * (done + fraction * end) / total, f"Rendering Ultra Video {index}/{len(ends)}")
 
-            _replay(service, run, end, Path(temp), size, config, update, cancel)
+            _replay(service, run, end, Path(temp), size, config, update, cancel, solo=solo)
             done += end
     finally:
         try:

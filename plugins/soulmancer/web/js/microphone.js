@@ -199,6 +199,7 @@ export class SpeechDetector {
       const short = this.frames.length - this.quiet < 90;
       wait = Math.max(short ? wait : 33, Math.min(50, this.longestPause + 15));
     }
+    this.remainingMs = 20 * Math.max(0, Math.min(wait - this.quiet, wait + 12 - this.sinceSpeech));
     if (this.quiet >= wait || (this.quiet && this.sinceSpeech >= wait + 12) || this.frames.length >= 1500) {
       const trim = Math.max(0, this.quiet - this.keep);
       this.frames.length -= trim;
@@ -465,7 +466,7 @@ export class Microphone {
     }
     const { frames, quiet, keep } = this.detector, live = this.turn?.live;
     if (live && quiet < keep) live.push(frames);
-    else if (live && quiet === keep) live.pause(frames);
+    else if (live && quiet === keep) live.pause(frames, this.detector.remainingMs);
     if (event === 'end') this.sendNow();
   }
 

@@ -4,7 +4,8 @@ const PART = 5;  // microphone frames (20 ms) sent at once
 
 export class LiveWords {
   // show(text) after each reading. The transcript owns the finished message.
-  constructor(conversation, rate, show) {
+  constructor(conversation, rate, show, preview) {
+    this.preview = preview;
     this.id = crypto.randomUUID();
     this.show = show;
     this.text = '';
@@ -28,6 +29,10 @@ export class LiveWords {
 
   // The message's frames from its start: sends the new ones.
   push(frames, all = false) {
+    if (this.drafting && frames.length > this.frames) {
+      this.drafting = false;
+      this.send(JSON.stringify({ resumed: true }));
+    }
     if (frames.length - this.frames < (all ? 1 : PART)) return;
     const added = frames.slice(this.frames), size = added[0].length;
     const sound = new Int16Array(added.length * size);
@@ -38,9 +43,11 @@ export class LiveWords {
   }
 
   // The user stopped talking: the message is over here unless more words come.
-  pause(frames) {
+  pause(frames, remainingMs) {
     this.push(frames, true);
-    this.send(JSON.stringify({ pause: this.samples }));
+    const preview = this.preview?.();
+    this.drafting = preview != null;
+    this.send(JSON.stringify({ pause: this.samples, ...(this.drafting ? { preview, remainingMs } : {}) }));
   }
 
   close() {

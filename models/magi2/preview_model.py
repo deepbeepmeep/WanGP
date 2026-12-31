@@ -66,12 +66,19 @@ class Sequence:
                 yield modality, start, start + count
             start += count
 
-    def chunks(self, multi=True):
-        """(modality, first, last) row ranges of at most ROWS rows inside one modality (one modality when the layer has a single copy)."""
+    def chunks(self, multi=True, rows=ROWS):
+        """(modality, first, last) row ranges inside one modality (one modality when the layer has a single copy)."""
         spans = self.spans() if multi else [(0, 0, sum(self.sizes))]
         for modality, first, last in spans:
-            for start in range(first, last, ROWS):
-                yield modality, start, min(start + ROWS, last)
+            for start in range(first, last, rows):
+                yield modality, start, min(start + rows, last)
+
+    def row_slice(self, first, last):
+        """Local modality ranges for row-wise feed-forward operations."""
+        sizes = [0] * len(self.sizes)
+        for m, start, end in self.spans():
+            sizes[m] = max(0, min(last, end) - max(first, start))
+        return Sequence(sizes, 0, 0, None, None, None)
 
 
 def get_coords(shape, ref_shape, offset=(0, 0, 0), device=None):
@@ -136,22 +143,24 @@ def pack_sequence(model, video_latent, audio_latent, text, t_norm, ref_latents=(
 # ---------------------------------------------------------------------------------------------------------------------------
 
 
-def rms_norm(x, weight, eps, out_dtype):
-    """(x / rms(x)) * (weight + 1) in FP32, rounded once to out_dtype; 16-bit rows to 16 bits in one Triton pass (shared ops.rms_norm_)."""
+def rms_norm(x, weight, eps, out_dtype, unit_offset=True):
+    """Preview stores weight minus one, Full stores the multiplier itself. Round only after the FP32 product."""
+    weight = weight + 1 if unit_offset else weight
     if x.dtype == out_dtype and out_dtype in (torch.bfloat16, torch.float16):
-        out = ops.rms_norm_(x.clone(), eps, weight + 1)
+        out = ops.rms_norm_(x.clone(), eps, weight)
         if out is not None:
             return out
     t = x.float()
     t = t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + eps)
-    return (t * (weight + 1)).to(out_dtype)
+    return (t * weight).to(out_dtype)
 
 
 class ModalityRMSNorm(nn.Module):
-    """RMSNorm whose weight (stored minus 1) has one copy per modality, applied to the rows of each modality."""
+    """One weight per modality, applied to its own rows. Preview stores the weight minus one."""
 
-    def __init__(self, dim, modalities=1, eps=1e-6):
+    def __init__(self, dim, modalities=1, eps=1e-6, *, unit_offset=True):
         super().__init__()
+        self.unit_offset = unit_offset
         self.dim, self.modalities, self.eps = dim, modalities, eps
         self.weight = nn.Parameter(torch.zeros(dim * modalities, dtype=torch.float32))
 
@@ -159,27 +168,29 @@ class ModalityRMSNorm(nn.Module):
         out = torch.empty_like(x, dtype=out_dtype or x.dtype) if out is None else out
         weights = self.weight.view(self.modalities, self.dim)
         for modality, first, last in seq.chunks(self.modalities > 1):
-            out[first:last] = rms_norm(x[first:last], weights[modality], self.eps, out.dtype)
+            out[first:last] = rms_norm(x[first:last], weights[modality], self.eps, out.dtype, self.unit_offset)
         return out
 
 
 class ModalityLinear(nn.Module):
     """A linear with one copy per modality (the checkpoint's stacked weight split at load, so MMGP sees ordinary nn.Linear)."""
 
-    def __init__(self, in_features, out_features, modalities):
+    def __init__(self, in_features, out_features, modalities, dtype=LINEAR_DTYPE):
         super().__init__()
         self.out_features = out_features
-        self.experts = nn.ModuleList(nn.Linear(in_features, out_features, bias=False, dtype=LINEAR_DTYPE) for _ in range(modalities))
+        self.experts = nn.ModuleList(nn.Linear(in_features, out_features, bias=False, dtype=dtype) for _ in range(modalities))
 
-    def forward(self, x, seq):
-        out = x.new_empty(x.shape[0], self.out_features)
-        for modality, first, last in seq.spans():
+    def forward(self, x, seq, out=None, chunk_rows=None):
+        if out is None:
+            out = x.new_empty(x.shape[0], self.out_features)
+        spans = seq.chunks(rows=chunk_rows) if chunk_rows else seq.spans()
+        for modality, first, last in spans:
             out[first:last] = self.experts[modality](x[first:last])
         return out
 
 
-def make_linear(in_features, out_features, modalities):
-    return nn.Linear(in_features, out_features, bias=False, dtype=LINEAR_DTYPE) if modalities == 1 else ModalityLinear(in_features, out_features, modalities)
+def make_linear(in_features, out_features, modalities, dtype=LINEAR_DTYPE):
+    return nn.Linear(in_features, out_features, bias=False, dtype=dtype) if modalities == 1 else ModalityLinear(in_features, out_features, modalities, dtype)
 
 
 def linear_rows(layer, modality, x):
@@ -271,7 +282,7 @@ def hyper_connect_(s, out, h_post, h_res):
 def _norm_rope_rows(part, weight, eps, cos, sin):
     """Rows (batch, tokens, heads, head_dim) of q or k: per-head RMSNorm in FP32, RoPE on the first 2 * half channels (split halves),
     rounded once to the activation dtype (upstream: an FP32 norm output, FP32 RoPE, then bf16 for attention)."""
-    x = rms_norm(part, weight, eps, torch.float32)
+    x = rms_norm(part, weight, eps, torch.float32, unit_offset=False)
     half = cos.shape[-1]
     a, b = x[..., :half], x[..., half:2 * half]
     cos, sin = cos[None, :, None], sin[None, :, None]
@@ -282,17 +293,19 @@ class Attention(nn.Module):
     """Gated attention with one learned sink per head through shared.attention_kit: q, k, v projected from one prepared input (the
     checkpoint's fused linear_qkv split at load), staged SageAttention quantization, head split, the gate and the sinks applied there.
     Modality layers attend their three token streams (video, audio, text) joined, each with its own projections and norms."""
+    projection_rows = None
 
-    def __init__(self, hidden_size, heads, head_dim, modalities):
+    def __init__(self, hidden_size, heads, head_dim, modalities, *, kv_heads=None, unit_offset=True, gate_dtype=LINEAR_DTYPE):
         super().__init__()
         self.heads, self.head_dim = heads, head_dim
-        self.pre_norm = ModalityRMSNorm(hidden_size, modalities)
-        self.linear_g = make_linear(hidden_size, heads, modalities)
-        self.linear_q, self.linear_k, self.linear_v = (make_linear(hidden_size, heads * head_dim, modalities) for _ in range(3))
+        self.kv_heads, self.gate_dtype = kv_heads or heads, gate_dtype
+        self.pre_norm = ModalityRMSNorm(hidden_size, modalities, unit_offset=unit_offset)
+        self.linear_g = make_linear(hidden_size, heads, modalities, dtype=gate_dtype)
+        self.linear_q, self.linear_k, self.linear_v = (make_linear(hidden_size, count * head_dim, modalities) for count in (heads, self.kv_heads, self.kv_heads))
         self.linear_proj = make_linear(heads * head_dim, hidden_size, modalities)
         self.sinks = nn.Parameter(torch.zeros(1, heads, dtype=torch.float32))
-        self.q_norm = ModalityRMSNorm(head_dim, modalities)
-        self.k_norm = ModalityRMSNorm(head_dim, modalities)
+        self.q_norm = ModalityRMSNorm(head_dim, modalities, unit_offset=unit_offset)
+        self.k_norm = ModalityRMSNorm(head_dim, modalities, unit_offset=unit_offset)
 
     def _norm_rope(self, seq, spans):
         def norm_rope(query, key, group):
@@ -300,38 +313,97 @@ class Attention(nn.Module):
                 if tensor is None:
                     continue
                 weights = norm.weight.view(norm.modalities, norm.dim)
+                offset = 0 if group.rows is None else group.rows.start
                 for modality, first, last in spans:  # one Triton pass in place over the span (ops.norm_rope_once_), else by chunks of rows
-                    if ops.norm_rope_once_(tensor[:, first:last], weights[modality] + 1, norm.eps, seq.rope[first:last][None, :, None]) is None:
-                        attention_kit.rows_(tensor, lambda part, a, b, w=weights[modality]: _norm_rope_rows(part, w, norm.eps, seq.cos[a:b], seq.sin[a:b]), first, last)
+                    if group.rows is not None:
+                        first, last = max(first, offset), min(last, group.rows.stop)
+                        if last <= first:
+                            continue
+                    weight = weights[modality] + 1 if norm.unit_offset else weights[modality]
+                    lo, hi = first - offset, last - offset
+                    if ops.norm_rope_once_(tensor[:, lo:hi], weight, norm.eps, seq.rope[first:last][None, :, None]) is None:
+                        def rotate(part, a, b):
+                            span = slice(a + offset, b + offset)
+                            return _norm_rope_rows(part, weight, norm.eps, seq.cos[span], seq.sin[span])
+                        attention_kit.rows_(tensor, rotate, lo, hi)
         return norm_rope
 
-    def forward(self, x_list, seq):
+    def _streams(self, seq):
+        multi = isinstance(self.linear_q, ModalityLinear)
+        spans = list(seq.spans()) if multi else [(0, 0, sum(seq.sizes))]
+        projections = [tuple(layer.experts[m] if multi else layer for layer in (self.linear_q, self.linear_k, self.linear_v))
+                       for m, _, _ in spans]
+        return spans, projections
+
+    def input_plan(self, x, seq, room):
+        spans, projections = self._streams(seq)
+        out = self.linear_proj if isinstance(self.linear_proj, nn.Linear) else None
+        return attention_kit.row_attention_plan(x.device, x.dtype, [last - first for _, first, last in spans], self.pre_norm.dim,
+                                                self.heads, self.kv_heads, self.head_dim, projections, out, self.projection_rows, room)
+
+    def _query_rows(self, source, seq, tiles, update):
+        spans, projections = self._streams(seq)
+        streams = []
+        norm = self.pre_norm
+        for (m, start, end), modules in zip(spans, projections):
+            weight = norm.weight.view(norm.modalities, norm.dim)[m]
+            def fill(a, b, offset=start, weight=weight):
+                return rms_norm(source.fill(offset + a, offset + b), weight, norm.eps, source.dtype, norm.unit_offset)
+            x = offload.RowSource((1, end - start, norm.dim), source.dtype, source.device, fill)
+            streams.append(([x], modules))
+
+        def gate(index, rows):
+            return torch.sigmoid(linear_rows(self.linear_g, spans[index][0], rows.to(self.gate_dtype)))
+
+        def finish(first, last, out):
+            for m, start, end in spans:
+                a, b = max(first, start), min(last, end)
+                if b > a:
+                    update(a, b, linear_rows(self.linear_proj, m, out[a - first:b - first]))
+        attention_kit.joint_qkv_attention(streams, self.heads, self.head_dim, self._norm_rope(seq, spans),
+                                          kv_heads=self.kv_heads, head_gate=gate, sinks=self.sinks,
+                                          tiles=tiles, row_output=finish)
+
+    def forward(self, x_list, seq, *, tiles=None, update=None):
         """x_list: the attention input [x (tokens, hidden)], handed off. Smart Inputs Chunker Extreme (single-stream layers): the normed
         input given to the kit by ranges of rows (an mmgp RowSource), never whole; else normed in place."""
         x = x_list.pop()
+        if tiles is not None:
+            return self._query_rows(x, seq, tiles, update)
         n = x.shape[0]
         if isinstance(self.linear_q, nn.Linear) and attention_kit.extreme_low_vram():
             weight, eps = self.pre_norm.weight, self.pre_norm.eps
-            fill = lambda first, last: rms_norm(x[first:last], weight, eps, torch.bfloat16)
-            gate = torch.empty(1, n, self.heads, dtype=torch.bfloat16, device=x.device)
+            fill = lambda first, last: rms_norm(x[first:last], weight, eps, torch.bfloat16, self.pre_norm.unit_offset)
+            gate = torch.empty(1, n, self.heads, dtype=self.gate_dtype, device=x.device)
             for first in range(0, n, ROWS):
-                gate[0, first:first + ROWS] = torch.sigmoid(self.linear_g(fill(first, first + ROWS)))
+                gate[0, first:first + ROWS] = torch.sigmoid(self.linear_g(fill(first, first + ROWS).to(self.gate_dtype)))
             source = offload.RowSource((1, n, x.shape[1]), torch.bfloat16, x.device, fill)
             return attention_kit.qkv_attention([source], self.linear_q, self.linear_k, self.linear_v, self.heads, self.head_dim, self._norm_rope(seq, [(0, 0, n)]),
-                                               head_gate=gate, sinks=self.sinks, out_proj=self.linear_proj)[0]
+                                               kv_heads=self.kv_heads, head_gate=gate, sinks=self.sinks, out_proj=self.linear_proj, projection_rows=self.projection_rows)[0]
         self.pre_norm(x, seq, out=x)
-        gate = torch.sigmoid(apply_linear(self.linear_g, x, seq)).unsqueeze(0)  # (1, tokens, heads): upstream's bf16 sigmoid of the gate
+        if self.gate_dtype == x.dtype:
+            gate = torch.sigmoid(apply_linear(self.linear_g, x, seq)).unsqueeze(0)
+        else:
+            gate = torch.empty(1, n, self.heads, dtype=self.gate_dtype, device=x.device)
+            for modality, first, last in seq.chunks(isinstance(self.linear_g, ModalityLinear)):
+                gate[0, first:last] = torch.sigmoid(linear_rows(self.linear_g, modality, x[first:last].to(self.gate_dtype)))
         if isinstance(self.linear_q, nn.Linear):
             x_list = [x.unsqueeze(0)]
             del x
             return attention_kit.qkv_attention(x_list, self.linear_q, self.linear_k, self.linear_v, self.heads, self.head_dim, self._norm_rope(seq, [(0, 0, n)]),
-                                               head_gate=gate, sinks=self.sinks, out_proj=self.linear_proj)[0]
+                                               kv_heads=self.kv_heads, head_gate=gate, sinks=self.sinks, out_proj=self.linear_proj, projection_rows=self.projection_rows)[0]
         spans = list(seq.spans())
         streams = [([x[first:last].unsqueeze(0)], tuple(module.experts[modality] for module in (self.linear_q, self.linear_k, self.linear_v))) for modality, first, last in spans]
         del x
         joined = [(modality, offset, offset + last - first) for (modality, first, last), offset in zip(spans, [0] + list(itertools.accumulate(last - first for _, first, last in spans))[:-1])]
-        out = attention_kit.joint_qkv_attention(streams, self.heads, self.head_dim, self._norm_rope(seq, joined), head_gate=gate, sinks=self.sinks)[0]
-        return apply_linear(self.linear_proj, out.reshape(n, -1), seq)
+        out = attention_kit.joint_qkv_attention(streams, self.heads, self.head_dim, self._norm_rope(seq, joined), kv_heads=self.kv_heads, head_gate=gate,
+                                               sinks=self.sinks, projection_rows=self.projection_rows)[0]
+        out = out.reshape(n, -1)
+        if self.projection_rows:
+            # The joined attention is disposable. Each projected chunk fits back into its
+            # own rows, and the hyper-connection accepts the original row stride.
+            return self.linear_proj(out, seq, out=out[:, :self.linear_proj.out_features], chunk_rows=self.projection_rows)
+        return self.linear_proj(out, seq)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -359,10 +431,11 @@ class MLP(nn.Module):
 
 
 class _Router(nn.Module):
-    def __init__(self, experts):
+    def __init__(self, experts, ema):
         super().__init__()
         self.expert_bias = nn.Parameter(torch.zeros(experts, dtype=torch.float32), requires_grad=False)
-        self.expert_bias_ema = nn.Parameter(torch.zeros(experts, dtype=torch.float32), requires_grad=False)
+        if ema:
+            self.expert_bias_ema = nn.Parameter(torch.zeros(experts, dtype=torch.float32), requires_grad=False)
 
 
 class MultiHeadMoE(nn.Module):
@@ -372,7 +445,7 @@ class MultiHeadMoE(nn.Module):
     of them, the others stream through its ring during the model's pass (Magi2PreviewTransformer.forward), and its dense pass computes
     them (each expert dequantized to BF16, the routed rows of 64 experts in one fused launch)."""
 
-    def __init__(self, hidden_size=3072, heads=12, experts=256, top_k=6, expert_size=1280, route_scale=4.9):
+    def __init__(self, hidden_size=3072, heads=12, experts=256, top_k=6, expert_size=1280, route_scale=4.9, *, ema=True):
         super().__init__()
         self.heads, self.experts, self.top_k, self.route_scale = heads, experts, top_k, route_scale
         self.d_head = hidden_size // heads
@@ -380,15 +453,19 @@ class MultiHeadMoE(nn.Module):
         self.banks = nn.ModuleList(RoutedExperts(experts, self.d_head, expert_size, activation="swiglu7", use_triton=True) for _ in range(heads))
         for bank in self.banks:
             bank.streamed_pairs, bank.dense_pass = 1, True
-        self.router = _Router(heads * experts)
+        self.router = _Router(heads * experts, ema)
 
     def forward(self, prepared, split_linear, n, device):
-        """The routed experts of split_linear(x) (x prepared by mmgp: each head's 256 columns projected on their own, never the whole
-        split output), as (n, heads * d_head) bf16."""
-        out = torch.empty(n, self.heads, self.d_head, dtype=torch.bfloat16, device=device)
+        """With split_linear, MMGP projects one head at a time. Otherwise update the
+        disposable split output in place, preserving its layout and shape."""
+        # A split already projected in token ranges can be consumed one head at a time. Each
+        # bank replaces its own columns after its final read, so no second full output is needed.
+        out = (prepared.view(n, self.heads, self.d_head) if split_linear is None else
+               torch.empty(n, self.heads, self.d_head, dtype=torch.bfloat16, device=device))
         for head, bank in enumerate(self.banks):
             rows = slice(head * self.experts, (head + 1) * self.experts)
-            x_head = offload.linear_rows(split_linear, prepared, head * self.d_head, (head + 1) * self.d_head)
+            x_head = (out[:, head].contiguous() if split_linear is None else
+                      offload.linear_rows(split_linear, prepared, head * self.d_head, (head + 1) * self.d_head))
             scores = (x_head.float() @ self.gate[rows].t()).sigmoid_()
             choice = (scores + self.router.expert_bias[rows]).topk(self.top_k, dim=-1).indices
             probs = scores.gather(-1, choice)
@@ -396,7 +473,7 @@ class MultiHeadMoE(nn.Module):
             probs = probs / probs.sum(-1, keepdim=True).clamp_min(1e-12) * self.route_scale
             out[:, head] = bank(x_head, choice, probs)
             del x_head, choice, probs
-        return out.view(n, -1)
+        return prepared if split_linear is None else out.view(n, -1)
 
 
 class MultiHeadMoELayer(nn.Module):
@@ -491,18 +568,20 @@ class PreAdapter(nn.Module):
         self.video_embedder = nn.Linear(video_channels, width, dtype=torch.float32)
         self.text_embedder = nn.Linear(text_channels, width, dtype=torch.float32)
         self.audio_embedder = nn.Linear(audio_channels, width, dtype=torch.float32)
-        self.rope = _Rope(head_dim // 8)
+        if head_dim is not None:
+            self.rope = _Rope(head_dim // 8)
 
     def forward(self, seq, tokens):
         """Embedded tokens [N, width] bf16: fp32 embeddings whose first 64 channels hold the time embedding, rounded once."""
         x = torch.empty(sum(seq.sizes), self.video_embedder.out_features, dtype=torch.bfloat16, device=seq.cos.device)
         embedders = {VIDEO: self.video_embedder, AUDIO: self.audio_embedder, TEXT: self.text_embedder}
-        for modality, first, last in seq.spans():
-            source, offset = tokens[modality], first
+        for index, (modality, first, last) in enumerate(seq.spans()):
+            # Full R2V appends clean spans after text, reusing the video and audio embedders.
+            source, offset = tokens[index] if isinstance(tokens, tuple) else tokens[modality], first
             for start in range(0, source.shape[0], ROWS):
                 rows = embedders[modality](source[start:start + ROWS].to(device=x.device, dtype=torch.float32))
                 rows[:, :seq.time_emb.shape[1]] = seq.time_emb[offset + start:offset + start + rows.shape[0]]
-                x[offset + start:offset + start + rows.shape[0]] = rows.to(torch.bfloat16)
+                x[offset + start:offset + start + rows.shape[0]].copy_(rows)
                 del rows
         return x
 
@@ -538,14 +617,26 @@ PREVIEW_CONFIG = {"num_layers": 40, "hidden_size": 3072, "heads": 24, "head_dim"
                   "expert_size": 1280, "video_channels": 48, "audio_channels": 64, "text_channels": 5120}
 
 
-class Magi2PreviewTransformer(nn.Module):
-    def __init__(self, cfg=PREVIEW_CONFIG):
+class Magi2Transformer(nn.Module):
+    expert_ring_bytes = EXPERT_RING_BYTES
+
+    def _ring_limit(self, tokens):
+        return self.expert_ring_bytes
+
+    def _block_plan(self, device, tokens):
+        moe = next((layer.mlp.moe_mlp for layer in self.block.layers if hasattr(layer.mlp, "moe_mlp")), None)
+        ring, key = self.expert_ring_bytes, None
+        if moe is not None:
+            ring, key = runtime.expert_ring(self, moe.banks[0], tokens, ring, signature=(moe.top_k,))
+        self._expert_plan = attention_kit.ExpertPlan(0, 0, None, ring, key)
+        return 0, None
+
+    def __init__(self, cfg, pre_adapter, post_adapter, block):
         super().__init__()
         self.config = cfg
-        width = cfg["hidden_size"] * MHC_STREAMS
-        self.pre_adapter = PreAdapter(width, cfg["head_dim"], cfg["video_channels"], cfg["audio_channels"], cfg["text_channels"])
-        self.post_adapter = PostAdapter(width, cfg["video_channels"], cfg["audio_channels"])
-        self.block = _Block(cfg)
+        self.pre_adapter = pre_adapter
+        self.post_adapter = post_adapter
+        self.block = block
         self._interrupt_check = None
 
     def modality_linears(self):
@@ -571,22 +662,36 @@ class Magi2PreviewTransformer(nn.Module):
 
     def forward(self, sequences, token_lists):
         """Joint pass: every sequence (CFG branch) goes through each layer before the next one. Returns [(video [Nv, 48], audio [Na, 64])]."""
+        # Size the pass before the embedders use temporary FP32 buffers.
+        total_rows = sum(sum(seq.sizes) for seq in sequences)
+        tile_rows, attention_room = self._block_plan(sequences[0].cos.device, total_rows)
         xs = [self.pre_adapter(seq, tokens) for seq, tokens in zip(sequences, token_lists)]
         token_lists.clear()
         # Smart Inputs Chunker Auto: the extreme mode where the chunked attention would not fit (single-stream layers, inputs by ranges of rows)
         attn = next((layer.attention for layer in self.block.layers if isinstance(layer.attention.linear_q, nn.Linear)), None)
         rows, device = xs[0].shape[0], xs[0].device
-        extreme = (attention_kit.plan_extreme(attn, device, torch.bfloat16, rows, attn.linear_q.in_features, attn.heads, attn.heads, attn.head_dim,
-                                              (attn.linear_q, attn.linear_k, attn.linear_v), attn.linear_proj) if attn is not None else contextlib.nullcontext())
+        extreme = (attention_kit.plan_extreme(attn, device, torch.bfloat16, rows, attn.linear_q.in_features, attn.heads, attn.kv_heads, attn.head_dim,
+                                              (attn.linear_q, attn.linear_k, attn.linear_v), attn.linear_proj,
+                                              live_input=True) if attn is not None and not tile_rows else contextlib.nullcontext())
         # the expert banks in their order of use: each MoE layer's heads, for every branch
-        banks = [bank for layer in self.block.layers if isinstance(layer.mlp, MultiHeadMoELayer) for _ in sequences for bank in layer.mlp.moe_mlp.banks]
-        with extreme, runtime.stream_experts(self, banks, rows, ring_bytes=EXPERT_RING_BYTES):
+        batch_rows = min(tile_rows, rows) if tile_rows else rows
+        banks = [bank for layer in self.block.layers if hasattr(layer.mlp, "moe_mlp")
+                 for x in xs for _ in range(0, len(x), tile_rows or len(x)) for bank in layer.mlp.moe_mlp.banks]
+        plan = self._expert_plan
+        with extreme, runtime.stream_experts(self, banks, batch_rows, ring_bytes=plan.ring_bytes, ring_key=plan.ring_key):
             for layer in self.block.layers:
                 for i, seq in enumerate(sequences):
-                    xs[i] = layer(xs[i], seq)
+                    xs[i] = layer(xs[i], seq, tile_rows, attention_room, plan.batch_rows) if attention_room is not None else layer(xs[i], seq)
                 if self._interrupt_check is not None and self._interrupt_check():
                     raise MagiAbortRequested()
         return [self.post_adapter(x, seq) for x, seq in zip(xs, sequences)]
+
+
+class Magi2PreviewTransformer(Magi2Transformer):
+    def __init__(self, cfg=PREVIEW_CONFIG):
+        width = cfg["hidden_size"] * MHC_STREAMS
+        super().__init__(cfg, PreAdapter(width, cfg["head_dim"], cfg["video_channels"], cfg["audio_channels"], cfg["text_channels"]),
+                         PostAdapter(width, cfg["video_channels"], cfg["audio_channels"]), _Block(cfg))
 
 
 def lock_stored_dtypes(model):
@@ -606,9 +711,13 @@ def checkpoint_splits(model):
     for name, module in model.named_modules():
         if isinstance(module, Attention) and hasattr(module, "linear_q"):
             copies = 1 if isinstance(module.linear_q, nn.Linear) else len(module.linear_q.experts)
-            width = module.heads * module.head_dim
-            splits[name + ".linear_qkv"] = [(f"{name}.{part}" + ("" if copies == 1 else f".experts.{m}"), (3 * m + j) * width, (3 * m + j + 1) * width)
-                                            for m in range(copies) for j, part in enumerate(("linear_q", "linear_k", "linear_v"))]
+            q, kv = module.heads * module.head_dim, module.kv_heads * module.head_dim
+            start, targets = 0, []
+            for m in range(copies):
+                for part, width in (("linear_q", q), ("linear_k", kv), ("linear_v", kv)):
+                    targets.append((f"{name}.{part}" + ("" if copies == 1 else f".experts.{m}"), start, start + width))
+                    start += width
+            splits[name + ".linear_qkv"] = targets
         elif isinstance(module, ModalityLinear) and not any(name.endswith(part) for part in (".linear_q", ".linear_k", ".linear_v")):
             out = module.out_features
             splits[name] = [(f"{name}.experts.{m}", m * out, (m + 1) * out) for m in range(len(module.experts))]
@@ -663,9 +772,9 @@ def _mhc_norm_project_kernel(x_ptr, wp_ptr, out_ptr, rows, width, eps, stride_x,
 
 
 def mhc_norm_project(x, weight, phi, eps, out):
-    """out (float32 [rows, k], contiguous) = rms_norm(x, weight, eps, float32) @ phi without the float32 normed rows (5.6 GB at 59K tokens
-    of MAGI-2 Preview): one pass over the 16-bit rows x [rows, width] with weight (stored minus 1) folded into phi [width, k]."""
-    folded = (weight.float() + 1).unsqueeze(1) * phi
+    """Project RMS-normalized rows directly into contiguous FP32 output. Preview stores the norm weight minus one.
+    Full uses a weightless norm and supplies the contiguous [width, k] projection directly."""
+    folded = phi if weight is None else (weight.float() + 1).unsqueeze(1) * phi
     _mhc_norm_project_kernel[(triton.cdiv(x.shape[0], 64),)](x, folded, out, x.shape[0], x.shape[1], eps, x.stride(0), phi.shape[1], triton.next_power_of_2(phi.shape[1]), 64, 64, num_warps=4)
     return out
 

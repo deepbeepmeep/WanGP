@@ -76,7 +76,8 @@ def render(doc: dict[str, Any], resolve, out: str | Path, *, video_args: list[st
     layout["copy"] = layout["copy"] and not doc["edit"].get("frame")  # a cropped export is encoded
     if layout["copy"] and span is None:  # pictures are copied only from takes encoded alike: an x264 take and an NVENC one share a codec name, not their parameter sets
         from shared.utils.audio_video import video_stream_facts
-        layout["copy"] = len({video_stream_facts(clip["path"])["encoding"] for clip in clips}) == 1
+        streams = (video_stream_facts(clip["path"]) for clip in clips)
+        layout["copy"] = len({(stream["encoding"], stream["time_base"]) for stream in streams}) == 1
     if layout["copy"] and span is None:
         with tempfile.TemporaryDirectory() as folder:
             listing = Path(folder) / "clips.txt"

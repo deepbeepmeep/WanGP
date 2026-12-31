@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any, Callable
 
 from postprocessing.spatial_upsamplers import SimpleScaleSuffixMixin, UPSAMPLER_PROFILE_VIDEO, UPSAMPLER_TYPE_POSTPROCESSING, format_multiplier_value
@@ -208,5 +209,8 @@ class SeedVR2Bridge(SimpleScaleSuffixMixin):
         return output, cache
 
     def release_vram(self) -> None:
-        from .runtime import release_models
-        release_models()
+        # Applying settings can request cleanup before SeedVR2 has ever run.
+        # Importing its models here can race a generation's first Diffusers import.
+        release = getattr(sys.modules.get(f"{__package__}.runtime"), "release_models", None)
+        if release is not None:
+            release()

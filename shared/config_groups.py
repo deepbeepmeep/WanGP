@@ -1,7 +1,8 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-SYSTEM_CONFIG_KEYS = ("system_configs", "system_configs2", "system_configs3")
+SYSTEM_CONFIG_KEYS = ("system_configs", "system_configs2", "system_configs3", "system_configs4")
 USER_CONFIG_KEY = "configs"
 CONFIG_KEYS = SYSTEM_CONFIG_KEYS + (USER_CONFIG_KEY,)
+_POSITIONAL_KEYS = ("system_configs", "system_configs2", "system_configs3", USER_CONFIG_KEY)
 CONFIG_ID_KEY = "_id"
 CONFIG_NAME_KEY = "_name"
 CONFIG_DEFAULT_LABEL_KEY = "_default_label"
@@ -18,10 +19,14 @@ def get_config_items(configs, *, include_derived=False):
     return [(config_id, config_def) for config_id, config_def in configs.items() if config_id not in CONFIG_METADATA_KEYS]
 
 
+def _group_keys(config_groups):
+    return _POSITIONAL_KEYS if len(config_groups) == len(_POSITIONAL_KEYS) else CONFIG_KEYS
+
+
 def get_config_ids(config_groups):
     """IDs belong to the dropdowns. Older definitions without IDs keep a stable fallback for their slot."""
     ids = []
-    for key, configs in zip(CONFIG_KEYS, config_groups):
+    for key, configs in zip(_group_keys(config_groups), config_groups):
         group_id = configs.get(CONFIG_ID_KEY, "finetune" if key == USER_CONFIG_KEY else key)
         if not isinstance(group_id, str) or not group_id or group_id.strip() != group_id or "," in group_id or "=" in group_id:
             raise ValueError(f"Invalid config group id {group_id!r} in {key}")
@@ -39,7 +44,12 @@ def _split_config_selection(config_groups, selection):
     """Resolve choices in dropdown order, including old settings, media and direct API calls."""
     fields = str(selection or "").split(",")
     if is_legacy_selection(selection):
-        return (fields + [""] * len(CONFIG_KEYS))[:len(CONFIG_KEYS)]
+        # Older positional saves put the user's finetune fourth. New system
+        # dropdowns only ever appear in named selections.
+        if len(config_groups) == len(CONFIG_KEYS):
+            saved = dict(zip(_POSITIONAL_KEYS, fields))
+            return [saved.get(key, "") for key in CONFIG_KEYS]
+        return (fields + [""] * len(config_groups))[:len(config_groups)]
     choices = {}
     for field in fields:
         key, sep, value = field.partition("=")
@@ -78,7 +88,7 @@ def format_config_selection(config_groups, selection):
     if not any(config_groups) and "=" in str(selection or ""):
         return selection  # The model may no longer be installed. Keep its saved IDs visible.
     summaries = []
-    for config_key, configs, config_id in zip(CONFIG_KEYS, config_groups, split_config_selection(config_groups, selection)):
+    for config_key, configs, config_id in zip(_group_keys(config_groups), config_groups, split_config_selection(config_groups, selection)):
         if not config_id:
             continue
         config_def = None if config_id in CONFIG_METADATA_KEYS else configs.get(config_id)

@@ -89,7 +89,8 @@ class MmapTracker:
             if isinstance(self._maps, dict):
                 self._maps.pop(map_id, None)
 
-        wr = weakref.ref(mmap_obj, finalizer)
+        # A slice keeps the underlying buffer alive, not necessarily its parent memoryview.
+        wr = weakref.ref(mmap_obj.obj if isinstance(mmap_obj, memoryview) else mmap_obj, finalizer)
         self._maps[map_id] = {
             'mmap' : wr,
             'address': address,
@@ -389,11 +390,19 @@ class SafeTensorFile:
         
         current_pos = skip_bytes
         with open(self._file_path, 'rb') as f:
+            private = None
+            if not writable_tensors:
+                from . import read_ahead
+                if read_ahead._native_cache:
+                    from . import checkpoint_cache
+                    private = checkpoint_cache.views(f, maps_info)
             i = 0
             for map_start, map_size in maps_info:
-                mm = mmap.mmap(f.fileno(), map_size, offset=map_start, access=  mmap.ACCESS_COPY  if writable_tensors else mmap.ACCESS_READ) 
+                mm = private[i] if private is not None else mmap.mmap(
+                    f.fileno(), map_size, offset=map_start, access=mmap.ACCESS_COPY if writable_tensors else mmap.ACCESS_READ)
                 maps.append((mm, map_start, map_size))
-                self.mtracker.register(mm, i, map_start, map_size, read_only=not writable_tensors, path=self._file_path)
+                self.mtracker.register(mm, i, map_start, map_size, read_only=not writable_tensors,
+                                       path=self._file_path if private is None else None)
                 i = i+ 1
 
             iter_tensor_no = iter(tensor_map_indexes)
@@ -483,6 +492,14 @@ class SafeTensorFile:
         end = self._skip_bytes + data_offsets[1]
         length = end - start
 
+        if not self.writable_tensors and length:
+            from . import read_ahead
+            if read_ahead._native_cache:
+                from . import checkpoint_cache
+                with open(self._file_path, "rb") as f:
+                    views = checkpoint_cache.views(f, [(start, length)])
+                if views is not None:
+                    return self._create_tensor_from_buffer(shape, dtype, views[0])
         self._open_streaming_handle()
         if self._streaming_position != start:
             self._streaming_handle.seek(start, 0)

@@ -33,12 +33,13 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from fractions import Fraction
-from itertools import islice
+from itertools import chain, islice
 from urllib.parse import parse_qsl
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from shared import media_process
 from shared.tinyvae.media import VideoPreview
 from shared.utils import camera_controls
 
@@ -315,15 +316,72 @@ def microphone_address(value):
     return address if address.startswith(MICROPHONE_PREFIX) else None
 
 
-class LiveMicrophone:
-    """A microphone (or an audio file played on a clock: microphone://file:<path>) read live: read(samples) waits for the next samples, as
-    (channels, samples) float32 at rate; what was read is kept as the recording's soundtrack (soundtrack(): a WAV of exactly those samples)."""
+class CameraAudio:
+    """One continuous microphone clock. Video conditioning may advance past stale
+    windows, while the recorder and live audio each read all the captured PCM."""
 
-    def __init__(self, address, rate=48000, channels=2):
+    def __init__(self, rate, fps, limit, *, obs_delay=None):
+        self.rate, self.fps, self.limit = rate, fps, limit
+        self.obs_delay = obs_delay
+        self.frame_samples = rate // fps
+        self.skipped_frames = 0
+        self.history = None
+        # Bounded by the requested duration, 192 kB/s for 48 kHz stereo.
+        self._pcm = bytearray()
+        self._lock = threading.Lock()
+
+    @property
+    def samples(self):
+        return len(self._pcm) // 4
+
+    def append(self, wave):
+        wave = wave[:, :self.limit - self.samples]
+        pcm = (np.clip(wave.T, -1, 1) * 32767).round().astype("<i2").tobytes()
+        with self._lock:
+            self._pcm.extend(pcm)
+        return wave
+
+    def read_pcm(self, start, count):
+        with self._lock:
+            return bytes(self._pcm[start * 4:(start + count) * 4])
+
+    def advance(self, pending, available, count):
+        """Only skip whole video intervals. Start the *next* pose job close
+        to the microphone edge, overlapping its capture with current generation."""
+        self.history = None
+        if available < self.frame_samples * 2:
+            return available
+        consumed = self.samples - available
+        if not consumed:  # Keep the portrait and the start of speech at zero, even on a large initial read.
+            return available
+        frames = min(available - 1, self.limit - consumed - count) // self.frame_samples
+        if frames <= 0:
+            return available
+        skip = frames * self.frame_samples
+        self.skipped_frames += frames
+        pending[:] = [np.ascontiguousarray(np.concatenate(pending, axis=1)[:, skip:])]
+        # Speech features must see the actual half-second before the new window.
+        end = consumed + skip
+        size = min(end, self.rate // 2)
+        pcm = np.frombuffer(self.read_pcm(end - size, size), dtype="<i2").reshape(-1, 2)
+        self.history = np.zeros((2, self.rate // 2), dtype=np.float32)
+        self.history[:, -size:] = pcm.T / 32767.
+        return available - skip
+
+
+class LiveMicrophone:
+    """A microphone or clocked file. read(samples) returns (channels, samples) float32 at rate.
+    A paired camera keeps the whole capture, other uses keep the samples read by the model."""
+
+    camera_audio = None  # LiveFeed has its own initializer and no camera.
+
+    def __init__(self, address, rate=48000, channels=2, *, camera_audio=None):
         self.address, self.rate, self.channels = address, rate, channels
         self._pending, self._kept, self._condition, self._stop, self._error, self._ended = [], [], threading.Condition(), threading.Event(), None, False
+        self.camera_audio = camera_audio
         self._thread = threading.Thread(target=self._run, name="Live Microphone", daemon=True)
-        self._thread.start()
+        if camera_audio is None:
+            self._thread.start()
 
     def _open(self):
         import av
@@ -341,15 +399,24 @@ class LiveMicrophone:
             with container:
                 resampler = av.AudioResampler(format="fltp", layout="stereo" if self.channels == 2 else "mono", rate=self.rate)
                 start, played = time.perf_counter(), 0
-                for frame in container.decode(audio=0):
+                frames = container.decode(audio=0)
+                # Flush any last fractional resampling block on a finite camera source.
+                for frame in chain(frames, (None,)) if self.camera_audio is not None else frames:
                     for chunk in resampler.resample(frame):
                         samples = chunk.to_ndarray().astype(np.float32)
                         if simulated:  # a file plays at its own pace
                             played += samples.shape[1]
                             time.sleep(max(0.0, start + played / self.rate - time.perf_counter()))
                         with self._condition:
+                            if self.camera_audio is not None:
+                                if self._stop.is_set():
+                                    return
+                                samples = self.camera_audio.append(samples)
+                                self._through = start + self.camera_audio.samples / self.rate if simulated else time.perf_counter()
                             self._pending.append(samples)
                             self._condition.notify_all()
+                            if self.camera_audio is not None and self.camera_audio.samples == self.camera_audio.limit:
+                                return
                     if self._stop.is_set():
                         return
         except Exception as error:
@@ -358,6 +425,28 @@ class LiveMicrophone:
             with self._condition:
                 self._ended = True
                 self._condition.notify_all()
+
+    def window_start(self, samples, stopping):
+        """Start the camera clock after warmup. Only model inputs can skip ahead."""
+        if self._thread.ident is None:
+            self._thread.start()
+        deadline = time.perf_counter() + CAMERA_SILENCE_SECONDS
+        with self._condition:
+            while not self._pending and not self._ended:
+                if stopping():
+                    return None
+                if time.perf_counter() > deadline:
+                    raise RuntimeError("The live microphone did not supply audio")
+                self._condition.wait(0.025)
+            if self._error is not None:
+                raise self._error
+            if not self._pending:
+                return None
+            available = sum(piece.shape[1] for piece in self._pending)
+            # A requested duration at camera FPS may end inside the model's
+            # last window. read() pads conditioning, never the recorded PCM.
+            available = self.camera_audio.advance(self._pending, available, samples)
+            return self._through - available / self.rate
 
     def read(self, samples, timeout=CAMERA_SILENCE_SECONDS):
         """The next samples (channels, samples) float32, waiting for them; None once the source has ended (a file played to its end)."""
@@ -376,28 +465,34 @@ class LiveMicrophone:
             self._pending = [rest] if rest.shape[1] else []
         if taken.shape[1] < samples:
             taken = np.pad(taken, ((0, 0), (0, samples - taken.shape[1])))
-        self._kept.append(taken)
+        if self.camera_audio is None:
+            self._kept.append(taken)
         return taken
 
     def soundtrack(self):
         """A WAV of the samples read so far (the recording's soundtrack: its first sample is the first one the model read) and 0.0 (its
         place on the frames' clock, as ClockedSource.soundtrack gives), None when nothing was read."""
         import wave
-        if not self._kept:
+        if not self._kept and (self.camera_audio is None or not self.camera_audio.samples):
             return None
         handle, path = tempfile.mkstemp(suffix=".wav", prefix="wangp_microphone_")
         os.close(handle)
-        audio = (np.clip(np.concatenate(self._kept, axis=1), -1, 1) * 32767).round().astype(np.int16)
         with wave.open(path, "wb") as output:
             output.setnchannels(self.channels)
             output.setsampwidth(2)
             output.setframerate(self.rate)
-            output.writeframes(audio.T.tobytes())
+            if self.camera_audio is not None:
+                for start in range(0, self.camera_audio.samples, self.rate):
+                    output.writeframesraw(self.camera_audio.read_pcm(start, self.rate))
+            else:
+                audio = (np.clip(np.concatenate(self._kept, axis=1), -1, 1) * 32767).round().astype(np.int16)
+                output.writeframes(audio.T.tobytes())
         return path, 0.0
 
     def close(self):
         self._stop.set()
-        self._thread.join(timeout=3)
+        if self._thread.ident is not None:
+            self._thread.join(timeout=3)
 
 
 # ------------------------------------------------------------------------------------------------------------------ audio feeds
@@ -533,6 +628,8 @@ class LiveFeed(LiveMicrophone):
         self.opening_silence = 0  # producer guarantees this many silent reads before accepting audio
         # A listener can request a timeline for this read only. The model takes it on return from read().
         self.chunk_timing = None
+        # Optional private preparation of the next read while the caller owns the GPU turn.
+        self.preview_chunk = self.prepared_chunk = None
         self.keep_audio = True  # for soundtrack(); a reader without one can run for hours
         with _feeds_lock:
             _feeds[address] = self
@@ -546,13 +643,15 @@ class LiveFeed(LiveMicrophone):
             self._speech_open = False
             self._condition.notify_all()
 
-    def push(self, audio, *, line=None, whole_line=False, new_cue=False):
+    def push(self, audio, *, line=None, whole_line=False, new_cue=False, prepared=None):
         """Use the same opaque line token on successive pushes to allow nonblocking read-ahead.
         Untagged or mixed input keeps the normal single-read behaviour. A new cue needs
         its own model turn on the first read starting inside that part of the line."""
         audio = np.asarray(audio, dtype=np.float32)
         audio = np.repeat(audio[None], self.channels, 0) if audio.ndim == 1 else audio
         with self._condition:
+            if prepared is not None and not self._pending and self.preview_chunk is not None:
+                self.prepared_chunk = prepared
             if new_cue:
                 self._before_cue = sum(piece.shape[1] for piece in self._pending)
             self._whole_line = object() if whole_line and not self._pending else None
@@ -566,6 +665,7 @@ class LiveFeed(LiveMicrophone):
         """Drops the audio not read yet (the speaker interrupted): returns its length in seconds."""
         with self._condition:
             dropped, self._pending = sum(piece.shape[1] for piece in self._pending), []
+            self.prepared_chunk = None
             self._before_cue = None
             self._whole_line = self._pending_line = self._reading_line = None
         return dropped / self.rate
@@ -865,8 +965,9 @@ class ClockedSource:
     live, camera = True, False
     KEEP_SECONDS = 1.0
 
-    def __init__(self, fps, max_frames=None, path=None, device=None, audio=False, unlocked=False):
+    def __init__(self, fps, max_frames=None, path=None, device=None, audio=False, unlocked=False, *, record_microphone=True):
         self.path, self.device = path, device
+        self.record_microphone = record_microphone
         self._inputs = contextlib.ExitStack()
         try:
             self.container, options = self._inputs.enter_context(_open_input(path, device))
@@ -898,7 +999,7 @@ class ClockedSource:
         self.rate = 1.0 / self.min_step
         self.has_audio = audio and len(self.container.streams.audio) > 0
         # a camera's microphone, recorded while it is read: the saved edit's soundtrack (never played live: no echo)
-        microphone = camera_microphone(device) if device is not None else None
+        microphone = camera_microphone(device) if device is not None and self.record_microphone else None
         self.microphone = _Microphone(microphone) if microphone is not None else None
         self.max_time = None if max_frames is None else (max_frames - 1) / fps
         self.frame_count = max_frames
@@ -1109,6 +1210,28 @@ class ClockedSource:
         if crop is not None:
             return np.stack([pixels[crop] for _, pixels in picked]), times
         return np.stack([pixels for _, pixels in picked]), times
+
+    def sample_at(self, when, stopping):
+        """One RGB frame on an external audio clock. The capture thread owns conversion.
+        The first call starts a simulated camera at the same instant as its microphone."""
+        with self._condition:
+            if self._reads < 2:
+                if self.device is None and self._frames:
+                    self._frames = deque((stamp + when - self._start, pixels) for stamp, pixels in self._frames)
+                self._start, self._reads = when, 2
+                self._condition.notify_all()
+            deadline = max(when, time.perf_counter()) + CAMERA_SILENCE_SECONDS
+            while not self._ended and (not self._frames or self._frames[-1][0] < when - self.period / 2):
+                if stopping():
+                    return None
+                if time.perf_counter() >= deadline:
+                    raise RuntimeError("The live camera stopped sending frames")
+                self._condition.wait(0.015)
+            if self._error is not None:
+                raise self._error
+            if not self._frames or self._frames[-1][0] < when - self.period:
+                return None
+            return min(self._frames, key=lambda frame: abs(frame[0] - when))
 
     def newest_image(self):
         """The newest frame read (PIL), None before the first: what the camera's preview shows while this source reads the camera."""
@@ -1344,7 +1467,7 @@ def first_frame(value):
         return None
 
 
-def open_source(value, fps, max_frames=None, pace="off"):
+def open_source(value, fps, max_frames=None, pace="off", *, record_microphone=True):
     """The frame source of a Control Video: a camera address (or its placeholder video), else a video file. pace: "off" reads a file's
     every frame at fps, at the model's pace; "on" reads it on its own clock, resampled evenly when the model is slower than real time, at
     up to fps; "unlock" the same at up to the source's own frame rate. A camera is always read on its clock ("off" as "on").
@@ -1360,7 +1483,7 @@ def open_source(value, fps, max_frames=None, pace="off"):
         _cameras_in_use[target] = None  # before the preview gives it up: no viewer starts it again
         stop_preview(target)
         try:
-            source = _cameras_in_use[target] = ClockedSource(fps, max_frames, device=target, unlocked=unlocked)
+            source = _cameras_in_use[target] = ClockedSource(fps, max_frames, device=target, unlocked=unlocked, record_microphone=record_microphone)
             source.camera = True
             return source
         except BaseException:
@@ -1395,7 +1518,9 @@ class _Recorder:
         self.ffmpeg, self.audio_source, self.size, self.fps = resolve_media_binary("ffmpeg") or "ffmpeg", audio_source, size, fps
         self.video_path = self.path if audio_source is None else self.path[:-4] + "_video.mp4"  # a file, or a function giving (file, start time)
         self.file_timing = timed if isinstance(timed, _FileTiming) else None
-        self.time_base = self.file_timing.time_base if self.file_timing else MILLISECONDS
+        self.camera_audio = timed if isinstance(timed, CameraAudio) else None
+        self.time_base = (Fraction(1, self.camera_audio.rate) if self.camera_audio else
+                          self.file_timing.time_base if self.file_timing else MILLISECONDS)
         source = ["-f", "nut", "-i", "-", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-video_track_timescale", str(self.time_base.denominator)] if timed else ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(Fraction(fps).limit_denominator(1001)), "-i", "-"]
         encoding = get_video_encode_args(None, "mp4", size=size)
         if timed:
@@ -1408,7 +1533,7 @@ class _Recorder:
         # conversion so the recorder leaves CPU time for live motion guides.
         threads = ["-filter_threads", "3", "-threads", "1"] if timed and not self.file_timing else []
         command = [self.ffmpeg, "-y", "-loglevel", "error", *threads, *source, *encoding, "-movflags", "+faststart", self.video_path]
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.process = media_process.popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.frames, self.duration, self.muxer, self.origin = 0, 0.0, None, 0.0
         if timed:
             import av
@@ -1458,9 +1583,11 @@ class _Recorder:
             audio = (audio[0], audio[1] - self.origin)
             # where the soundtrack's first sample falls on the frames' clock: later (a delay) or earlier (its start cut)
             shift = ["-itsoffset", f"{audio[1]:.3f}"] if audio[1] > 0 else ["-ss", f"{-audio[1]:.3f}"] if audio[1] < 0 else []
+            # Speech can extend past the last completed update on stop or overload.
+            trim = [] if self.camera_audio else ["-t", f"{self.duration:.3f}"]
             command = [self.ffmpeg, "-y", "-loglevel", "error", "-i", self.video_path, *shift, "-i", audio[0], "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", "-c:a", "aac",
-                       "-t", f"{self.duration:.3f}", "-movflags", "+faststart", self.path]
-            result = subprocess.run(command, capture_output=True)
+                       *trim, "-movflags", "+faststart", self.path]
+            result = media_process.run(command, capture_output=True)
             os.remove(self.video_path)
             if result.returncode != 0:
                 raise RuntimeError(f"Live stream soundtrack muxing failed: {result.stderr.decode(errors='replace').strip()}")
@@ -1476,6 +1603,7 @@ class StreamStats:
         self.fps, self.publishes, self.chunks, self.frames, self.skipped, self.last_time = fps, deque(), 0, 0, 0, None
         self.source_fps, self.chunk = fps, None
         self._inputs, self.target_fps = deque(), fps
+        self._parts = []
         self.count_skips = True
         self.last_capture, self.reused = None, 0
         self.latencies = deque()  # (when sent, seconds from the camera to the viewer) of the frames sent over the last WINDOW seconds
@@ -1490,13 +1618,23 @@ class StreamStats:
     def start_chunk(self, times, count, source_fps):
         """An upsampler may emit many pieces per edit. Count the edit once,
         with its original timestamps for skips and its output count for FPS."""
+        if self._inputs and self._inputs[0][3] > 1:
+            # A causal decoder can submit each latent separately to cut latency.
+            # Keep displaying the last complete update until this one's last part.
+            self._parts.append((times, count))
+            if len(self._parts) < self._inputs[0][3]:
+                self.chunk = ()
+                return
+            times = [stamp for stamps, _ in self._parts for stamp in stamps]
+            count = sum(size for _, size in self._parts)
+            self._parts.clear()
         self.chunk = times, count
         self.source_fps = source_fps
 
-    def camera_input(self, captures, rate, requested):
+    def camera_input(self, captures, rate, requested, *, parts=1):
         # One entry per outstanding edit. The interpolated frames share
         # capture stamps, so count actual repeats before interpolation.
-        self._inputs.append((captures, rate, requested))
+        self._inputs.append((captures, rate, requested, parts))
 
     def publish(self, times, captures=None):
         count = len(times)
@@ -1507,7 +1645,7 @@ class StreamStats:
             times, count = self.chunk
             self.chunk, captures = (), None
         if self._inputs:
-            captures, self.source_fps, requested = self._inputs.popleft()
+            captures, self.source_fps, requested, _ = self._inputs.popleft()
             self.target_fps = self.fps * self.source_fps / requested
         if captures is not None:
             for captured in captures:
@@ -1801,9 +1939,13 @@ class LiveStream:
         with self._condition:
             return list(self._bursts)
 
-    def preview(self):
-        """The announcement of this stream (callback(latent=stream.preview())), once a frame is published: WanGP lists it in the video gallery."""
-        return StreamPreview(self.first_image, b"", self.url, self.gallery_file)
+    def preview(self, *, poster=None):
+        """Announce the stream to the gallery. An optional poster lets the UI
+        open its viewer before the live microphone starts. It is never streamed or recorded."""
+        if poster is not None and self.first_image is None:
+            os.makedirs(os.path.dirname(self.gallery_file), exist_ok=True)
+            poster.save(self.gallery_file, format="JPEG", quality=self.quality)
+        return StreamPreview(self.first_image if self.first_image is not None else poster, b"", self.url, self.gallery_file)
 
     def frames(self, start=None):
         """(time, JPEG, capture time or None, when ready to send) frames from index start (by default the newest: a viewer joins live; the
@@ -2025,6 +2167,14 @@ def install_gradio_routes():
         def live_stream(stream_id):
             with _streams_lock:
                 return _streams.get(stream_id)
+
+        def obs_source():
+            with _streams_lock:
+                return next((s for s in reversed(_streams.values()) if isinstance(s.timed, CameraAudio)
+                             and s.timed.obs_delay is not None), None)
+
+        from .live_obs import install_obs_routes
+        install_obs_routes(app, API_PREFIX, login_check, signed_in, obs_source, send_frames)
 
         @app.get(f"{API_PREFIX}/wangp_stream/{{stream_id}}", dependencies=[Depends(login_check)])
         def stream_route(stream_id: str):

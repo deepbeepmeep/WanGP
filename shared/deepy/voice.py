@@ -44,7 +44,7 @@ async def save_upload(upload: UploadFile, directory: Path, *, limit: int, extens
                     raise HTTPException(413, "File is too large.")
                 writer.write(chunk)
         if not size:
-            raise HTTPException(400, "The recording is empty.")
+            raise HTTPException(400, "The file is empty." if preserve_filename else "The recording is empty.")
         return path
     except BaseException:
         path.unlink(missing_ok=True)

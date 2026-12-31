@@ -66,7 +66,7 @@ class WearActBlock(CausalBlock):
     _mm_graph_keys = 1 + 2 * 6 + 1
     cuda_graph_cache_inputs = slice(2, None)
 
-    def cuda_graph_replay_key(self, x, modulation, context, bank, video, rope, text_len, window, write, previous=None):
+    def cuda_graph_replay_key(self, x, modulation, context, bank, video, rope, text_len, window, write, previous=None, text_lengths=None):
         # The four noisy layers with paired heads each have unique kernels.
         # Their clean writes can still share the ordinary template.
         if type(self) is not WearActBlock or previous is not None or (not write and self.block_no in _PAIRED_HEADS):
@@ -77,19 +77,19 @@ class WearActBlock(CausalBlock):
     def _cache_only(self, tokens, write):
         return self.last_block and write and tokens < attention_kit.MIN_SPLIT_TOKENS
 
-    def forward(self, x, modulation, context, bank, video, rope, text_len, window, write, previous=None):
+    def forward(self, x, modulation, context, bank, video, rope, text_len, window, write, previous=None, text_lengths=None):
         bank = kv_history.History.unpack(bank, self.cache_planes[0])
         video = kv_history.History.unpack(video, self.cache_planes[1])
         if previous is None:
-            return self._run(x, modulation, context, bank, video, rope, text_len, window, write)
+            return self._run(x, modulation, context, bank, video, rope, text_len, window, write, text_lengths)
         # A clean write only attends to its own tokens. Finish this layer of
         # the previous chunk before the new chunk reads it, on the same weights.
         clean, mod, positions, previous_window = previous
-        clean = self._run(clean, mod, None, bank, video, positions, text_len, previous_window, True)
+        clean = self._run(clean, mod, None, bank, video, positions, text_len, previous_window, True, text_lengths)
         check_abort()
-        return self._run(x, modulation, context, bank, video, rope, text_len, window, False), clean
+        return self._run(x, modulation, context, bank, video, rope, text_len, window, False, text_lengths), clean
 
-    def _run(self, x, modulation, context, bank, video, rope, text_len, window, write):
+    def _run(self, x, modulation, context, bank, video, rope, text_len, window, write, text_lengths):
         attn = self.self_attn
         shift, scale, gate, ff_shift, ff_scale, ff_gate = frame_modulation(self.modulation, modulation)
         tokens = x.shape[1]
@@ -126,7 +126,7 @@ class WearActBlock(CausalBlock):
                 prefix(which, rows.view(1, tokens, self.num_heads, 128), range(self.num_heads))
                 del rows
             if context is not None:
-                self.text_attention(None, context, bank, text_len)
+                self.text_attention(None, context, bank, text_len, text_lengths)
             return x
 
         attention_kit.qkv_attention(
@@ -137,7 +137,7 @@ class WearActBlock(CausalBlock):
 
         cross = self.cross_attn
         q = normalize_rows(cross.q(self.norm3(x).to(x.dtype)), cross.norm_q).view(1, tokens, self.num_heads, 128)
-        q = self.text_attention(q, context, bank, text_len)
+        q = self.text_attention(q, context, bank, text_len, text_lengths)
         x.add_(cross.o(q.flatten(2)))
         del q
         # Noisy and source rows share the FFN weights but have separate residual gates.
@@ -167,13 +167,14 @@ class WearActTransformer(nn.Module):
         aliases = {"model." + name: name for name in modules if name}
         return convert_lora_keys(state_dict, modules, module_aliases=aliases)
 
-    def open_cache(self, height, width, device, dtype, precision="bf16", latents_per_update=2):
+    def open_cache(self, height, width, device, dtype, precision="bf16", latents_per_update=2, text_tokens=None):
         if precision not in ("bf16", "int8", "q4"):
             raise ValueError(f"Unknown WearAct KV cache precision '{precision}'")
         if latents_per_update not in (1, 2):
             raise ValueError("WearAct needs one or two latents per update.")
         h, w = height // 32, width // 32
         patches = h * w
+        self.text_lengths = None if text_tokens is None else torch.tensor([text_tokens], device=device, dtype=torch.int32)
         dynamic = runtime.dynamic_state(self.blocks)
         layout = (patches, dtype, device, precision, dynamic, latents_per_update)
         if self.layout != layout:
@@ -225,6 +226,7 @@ class WearActTransformer(nn.Module):
                 cache.close(self)
         self.inputs.park(self)
         self.clean_inputs.park(self)
+        self.text_lengths = None
         cuda_graphs.park_state(self, "WearAct Positions")
         self.rope = self.windows = self.single = self.times = self.step_embeddings = None
 
@@ -304,10 +306,10 @@ class WearActTransformer(nn.Module):
                 video = self.history.layer(index) if chunk > 0 or (chunk == 0 and not step) else ()
                 if previous is not None:
                     x, clean = block(x, modulation, None, conditioning, video, rope, self.text_len, window, False,
-                                     (clean, clean_mod, clean_rope, previous_window))
+                                     (clean, clean_mod, clean_rope, previous_window), self.text_lengths)
                     self.history.commit(index, *changed, False)
                 else:
-                    x = block(x, modulation, context, conditioning, video, rope, self.text_len, window, not step)
+                    x = block(x, modulation, context, conditioning, video, rope, self.text_len, window, not step, text_lengths=self.text_lengths)
                 if chunk < 0:
                     self.conditioning.commit(index, 0, self.text_len + patches, True)
                 elif not step:

@@ -164,8 +164,11 @@ def extract_alternate_path(url, lora_dir = None):
 
 def get_download_location(file_name = None, force_path= None, lora_dir = None):
     if file_name is not None:
+        alternate = "|" in file_name and force_path is None
         file_name = extract_alternate_path(file_name, lora_dir)
         if os.path.isabs(file_name): return file_name
+        if alternate:  # Keep a split checkpoint together when its folder lives in a secondary root.
+            return os.path.join(get_smart_download_root(os.path.dirname(file_name)), file_name)
     if force_path is not None and isinstance(force_path, list) and len(force_path): force_path = force_path[0]
     if file_name is not None:
         if force_path is None:
@@ -191,13 +194,13 @@ def get_smart_download_root(force_path = None):
     return _checkpoints_paths[0]
 
 def get_smart_download_location(file_name = None, force_path = None):
+    force_path = _normalize_force_path(force_path)
+    if force_path is None:
+        return get_download_location(file_name)
     if file_name is not None:
         file_name = extract_alternate_path(file_name)
         if os.path.isabs(file_name):
             return file_name
-    force_path = _normalize_force_path(force_path)
-    if force_path is None:
-        return get_download_location(file_name)
     if os.path.isabs(force_path):
         return force_path if file_name is None else os.path.join(force_path, file_name)
     root = get_smart_download_root(force_path)

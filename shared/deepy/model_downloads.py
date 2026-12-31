@@ -55,7 +55,7 @@ class ModelAccess:
         base = self.module.get_base_model_type(model_type)
         handler = self.module.model_types_handlers[base]
         files = handler.query_model_files(lambda path: [path.rsplit("/", 1)[-1]] if path is not None else [],
-                                          base, self.deps.get_model_def(model_type))
+                                          base, model_dropdowns.get_model_def_for_status(self.deps, model_type))
         return not download_def_missing_files(files)
 
     def installed(self, model_type, *, refresh=False):

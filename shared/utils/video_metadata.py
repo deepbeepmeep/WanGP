@@ -15,6 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from shared import media_process
 from shared.utils.files_locator import is_safe_filename
 from shared.utils.video_decode import resolve_media_binary
 
@@ -100,7 +101,7 @@ def write_reserved_video_ffmetadata(file_path, reserved_bytes=DEFAULT_RESERVED_V
 
 def _read_container_tags(file_path):
     ffprobe_path = _resolve_media_tool("ffprobe")
-    result = subprocess.run([ffprobe_path, "-v", "error", "-show_entries", "format_tags", "-of", "json", file_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+    result = media_process.run([ffprobe_path, "-v", "error", "-show_entries", "format_tags", "-of", "json", file_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
     if result.returncode != 0:
         return {}
     try:
@@ -273,7 +274,7 @@ def _copy_video_with_comment(file_path, metadata_text, source_images=None):
         for attachment_no, (attachment_path, attachment_filename, mimetype) in enumerate(_materialize_mkv_attachments(source_images, meta_dir)):
             command += ["-attach", attachment_path, f"-metadata:s:t:{attachment_no}", f"mimetype={mimetype}", f"-metadata:s:t:{attachment_no}", f"filename={attachment_filename}"]
         command += [temp_output_path]
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+        result = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
         if result.returncode != 0 or not os.path.isfile(temp_output_path) or not os.path.getsize(temp_output_path):
             return False, (result.stderr or result.stdout or "").strip()
         shutil.copymode(file_path, temp_output_path)
@@ -581,7 +582,7 @@ def _legacy_read_metadata_from_mkv(file_path):
     """
     try:
         # Try to get metadata using ffprobe
-        result = subprocess.run([
+        result = media_process.run([
             'ffprobe', '-v', 'quiet', '-print_format', 'json', 
             '-show_format', file_path
         ], stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -694,7 +695,7 @@ def read_metadata_from_mp4(file_path):
 def read_metadata_from_mkv(file_path):
     try:
         ffprobe_path = _resolve_media_tool("ffprobe")
-        result = subprocess.run([ffprobe_path, "-v", "quiet", "-print_format", "json", "-show_format", file_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
+        result = media_process.run([ffprobe_path, "-v", "quiet", "-print_format", "json", "-show_format", file_path], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="ignore", check=False)
         if result.returncode == 0:
             probe_data = json.loads(result.stdout)
             format_tags = probe_data.get("format", {}).get("tags", {})
@@ -802,7 +803,7 @@ def extract_source_images(video_path, output_dir = None):
             '-show_streams', video_path
         ]
         
-        result = subprocess.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
+        result = media_process.run(probe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
         import json as json_module
         probe_data = json_module.loads(result.stdout)
         
@@ -874,7 +875,7 @@ def extract_source_images(video_path, output_dir = None):
             ]
             
             try:
-                subprocess.run(extract_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
+                media_process.run(extract_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
                 if os.path.exists(output_file):
                     extracted_files.setdefault(img_tag, []).append(output_file)
             except subprocess.CalledProcessError as e:

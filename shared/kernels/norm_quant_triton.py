@@ -150,17 +150,24 @@ def row_fills(x, weight, eps, scale, shift, segments, layer=False):
     if (not supported(x, weight) or modulated and (scale.dim() != 2 or shift.dim() != 2 or scale.stride(1) != 1 or shift.stride(1) != 1
                                                    or scale.dtype != shift.dtype)):
         return None, None
+    # A RowSource may only use its ordinary fill. Build the map once, on the first
+    # prepared read (the first span precedes the CUDA graph loop over later spans).
     rowmod = None
-    if modulated:
-        rowmod = torch.empty(x.shape[0], dtype=torch.int32, device=x.device)  # each row's modulation row
-        for start, stop, row0, offset, span in segment_runs(segments):
-            rowmod[start:stop] = torch.arange(offset, offset + stop - start, dtype=torch.int32, device=x.device).floor_divide_(span).add_(row0)
+
+    def modulation_rows():
+        nonlocal rowmod
+        if modulated and rowmod is None:
+            rowmod = torch.empty(x.shape[0], dtype=torch.int32, device=x.device)
+            for start, stop, row0, offset, span in segment_runs(segments):
+                rowmod[start:stop] = torch.arange(offset, offset + stop - start, dtype=torch.int32, device=x.device).floor_divide_(span).add_(row0)
+        return rowmod
 
     def fill_prepared(start, stop, form, want_rows):
-        return rms_modulate_quantize(x[start:stop], weight, eps, scale, shift, None if rowmod is None else rowmod[start:stop], form, want_rows, layer=layer)
+        indices = modulation_rows()
+        return rms_modulate_quantize(x[start:stop], weight, eps, scale, shift, None if indices is None else indices[start:stop], form, want_rows, layer=layer)
 
     def fill_prepared_at(counter, first, rows, form, want_rows):
-        return rms_modulate_quantize(x, weight, eps, scale, shift, rowmod, form, want_rows, (counter, first, rows), layer)
+        return rms_modulate_quantize(x, weight, eps, scale, shift, modulation_rows(), form, want_rows, (counter, first, rows), layer)
     return fill_prepared, fill_prepared_at
 
 

@@ -14,6 +14,8 @@ import wave
 
 import numpy as np
 
+from shared import media_process
+
 TAIL_SECONDS = 0.5  # kept after a line's last speech: its lips close
 LISTEN_SECONDS = 2.0  # frames recorded after a line's clip (its tail, the avatar listening)
 
@@ -193,7 +195,7 @@ def clip_video(folder, start, end, target, last_frame=None):
         command = [resolve_media_binary("ffmpeg"), "-y", "-loglevel", "error", "-f", "mjpeg", "-framerate", f"{meta['fps']:g}", "-i", "-", "-i", sound,
                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                    "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", partial]
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = media_process.popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         with open(folder / "frames.bin", "rb") as source:
             for _, offset, size in frames:
                 source.seek(offset)

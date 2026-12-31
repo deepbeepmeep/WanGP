@@ -7,6 +7,7 @@ import stat
 from collections import defaultdict
 from shared.utils.plugins import WAN2GPPlugin
 from shared.utils import files_locator as fl
+from shared.utils.hf import remaining_checkpoint_urls
 from shared import config_groups, model_dropdowns
 from shared.gradio.app_icons import icon as app_icon
 from mmgp import quant_router
@@ -103,6 +104,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
 
             with gr.Column(visible=False):
                 self.action_input = gr.Textbox(elem_id="model_action_input")
+                delete_input = gr.Textbox(elem_id="model_delete_input")
 
         tree_state = gr.State()
         tree_inputs = [self.installed_only, tree_state]
@@ -147,6 +149,13 @@ class modelsManagerPlugin(WAN2GPPlugin):
             outputs=self.on_tab_outputs,
             show_progress="hidden",
         )
+        # A previous View or Expand can still be completing when Delete is confirmed.
+        delete_input.change(
+            fn=self._handle_action,
+            inputs=[delete_input, *tree_inputs],
+            outputs=self.on_tab_outputs,
+            show_progress="hidden",
+        ).then(fn=None, js="() => window.wangpModelDeleteFinished()", api_name=False)
 
         return self.tree_html
 
@@ -174,6 +183,40 @@ class modelsManagerPlugin(WAN2GPPlugin):
             return false;
         };
 
+        let deletePosition = null;
+
+        function confirmDelete(nodeId, deleteShared) {
+            const root = modelRoot();
+            const row = root.querySelector(`.ckpt-row[data-node-id="${CSS.escape(nodeId)}"]`);
+            if (!row?.getClientRects().length) return false;
+            const rows = [...row.closest('.ckpt-tree').querySelectorAll('.ckpt-row[data-node-id]')]
+                .filter(item => item.getClientRects().length);
+            const index = rows.indexOf(row);
+            // A whole branch can disappear under Show only Installed Models.
+            const ids = [...rows.slice(index), ...rows.slice(0, index).reverse()].map(item => item.dataset.nodeId);
+            const systemExpanded = [...root.querySelectorAll('details.ckpt-node[open][data-node-id^="system::"]')]
+                .map(item => item.dataset.nodeId);
+            const sent = window.updatemodelInput("model_delete_input", JSON.stringify({
+                action: "delete", node_id: nodeId, delete_shared: deleteShared,
+                system_expanded: systemExpanded, ts: Date.now()
+            }));
+            if (sent) deletePosition = {ids, top: row.getBoundingClientRect().top};
+            return sent;
+        }
+
+        window.wangpModelDeleteFinished = () => {
+            if (!deletePosition) return;
+            const {ids, top} = deletePosition;
+            deletePosition = null;
+            requestAnimationFrame(() => {
+                document.getElementById('ckpt-delete-modal').style.display = 'none';
+                const rows = new Map([...modelRoot().querySelectorAll('.ckpt-row[data-node-id]')]
+                    .map(row => [row.dataset.nodeId, row]));
+                const id = ids.find(id => rows.get(id)?.getClientRects().length);
+                if (id) window.scrollBy({top: rows.get(id).getBoundingClientRect().top - top, behavior: 'instant'});
+            });
+        };
+
         function ensuremodelModal() {
             let backdrop = document.getElementById('ckpt-delete-modal');
             if (backdrop) return backdrop;
@@ -183,7 +226,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             backdrop.innerHTML = `
                 <div class="ckpt-modal">
                     <div class="ckpt-modal-title">Confirm Delete</div>
-                    <div class="ckpt-modal-body" id="ckpt-delete-modal-body"></div>
+                    <div class="ckpt-modal-body" role="status" id="ckpt-delete-modal-body"></div>
                     <div class="ckpt-modal-actions">
                         <button class="ckpt-modal-btn" id="ckpt-delete-cancel">Cancel</button>
                         <button class="ckpt-modal-btn danger" id="ckpt-delete-exclusive">Delete Exclusive</button>
@@ -192,50 +235,34 @@ class modelsManagerPlugin(WAN2GPPlugin):
                 </div>
             `;
             document.body.appendChild(backdrop);
-            const cancelBtn = backdrop.querySelector('#ckpt-delete-cancel');
-            const exclusiveBtn = backdrop.querySelector('#ckpt-delete-exclusive');
-            const allBtn = backdrop.querySelector('#ckpt-delete-all');
-            cancelBtn.addEventListener('click', () => {
-                backdrop.style.display = 'none';
-                backdrop.dataset.payloadExclusive = '';
-                backdrop.dataset.payloadAll = '';
-            });
-            exclusiveBtn.addEventListener('click', () => {
-                const payload = backdrop.dataset.payloadExclusive || '';
-                if (payload) {
-                    window.updatemodelInput("model_action_input", payload);
-                }
-                backdrop.style.display = 'none';
-                backdrop.dataset.payloadExclusive = '';
-                backdrop.dataset.payloadAll = '';
-            });
-            allBtn.addEventListener('click', () => {
-                const payload = backdrop.dataset.payloadAll || '';
-                if (payload) {
-                    window.updatemodelInput("model_action_input", payload);
-                }
-                backdrop.style.display = 'none';
-                backdrop.dataset.payloadExclusive = '';
-                backdrop.dataset.payloadAll = '';
-            });
+            backdrop.querySelector('#ckpt-delete-cancel').onclick = () => { backdrop.style.display = 'none'; };
             backdrop.addEventListener('click', (evt) => {
-                if (evt.target === backdrop) {
-                    backdrop.style.display = 'none';
-                    backdrop.dataset.payloadExclusive = '';
-                    backdrop.dataset.payloadAll = '';
-                }
+                if (evt.target === backdrop && !deletePosition) backdrop.style.display = 'none';
             });
             return backdrop;
         }
 
-        function showmodelModal(message, payloadExclusive, payloadAll, exclusiveSize, totalSize) {
+        function showmodelModal(message, nodeId, exclusiveSize, totalSize) {
             const backdrop = ensuremodelModal();
+            const title = backdrop.querySelector('.ckpt-modal-title');
             const body = backdrop.querySelector('#ckpt-delete-modal-body');
+            const actions = backdrop.querySelector('.ckpt-modal-actions');
             const exclusiveBtn = backdrop.querySelector('#ckpt-delete-exclusive');
             const allBtn = backdrop.querySelector('#ckpt-delete-all');
+            title.textContent = 'Confirm Delete';
             body.textContent = message;
-            backdrop.dataset.payloadExclusive = payloadExclusive || '';
-            backdrop.dataset.payloadAll = payloadAll || '';
+            actions.style.display = '';
+            const confirm = deleteShared => {
+                if (!confirmDelete(nodeId, deleteShared)) {
+                    backdrop.style.display = 'none';
+                    return;
+                }
+                actions.style.display = 'none';
+                title.textContent = 'Updating Inventory';
+                body.textContent = 'Updating model and system disk usage…';
+            };
+            exclusiveBtn.onclick = () => confirm(false);
+            allBtn.onclick = () => confirm(true);
             exclusiveBtn.textContent = exclusiveSize ? `Delete Exclusive (${exclusiveSize})` : 'Delete Exclusive';
             allBtn.textContent = totalSize ? `Delete All (${totalSize})` : 'Delete All';
             backdrop.style.display = 'flex';
@@ -249,24 +276,11 @@ class modelsManagerPlugin(WAN2GPPlugin):
             const totalSize = button.dataset.totalSize || exclusiveSize;
             if (!nodeId) return;
             if (action === "delete") {
-                const payloadExclusive = JSON.stringify({
-                    action: action,
-                    node_id: nodeId,
-                    delete_shared: false,
-                    ts: Date.now()
-                });
-                const payloadAll = JSON.stringify({
-                    action: action,
-                    node_id: nodeId,
-                    delete_shared: true,
-                    ts: Date.now()
-                });
                 showmodelModal(
                     button.dataset.systemReuse
                         ? `Delete Exclusive removes files unique to "${nodeLabel}", including files used by System tools. Those tools may need to download them again. Delete All also removes shared files.`
                         : `Delete Exclusive keeps files used outside "${nodeLabel}". Delete All removes those files too.`,
-                    payloadExclusive,
-                    payloadAll,
+                    nodeId,
                     exclusiveSize,
                     totalSize
                 );
@@ -403,17 +417,21 @@ class modelsManagerPlugin(WAN2GPPlugin):
         filter_button_hidden = gr.update(visible=False)
         return "", view_hidden, refresh_hidden, filter_input_hidden, filter_button_hidden, tree_loading, "", "", gr.update(visible=False), gr.skip(), gr.update(visible=False)
 
-    def _build_tree(self, installed_only=True):
+    def _build_tree(self, installed_only=True, state=None, system_expanded=()):
         self._build_cache()
-        tree_html = self._build_tree_html(installed_only)
-        view_html = self._build_empty_view_html()
-        view_visible = gr.update(value=view_html, visible=True)
-        refresh_visible = gr.update(visible=True)
-        filter_input_visible = gr.update(visible=True)
-        filter_button_visible = gr.update(visible=True)
+        if state is None:
+            state = {"query": "", "expanded": set()}
+            controls = gr.update(visible=True)
+        else:
+            # Keep the active tab and filter controls mounted during deletion.
+            state["expanded"].intersection_update(self._node_map)
+            controls = gr.skip()
+        tree_html = self._current_tree_html(installed_only, state)
+        view = gr.update(value=self._build_view_html(state.get("model_view")), visible=True)
         stats = self._tree_styles() + self._build_stats_html()
-        return (tree_html, view_visible, refresh_visible, filter_input_visible, filter_button_visible, stats,
-                self._build_system_tree_html(installed_only), view_html, gr.update(visible=True), {"query": "", "expanded": set()}, gr.update(visible=True))
+        return (tree_html, view, controls, controls, controls, stats,
+                self._build_system_tree_html(installed_only, system_expanded), self._build_view_html(state.get("system_view")),
+                controls, state, controls)
 
     def _current_tree_html(self, installed_only, state):
         if state["query"]:
@@ -421,6 +439,8 @@ class modelsManagerPlugin(WAN2GPPlugin):
         return self._build_tree_html(installed_only, state["expanded"])
 
     def _filter_installed(self, installed_only, state):
+        state.pop("model_view", None)
+        state.pop("system_view", None)
         empty = self._build_empty_view_html()
         return self._current_tree_html(installed_only, state), empty, self._build_system_tree_html(installed_only), empty
 
@@ -434,6 +454,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             return gr.skip()
         state["expanded"].clear()
         state["query"] = text
+        state.pop("model_view", None)
         tree_html = self._current_tree_html(installed_only, state)
         view_html = self._build_empty_view_html()
         view_visible = gr.update(value=view_html, visible=True)
@@ -444,47 +465,43 @@ class modelsManagerPlugin(WAN2GPPlugin):
 
     def _handle_action(self, payload: str, installed_only=True, state=None):
         if not payload:
-            yield gr.skip()
-            return
+            return gr.skip()
         try:
             data = json.loads(payload)
         except json.JSONDecodeError:
-            yield gr.skip()
-            return
+            return gr.skip()
 
         action = data.get("action")
         node_id = data.get("node_id")
         if node_id not in self._node_map:
-            yield gr.skip()
-            return
+            return gr.skip()
 
         if action == "view":
-            view_html = self._build_view_html(node_id)
-            yield {self.system_view if node_id.startswith("system::") else self.view_html: view_html}
-        elif action == "toggle_node":
+            system = node_id.startswith("system::")
+            state["system_view" if system else "model_view"] = node_id
+            return {self.system_view if system else self.view_html: self._build_view_html(node_id)}
+        if action == "toggle_node":
             if data.get("open"):
                 state["expanded"].add(node_id)
             else:
                 state["expanded"].discard(node_id)
             tree_html = self._current_tree_html(installed_only, state)
             if data.get("view"):
-                view_html = self._build_view_html(node_id)
-                yield {self.tree_html: tree_html, self.view_html: view_html}
-            else:
-                yield {self.tree_html: tree_html}
-        elif action == "delete":
-            yield self._show_loading()
+                state["model_view"] = node_id
+                return {self.tree_html: tree_html, self.view_html: self._build_view_html(node_id)}
+            return {self.tree_html: tree_html}
+        if action == "delete":
             delete_shared = bool(data.get("delete_shared"))
             removed, missing, errors = self._delete_files_for_node(
                 node_id, delete_shared=delete_shared
             )
+            updated = self._build_tree(installed_only, state, set(data.get("system_expanded", ())))
             if errors:
                 gr.Warning(f"Delete completed with errors: {len(errors)}")
             else:
                 gr.Info(f"Deleted {len(removed)} files (missing: {len(missing)})")
-            yield self._build_tree(installed_only)
-        else:
-            yield gr.skip()
+            return updated
+        return gr.skip()
 
     def _delete_files_for_node(self, node_id, delete_shared=False):
         node = self._node_map.get(node_id)
@@ -648,7 +665,7 @@ class modelsManagerPlugin(WAN2GPPlugin):
             self._errors.append(f"Missing file check failed for {model_type}: {exc}")
             return set()
 
-        model_def = self.get_model_def(model_type)
+        model_def = model_dropdowns.get_model_def_for_status(deps, model_type)
         if isinstance(model_def, dict):
             try:
                 for resolved_path in self._collect_handler_file_paths(model_type, model_def):
@@ -1190,6 +1207,11 @@ class modelsManagerPlugin(WAN2GPPlugin):
             )
         if model_filename:
             self._add_file(files, model_filename)
+            # Keep declared companion shards with the transformer, including when a download stopped partway.
+            if model_def.get("sharded_checkpoint") or model_def.get("preload_URLs"):
+                for url in remaining_checkpoint_urls(model_filename):
+                    if model_def.get("sharded_checkpoint") or url in model_def["preload_URLs"]:
+                        self._add_file(files, url)
             primary_path = self._resolve_path(model_filename)
             if primary_path and primary_path in files:
                 primary_paths.append(primary_path)
@@ -1640,8 +1662,8 @@ class modelsManagerPlugin(WAN2GPPlugin):
             base = os.path.basename(path).lower()
             if token in base:
                 return True
-            label = quant_router.detect_quantization_label_from_filename(path)
-            if label and self._label_to_token(label) == token:
+            # Use the same evidence as _collect_variant_candidates for generic model-N-of-N names.
+            if self._detect_quant_info(path)[0] == token:
                 return True
         return False
 
@@ -1947,9 +1969,9 @@ class modelsManagerPlugin(WAN2GPPlugin):
         self._register_node(node_id, labels[-1], "family" if len(labels) == 1 else "base", owners, files, path_label=" / ".join(labels))
         return {"id": node_id, "label": labels[-1], "children": sorted(children, key=lambda child: child["label"].casefold())}
 
-    def _build_system_tree_html(self, installed_only=True):
+    def _build_system_tree_html(self, installed_only=True, expanded=()):
         families = self._installed_branches(self._system_families) if installed_only else self._system_families
-        rows = "".join(self._render_node(family, native_expand=True) for family in families)
+        rows = "".join(self._render_node(family, expanded=expanded, native_expand=True) for family in families)
         if not rows:
             rows = "<div class='ckpt-muted'>No system checkpoints installed.</div>"
         return f"<div class='ckpt-panel ckpt-panel-inner ckpt-tree'>{rows}</div>"

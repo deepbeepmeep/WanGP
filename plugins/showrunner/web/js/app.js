@@ -144,6 +144,17 @@ export const actions = {
   assembleBlocked: doc => doc.shots.some(shot => shot.included && shot.takes.length) ? '' : 'Nothing to assemble yet: shoot at least one shot, the edit is made of their takes.',
   planBlocked: doc => ['text', 'script', 'song'].some(key => String(doc.brief[key] || '').trim()) ? '' : 'Write your idea in the brief first, or drop a song or a script: the showrunner plans from it.',
   async upload(files, role = 'bin', target = null) {
+    if (role === 'bin' || role === 'document') {
+      const docs = [...files].filter(file => window.deepyDocumentTypes?.some(ext => file.name.toLowerCase().endsWith(ext)));
+      if (docs.length) {
+        state.side = 'director';
+        actions.dock(true);
+        await director.attach(docs);
+        files = [...files].filter(file => !docs.includes(file));
+        if (!files.length) return [];
+      }
+      if (role === 'document') { toast('Choose text, PDF or Office documents.', 'error'); return []; }
+    }
     const list = [...files].filter(file => kindOfFile(file.name));
     if (!list.length) { toast('Drop images, videos or audio files.', 'error'); return []; }
     const results = [];

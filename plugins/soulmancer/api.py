@@ -205,8 +205,7 @@ def create_app(service) -> FastAPI:
         return avatar_choices(draft)
 
     def avatars():
-        """Every avatar, with the shape of its video (width / height: the portrait fitted to the Video Quality, as its runs are made), which
-        the page's card takes."""
+        """The page can switch between Solo and a group without fetching the cast again."""
         from .engine import face_model
         config = store.config()
         server_config = service.render_config
@@ -214,9 +213,12 @@ def create_app(service) -> FastAPI:
         listed = store.avatars()
         for avatar in listed:
             try:
-                if avatar.get("framing") == "body":
-                    avatar["close_aspect"] = round(service.face.frame_aspect(str(store._portrait_path(avatar)), resolution, model_type), 4)
-                avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type, full_body=avatar.get("framing") == "body"), 4)
+                body = avatar.get("framing") == "body"
+                close = str(store._portrait_path(avatar)) if body else avatar["portrait"]
+                if body:
+                    avatar["close_aspect"] = round(service.face.frame_aspect(close, resolution, model_type), 4)
+                avatar["aspect"] = round(service.face.frame_aspect(avatar["portrait"], resolution, model_type, full_body=body), 4)
+                avatar["solo_aspect"] = round(service.face.frame_aspect(close, resolution, model_type, solo=True), 4)
             except (OSError, Image.DecompressionBombError):
                 # Keep the card editable. The placeholder is only for the page, never a face for generation.
                 avatar.update(aspect=0.75, portrait_url="portraits/unavailable.svg")
@@ -579,7 +581,7 @@ def create_app(service) -> FastAPI:
         return chat_history(store, conversation_id, writer, after)
 
     @app.get("/api/conversations/{conversation_id}")
-    def conversation(conversation_id: str):
+    def conversation(conversation_id: str, opening: bool = False):
         """A conversation to look at without a session: its messages and the clips of its lines (replays, export)."""
         if not store.conversation_dir(conversation_id).is_dir():
             raise HTTPException(404)
@@ -588,6 +590,15 @@ def create_app(service) -> FastAPI:
             data["draft_video"] = bool(store.conversation_info(conversation_id).get("draft_video"))
             data["actors"] = {key: {"id": key, "name": actor["name"], "portrait_url": actor["portrait_url"]}
                               for key, actor in store.play_cast(conversation_id).items() if actor.get("portrait_url")}
+        if opening:
+            info = store.conversation_info(conversation_id)
+            if "actors" in data:
+                data["production"] = {"id": conversation_id, "title": store.conversation_title(info, data["transcript"]),
+                                      "cast": info.get("cast", []), "free_stage": bool(info.get("free_stage") or info.get("performance"))}
+            elif cast := info.get("cast"):
+                mode = "group" if len(cast) > 1 else "solo"
+                data["selection"] = {"mode": mode, mode: cast if mode == "group" else cast[0]}
+                data["conversations"] = store.conversations(cast)
         return data
 
     @app.post("/api/conversations/{conversation_id}/export")
@@ -844,11 +855,14 @@ def create_app(service) -> FastAPI:
         path = Path(tempfile.gettempdir()) / f"wangp_soulmancer_voice_{uuid.uuid4().hex}{suffix}"
         with path.open("wb") as handle:
             shutil.copyfileobj(file.file, handle)
+        live = service.saying.get(message)
         try:
             result = await run_in_threadpool(session.hear, path, received if started is None else _started(started), client_started=started, preferences=delivery, held=held,
-                                             live=service.saying.get(message), samples=samples, thinking_grace_ms=thinking_grace_ms,
+                                             live=live, samples=samples, thinking_grace_ms=thinking_grace_ms,
                                              pause_revision=pause_revision, playback=cursor)
         finally:
+            if live is not None:
+                live.resume()  # discard any unconfirmed reading (silence, Pause, failed upload)
             with suppress(OSError):
                 path.unlink()
         return result if isinstance(result, dict) else {"text": result}
@@ -873,7 +887,11 @@ def create_app(service) -> FastAPI:
                 if part.get("bytes"):
                     live.add(part["bytes"])
                 else:
-                    live.pause(int(json.loads(part["text"])["pause"]))
+                    event = json.loads(part["text"])
+                    if event.get("resumed"):
+                        live.resume()
+                    else:
+                        live.pause(int(event["pause"]), event.get("preview"), event.get("remainingMs", 0))
         finally:
             del service.saying[message]
             live.close()
@@ -882,11 +900,18 @@ def create_app(service) -> FastAPI:
 
     @app.post("/api/session/media")
     async def media(file: UploadFile = File(...), text: str = Form(default=""), started: float | None = Form(default=None), delivery: str = Form("", max_length=100)):
+        from shared.deepy import documents
         session = chatting()
         received = _started(started) if started is not None else time.perf_counter()
         suffix = Path(file.filename or "").suffix.lower()
+        if suffix in documents.EXTENSIONS:
+            entry = await documents.receive(file, documents.save_plugin_upload, session.session_dir / "documents")
+            if session is not chatting():
+                raise ValueError("The conversation changed while the document was uploading. Attach it again.")
+            await run_in_threadpool(session.user_input, text, [entry], "media", received, client_started=started, preferences=delivery)
+            return {"document": entry["name"]}
         if suffix not in MEDIA_TYPES:
-            raise ValueError("Upload an image, a video or an audio file.")
+            raise ValueError("Upload an image, video, audio, text, PDF or Office document.")
         folder = session.session_dir / "uploads"
         folder.mkdir(parents=True, exist_ok=True)
         name = re.sub(r"[^\w.-]+", "_", Path(file.filename).stem)[:60] or "upload"

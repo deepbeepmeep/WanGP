@@ -16,14 +16,15 @@ class CausalBlock(WanAttentionBlock):
         # Both causal editors pass every layer-specific cache as a block input.
         return ()
 
-    def text_attention(self, query, context, bank, tokens):
+    def text_attention(self, query, context, bank, tokens, text_lengths=None):
         """One projected conditioning sequence for the entire edit, including write-only blocks."""
         kv = None
         if context is not None:
             cross = self.cross_attn
             k, v = attention_kit.project_many([context], (cross.k, cross.v))
             kv = [cross.norm_k(k).view(1, tokens, self.num_heads, 128), v.view(1, tokens, self.num_heads, 128)]
-        return attention_kit.fixed_attention(query, bank[0][None, :tokens], bank[1][None, :tokens], kv)
+        return attention_kit.fixed_attention(query, bank[0][None, :tokens], bank[1][None, :tokens], kv,
+                                             valid_lengths=text_lengths, padding_mode="repeated" if text_lengths is not None else None)
 
 
 def normalize_rows(rows, norm):

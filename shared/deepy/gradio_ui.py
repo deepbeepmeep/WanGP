@@ -378,6 +378,8 @@ def build_deepy_chat_ui(*, deepy_visible: bool) -> DeepyChatUI:
                                     session_workspace_picker = gr.HTML('<div id="deepy-session-workspaces"></div>', visible=normalize_deepy_session_mode(session_ui_state["multi_session"]) == DEEPY_MULTI_SESSION_SELECTABLE)
                                     with gr.Row(elem_classes=["chat__session-selector"]):
                                         session_dropdown = gr.Dropdown(choices=session_choices, value=session_value, label="Saved Sessions", interactive=multi_session_enabled, elem_id="deepy_session_dropdown")
+                                        if deepy_type == 'prime':
+                                            gr.HTML('<button type="button" class="deepy-browse-sessions" data-deepy-browse>Browse Sessions</button>')
                                     with gr.Row(equal_height=True, elem_classes=["chat__session-action-buttons"]):
                                         session_resume_btn = gr.Button("↩️", scale=1, size="sm", min_width=1, interactive=multi_session_enabled, elem_id=assistant_chat.SESSION_RESUME_BUTTON_ID, elem_classes=["chat__template-tool-icon-btn"])
                                         session_rename_btn = gr.Button("✏️", scale=1, size="sm", min_width=1, interactive=multi_session_enabled, elem_id=assistant_chat.SESSION_RENAME_BUTTON_ID, elem_classes=["chat__template-tool-icon-btn"])

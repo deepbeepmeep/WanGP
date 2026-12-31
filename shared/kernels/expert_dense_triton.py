@@ -38,8 +38,11 @@ def supported(device):
     return device.type == "cuda" and torch.version.hip is None and torch.cuda.get_device_capability(device) >= (8, 0)
 
 
-def _block_config(device):
+def _block_config(device, hidden):
     shared = torch.cuda.get_device_properties(device).shared_memory_per_block_optin  # upstream's config needs 120 KB (MAGI-2's dims), 84 KB the small one
+    if hidden >= 512:
+        # A program accumulates all output columns. At 512 the 64 x 32 tile with two stages needs 164 KiB.
+        return (32, 64, 16, 1, 4)
     return (128, 64, 32, 2, 8) if shared >= 122880 else (64, 64, 32, 2, 4)  # (BLOCK_T, BLOCK_DH, BLOCK_DE, stages, warps): sm_86 / 89 / 120 have ~99 KB
 
 
@@ -100,14 +103,26 @@ def _experts_kernel(x_ptr, wg_ptr, wu_ptr, wd_ptr, y_ptr, rows_ptr, slots_ptr, p
     tl.store(y_ptr + slots[:, None] * D_HEAD + out_offs[None, :], y * probs[:, None], mask=t_mask[:, None])
 
 
-class DequantizedPass:
+def captured_order(order, device):
+    """Record the fixed expert order without pinning or retaining a temporary host array."""
+    # MMGP supplies runs of consecutive expert IDs. Usually a whole bank is one run.
+    # Recreate each run on replay so a graph never reads a released NumPy buffer.
+    ids = np.asarray(order, dtype=np.int64)
+    if not len(ids):
+        return torch.empty(0, dtype=torch.int64, device=device)
+    runs = np.split(ids, np.flatnonzero(np.diff(ids) != 1) + 1)
+    parts = [torch.arange(int(run[0]), int(run[-1]) + 1, dtype=torch.int64, device=device) for run in runs]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
+class RoutedPass:
     """A pass of many rows over one bank (mmgp.expert_compute.RoutedExperts with dense_pass): run(pointers, start, stop) computes the
     experts [start, stop) of order (an int array of experts) from the addresses of the pointer table (int64 [experts, tensors]: GPU
     copies or streamed batches), finish() gives the float32 [tokens, hidden] sum once every routed expert has run (the pairs of the
     experts that never run, and ids of -1, count for nothing). ids: the routing on the device (int [tokens, topk]). Everything stays on
     the device: no host round trip, so that the GPU never waits for the host between the bank calls of a layer."""
 
-    def __init__(self, bank, x, ids, probabilities, order):
+    def __init__(self, bank, x, ids, probabilities, order, *, defer_weighting=False):
         if bank.activation not in ACTIVATIONS or not bank.gated:
             raise NotImplementedError(f"The dense expert pass computes {', '.join(ACTIVATIONS)}, not {bank.activation}")
         if x.dtype != torch.bfloat16:
@@ -115,16 +130,60 @@ class DequantizedPass:
         self.bank, self.x, device = bank, x.contiguous(), x.device
         self.tokens, self.topk = ids.shape
         self.count = len(order)
-        self.order = torch.from_numpy(np.asarray(order, dtype=np.int64)).pin_memory().to(device, non_blocking=True)  # a small transient buffer
+        if torch.cuda.is_current_stream_capturing():
+            self.order = captured_order(order, device)
+        else:
+            self.order = torch.from_numpy(np.asarray(order, dtype=np.int64)).pin_memory().to(device, non_blocking=True)  # a small transient buffer
         flat = ids.reshape(-1).long()
         # offsets[e]: the pairs of ids below e (-1 included), sorted first: expert e's rows are [offsets[e], offsets[e + 1]) of the sorted pairs
         self.offsets = torch.zeros(bank.num_experts + 1, dtype=torch.int64, device=device).scatter_add_(0, flat + 1, torch.ones_like(flat)).cumsum_(0).to(torch.int32)
         order_of_pairs = flat.argsort(stable=True)
         self.rows, self.slots = (order_of_pairs // self.topk).to(torch.int32), order_of_pairs.to(torch.int32)
-        self.probs = probabilities.reshape(-1).float()[order_of_pairs].contiguous()
+        # A pass whose down projection already rounds to BF16 can weight the
+        # slots in its final FP32 reduction. Keep probabilities in token order.
+        probs = probabilities.reshape(-1).float()
+        self.probs = (probs if defer_weighting else probs[order_of_pairs]).contiguous()
         del order_of_pairs, flat
-        self.y = torch.zeros(self.tokens * self.topk, bank.hidden, dtype=torch.float32, device=device)
-        self.config = _block_config(device)
+        dtype = torch.bfloat16 if defer_weighting else torch.float32
+        self.y = torch.zeros(self.tokens * self.topk, bank.hidden, dtype=dtype, device=device)
+
+    def _reduce(self):
+        return self.y.view(self.tokens, self.topk, self.bank.hidden).sum(1)
+
+    def finish(self):
+        output = self._reduce()
+        self.y = self.rows = self.slots = self.probs = self.x = self.offsets = self.order = None
+        return output
+
+
+def pass_factory(bank):
+    return getattr(bank, "_native_dense_pass", None) or getattr(bank.format, "dense_pass", None)
+
+
+def pair_workspace(bank, topk):
+    """Fixed unpack scratch and result bytes per token in a dense pass.
+
+    RoutedPass retains every selected slot for a deterministic reduction. A
+    format that reduces into a token accumulator can skip this allowance.
+    """
+    from mmgp.expert_plan import workspace
+    sizes = workspace(bank, topk)
+    return sizes.unpack, sizes.slots
+
+
+class DequantizedPass(RoutedPass):
+    def __new__(cls, bank, x, ids, probabilities, order):
+        # A bank or its storage format may supply the same streamed run/finish contract.
+        factory = pass_factory(bank)
+        if factory is not None:
+            job = factory(bank, x, ids, probabilities, order)
+            if job is not None:
+                return job
+        return super().__new__(cls)
+
+    def __init__(self, bank, x, ids, probabilities, order):
+        super().__init__(bank, x, ids, probabilities, order)
+        self.config = _block_config(x.device, bank.hidden)
 
     def run(self, pointers, start=0, stop=None):
         stop = self.count if stop is None else stop
@@ -140,11 +199,6 @@ class DequantizedPass:
                                   self.x.stride(0), D_HEAD=bank.hidden, D_EXPERT=bank.intermediate, LOG2=_LOG2_CHUNK, BLOCK_T=block_t,
                                   BLOCK_DH=block_dh, BLOCK_DE=block_de, ACT=ACTIVATIONS[bank.activation], num_stages=stages, num_warps=warps)
             del gate, up, down, cu_tiles
-
-    def finish(self):
-        output = self.y.view(self.tokens, self.topk, self.bank.hidden).sum(1)
-        self.y = self.rows = self.slots = self.probs = self.x = self.offsets = self.order = None
-        return output
 
 
 from shared.kernels.triton_compilation_log import install_triton_compilation_logger  # noqa: E402
