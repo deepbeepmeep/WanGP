@@ -99,7 +99,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
-## 31st of December 2026: WanGP v24.20 - Eve of New Era
+## 31st of December 2026: WanGP v24.20 - Eve of a New Era
 
 ### New Models
 

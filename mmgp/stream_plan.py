@@ -465,6 +465,13 @@ class StreamPlan(_Timing):
     def _queue_bytes(self):
         return max(0, self.limit - len(self.owner.extra_read_staging)) * expert_stream.REGION_BYTES
 
+    def placement_ready(self):
+        # Even with all ordinary blocks placed, retaining experts would force a
+        # host-streamed pass back onto its initial mix of disk and cache reads.
+        # A fast dense prefix can look drive-bound when the expert blocks
+        # are not. Wait for the two samples that displace it in the median.
+        return not self.pool and self.gpu > 0 and (self.hit or self.observed >= 2)
+
     def _choose(self, fraction):
         stream = self.stream
         if stream.stop:
@@ -510,6 +517,11 @@ class StreamPlan(_Timing):
         self.key = _key(self.identity, self.plan.structure, _shapes((args, kwargs)))
         hint = _read(self.path).get(self.key)
         if not hint or hint.get("kind") == "blocks" or not 0.8 <= hint["drive"] / self.calibrated <= 1.25:
+            # A fully preloaded tower may make no ordinary copies to time.
+            # Keep only the bus estimate from this model's completed pass.
+            # Any new copy replaces it. Block time still needs fresh samples.
+            if self.preference == "auto":
+                self.pcie = getattr(self.plan, "expert_pcie", 0)
             return
         self.hit, self.gpu, self.pcie = True, hint["seconds"], hint["pcie"]
         self.stage = hint.get("stage", 0)
@@ -529,8 +541,9 @@ class StreamPlan(_Timing):
         self.start = None
         self.representative = name in self.blocks
         self.markers = []
-        if self.representative and not self.observed and not any(s[0] for s in self.samples):
-            self.sampling = True
+        if self.representative and not self.sampling and self.observed < 2:
+            needed = 2 if self.preference == "auto" and not self.hit else 1
+            self.sampling = self.observed + sum(s[0] for s in self.samples) < needed
 
     def bank_start(self, bank):
         # Bound the cost of a cold block whose trailing batches stall on I/O.
@@ -572,5 +585,7 @@ class StreamPlan(_Timing):
                 self.owner.cache_plan[bank] = 0
         self._poll()
         if self.observed and self.pcie > 0:
+            if self.preference == "auto":
+                self.plan.expert_pcie = self.pcie
             _save(self.path, self.key, dict(seconds=self.gpu, pcie=self.pcie, stage=self.stage, drive=self.rate,
                   direct=self.stream.stream_direct, fraction=self.fraction, pool=self.pool, slots=len(self.owner.extra_read_staging)))

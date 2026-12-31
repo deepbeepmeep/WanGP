@@ -79,6 +79,21 @@ def file_reads():
     return read_ahead.direct_mode() == "always"
 
 
+def _cold_batch(stream, runs):
+    cold = cold_ranges([(src, size) for src, size, _ in runs])
+    if cold or not getattr(stream, "cache_lead", 0):
+        return cold
+    # Neighboring experts and smaller fields can leave both ends hot while
+    # the weights in between still fault. Probe inside large runs on the
+    # cache worker and on demand if the staging worker got there first.
+    for src, size, _ in runs:
+        if size >= read_ahead.COLD_SEGMENT:
+            cold = read_ahead.disk_runs(src, size)
+            if cold:
+                break
+    return cold
+
+
 def _copy_batch(staged, batch, pool=None, file=None, uncached=False):
     """The batch's experts into a locked buffer on the helpers, a call per job: each holds the GIL once, and the thread that launches the kernels loses it less often (memmoves per run: 2100 tokens/s at 8K, these: 2770). What a drive must read is read first,
     in large requests (the threads would fault it in 64 KiB reads). file (see file_reads): its runs read from their file instead; uncached: a bank
@@ -90,7 +105,7 @@ def _copy_batch(staged, batch, pool=None, file=None, uncached=False):
         checkpoint_rows.stage(staged, batch, keep, pool or _helper_pool())
         return
     if file is None and not getattr(batch, "warmed", False):
-        cold = cold_ranges([(source, nbytes) for source, nbytes, _ in batch.runs])
+        cold = _cold_batch(batch.stream, batch.runs)
         if cold:
             # A place in the cache plan does not mean the pages are already in RAM.
             # Fill cold batches through the parallel buffered reader, then use the
@@ -203,6 +218,7 @@ class ExpertStream:
     """One pass over banks (in their order of use). take() gives the batches of the bank now running, wait() queues the wait for a batch's transfer on the current stream, release() gives its region back once the kernels reading it are queued."""
     sample_index = -1
     sample_bytes = 0
+    cache_lead = 0  # blocks the buffered reader may warm with its single scratch buffer
 
     def __init__(self, device, banks, tokens, staging, regions=RING_REGIONS, kept=None, share=0.0, sent=None, lane=0, file_banks=None, timing=None):
         self.device, self.region_bytes, self.regions = device, REGION_BYTES, regions
@@ -265,8 +281,8 @@ class ExpertStream:
             self.ring = torch.empty(min(self.regions, self.planned_count) * self.region_bytes, dtype=torch.uint8, device=self.device)
             self._own_ring()
         readers = min(len(self.file_buffers), len(self.files), READ_AHEAD_SLOTS)
-        # A RAM batch is never allowed to occupy a disk destination. The ordinary
-        # worker can still help if there are too few slots for a complete group.
+        # A stalled mixed pass can lend surplus destinations to the earlier queue.
+        # Without independent readers the ordinary worker can help with both.
         self.lookahead = readers >= 2 and (read_ahead._stream_reads or read_ahead._native_cache) and read_ahead.direct_mode() == "auto"
         self.independent = self.lookahead and len(self.file_buffers) > readers
         self.grow_slots = None
@@ -295,6 +311,7 @@ class ExpertStream:
 
     def warm_cache(self, window, scratch):
         """Read the cold part of the planned Windows cache, independently of the two H2D staging slots."""
+        self.cache_lead = 1
         worker = threading.Thread(target=self._warm_cache, args=(window, scratch), name="mmgp_expert_cache", daemon=True)
         worker.start()
         self.threads.append(worker)
@@ -330,7 +347,7 @@ class ExpertStream:
                 if batch.pinned is not None or batch.disk:
                     continue
                 with self.cond:
-                    while not self.stop and batch.index >= self.released_count + window:
+                    while not self.stop and batch.index >= self.released_count + window * self.cache_lead:
                         self.cond.wait()
                     if self.stop or not read_ahead.cached_reads():
                         return
@@ -340,7 +357,7 @@ class ExpertStream:
                     self.warming = batch
                 reads = [(base + offset, file, size) for src, size, offset in runs
                          if (file := read_ahead.file_source(src, size)) is not None]
-                if reads and cold_ranges([(src, size) for src, size, _ in runs]):
+                if reads and _cold_batch(self, runs):
                     for src, size, _ in runs:
                         read_ahead.forget_cold(src, size)
                     batch.warmed = read_ahead.read_cached(reads)
@@ -405,6 +422,12 @@ class ExpertStream:
         if not ahead and not self.independent and other and (not queue or other[0].index < queue[0].index):
             # Help finish an earlier file group before occupying slots with future RAM batches.
             queue = other
+        elif (not ahead and not buffers and self.cache_lead > 1 and self.independent and queue and queue[0].pinned is None
+              and (not other or queue[0].index < other[0].index) and len(self.file_buffers) > READ_AHEAD_SLOTS):
+            # One consumer of free_buffers. Reserve the slot here, before a possible
+            # wait for the cache worker. _transfer returns it to its original queue
+            # by slot number. Never borrow the two readers' last destinations.
+            buffers.append(self._stage_slot(self.file_buffers))
         return queue if queue and (buffers or queue[0].pinned is not None) else None
 
     def _stage_slot(self, buffers):
@@ -601,9 +624,23 @@ class ExpertStream:
 
     def wait(self, batch):
         """What is queued next on the current stream runs after the batch's transfer."""
+        stalled = None
+        if 0 < self.cache_lead < 3 and not self.stream_direct and not batch.issued.is_set():
+            # A full ring or a copy already being issued is not a missing source.
+            with self.cond:
+                if (self.next_transfer == batch.index < self.released_count + self.regions
+                        and self.staged and batch.index not in self.staged and batch.pinned is None
+                        and batch.bank not in self.file_banks and not self.stop):
+                    stalled = time.monotonic()
         batch.issued.wait()
         if self.error is not None:
             raise self.error
+        # A CPU enqueue can run just ahead of a healthy producer. Act only
+        # after a sustained wait, and only expand an existing cache worker.
+        if stalled is not None and time.monotonic() - stalled >= READ_STALL:
+            with self.cond:
+                self.cache_lead += 1
+                self.cond.notify_all()
         torch.cuda.current_stream().wait_event(self.copied[batch.index % self.regions])
         if batch.index == self.sample_index:
             self.timing[2].record()

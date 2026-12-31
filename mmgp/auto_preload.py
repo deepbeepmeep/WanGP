@@ -566,7 +566,7 @@ class AutoPreload:
                 or plan.short or plan.cut or len(self.planned(model_id)) != len(plan.sizes)):
             return 0
         policy = self.policy(model_id)
-        if policy is not None and policy.preference == "auto" and not policy.gpu:
+        if policy is not None and policy.preference == "auto" and not policy.placement_ready():
             # The next completed sample can still select host streaming.
             # Keep the ring transient until we know which placement to grow.
             return 0
