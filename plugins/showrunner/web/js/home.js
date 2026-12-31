@@ -64,7 +64,8 @@ export function renderHome(container, state, { open }) {
     }
   };
   container.querySelector('#import-zip').onclick = async event => {
-    const [file] = await pickFiles('.zip', false), button = event.currentTarget;
+    const button = event.currentTarget;
+    const [file] = await pickFiles('.zip', false);
     if (!file) return;
     button.disabled = true;
     toast(`Importing ${file.name}…`, 'info', 4000);
