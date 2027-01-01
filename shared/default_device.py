@@ -44,6 +44,10 @@ def set_default_cuda_device_from_arg(arg_name: str, default_device: str = "cuda:
             visible_device = _cuda_visible_device(str(arg).split("=", 1)[1])
             break
     else:
+        # Kernel libraries open every GPU they see, and Windows then counts the RAM locked for CUDA once per open GPU: it ran out with two.
+        # WanGP runs on the first one, so it sees no other, except when they were chosen outside WanGP.
+        if "HIP_VISIBLE_DEVICES" not in os.environ:
+            os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
         return False
 
     if not visible_device:
