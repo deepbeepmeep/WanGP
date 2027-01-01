@@ -18,7 +18,6 @@ def _builtin_entries():
     from models.hyvideo.data_kits.assets import query_download_def as face
     from models.wan.fantasytalking.assets import query_download_def as wav2vec
     from models.wan.multitalk.assets import query_download_def as chinese_wav2vec
-    from models.magi2.full import assets as magi2
 
     for entry in enhancer_inventory():
         yield {"family": "Deepy / Prompt Enhancer", **entry}
@@ -26,8 +25,6 @@ def _builtin_entries():
         yield {"family": "Audio Preprocessors", "name": "Whisper", "variant": name, "download_defs": [definition]}
     yield {"family": "Audio Preprocessors", "name": "NVIDIA Unified ASR", "download_defs": [NEMOTRON_ASR_DOWNLOAD_DEF]}
     for entry in dwpose.query_checkpoint_inventory():
-        yield {"family": "Video Preprocessors", **entry}
-    for entry in magi2.query_checkpoint_inventory():
         yield {"family": "Video Preprocessors", **entry}
     for kind, label in [("scribble", "Scribble"), ("flow", "RAFT Optical Flow")]:
         yield {"family": "Video Preprocessors", "name": label, "download_defs": [query_preprocessor_download_def(kind)]}

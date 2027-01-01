@@ -19,6 +19,8 @@ REFINED_ARCH = "magi2_1080p"  # the preview stage then the 1080p refiner: its ow
 MAGI2_REPO = "DeepBeepMeep/Magi_2"
 MAGI_HUMAN_REPO = "DeepBeepMeep/MagiHuman"
 TEXT_ENCODER_FOLDER = "Qwen3.5-27B"
+VISION_FOLDER = f"{TEXT_ENCODER_FOLDER}/vision"
+VISION_FILE = "qwen3_5_27b_vision_int8_convrot.safetensors"
 TEXT_ENCODER_URL = build_hf_url(MAGI2_REPO, TEXT_ENCODER_FOLDER, "qwen3_5_27b_text_int8_convrot.safetensors")
 PROMPTS = Path(__file__).parent / "prompts"
 
@@ -47,6 +49,12 @@ class family_handler:
     @staticmethod
     def query_supported_types():
         return [PREVIEW_ARCH, REFINED_ARCH, REFINER_ARCH, FULL_ARCH]
+
+    @staticmethod
+    def query_retired_files(model_type):
+        if model_type == FULL_ARCH or model_type in FULL_QTIP_TYPES.values():
+            return [f"{TEXT_ENCODER_FOLDER}/model.safetensors-00011-of-00011.safetensors"]
+        return []
 
     @staticmethod
     def query_retired_model_types():
@@ -250,6 +258,7 @@ class family_handler:
             {"repoId": "DeepBeepMeep/Wan2.2", "sourceFolderList": [""], "fileList": [["Wan2.2_VAE.safetensors"]]},
         ]
         if base_model_type == FULL_ARCH:
+            files.append({"repoId": MAGI2_REPO, "sourceFolderList": [VISION_FOLDER], "fileList": [[VISION_FILE]]})
             # Inventory sees every release. Runtime sees just the resolved URL.
             sharded = model_def.get("sharded_checkpoint")
             folders = [url.partition("|")[2] for url in model_def["URLs"]] if sharded else [FULL_FOLDER]
@@ -289,6 +298,7 @@ class family_handler:
             pipe["audio_vae"] = model.audio_vae if base_model_type == FULL_ARCH else model.audio_vae.vae_model
         if base_model_type == FULL_ARCH:
             pipe["audio_encoder"] = model.audio_encoder
+            pipe["vision_encoder"] = model.vision_encoder
         if model.refiner is not None and model.refiner is not model.transformer:
             pipe["transformer2"] = model.refiner
         return model, pipe

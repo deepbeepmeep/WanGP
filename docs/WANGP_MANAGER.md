@@ -63,6 +63,8 @@ Under **Preferences → Appearance**, choose **System** (the default), **Light**
 
 With **Update & Start**, a source-only update to a recognized installation can proceed immediately. Manager asks for confirmation before replacing kernels, creating an environment or adopting an existing checkout.
 
+If Manager detects a damaged download while preparing an installation or update, it retries the same build **once**. Manager downloads a fresh copy and continues automatically if it passes verification. If the retry fails, Manager reports the error and leaves your current installation unchanged.
+
 Manager keeps the selected source revision separate from your Git branches. After updating, launch through Manager or WanGP's installation scripts to use the selected environment. Activating an original Conda environment by its old name still selects that original environment.
 
 ### How kernel updates use disk space

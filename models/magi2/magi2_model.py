@@ -97,7 +97,7 @@ class Magi2Model:
             encoder_config = Qwen3_5TextConfig(**json.load(f))
         encoder_class = TextEncoder
         if self.full:
-            from .full.vision import JointTextEncoder
+            from .full.vision import JointTextEncoder, load_vision
             encoder_class = JointTextEncoder
         with init_empty_weights():
             self.text_encoder = encoder_class(encoder_config)
@@ -124,7 +124,7 @@ class Magi2Model:
             return
         if self.full:
             from .full.transformer import FullTransformer, load_shards, prepare_weights
-            from .magi2_handler import FULL_FOLDER
+            from .magi2_handler import FULL_FOLDER, VISION_FILE, VISION_FOLDER
             from shared.utils.hf import remaining_checkpoint_urls
             with init_empty_weights(include_buffers=True):
                 self.transformer = FullTransformer()
@@ -161,6 +161,7 @@ class Magi2Model:
 
         if self.full:
             from .full.audio import load_codec
+            self.vision_encoder = load_vision(fl.locate_file(f"{VISION_FOLDER}/{VISION_FILE}"))
             self.audio_encoder, self.audio_vae = load_codec(fl.locate_file(f"{FULL_FOLDER}/pretrained_weight/ear_vae_44k.pyt"),
                                                            fl.locate_file(f"{folder}/audio_latent_stats.safetensors"))
             self.audio_encoder._interrupt_check = interrupt_checker(self)
@@ -334,7 +335,7 @@ class Magi2Model:
             from .full.vision import encode_prompt
             refs.validate()
             # A prompt alone cannot identify conditioning from different media.
-            text = encode_prompt(self.text_encoder, self.tokenizer, refs.prompt(prompt), refs, interrupt_checker(self))
+            text = encode_prompt(self.text_encoder, self.vision_encoder, self.tokenizer, refs.prompt(prompt), refs, interrupt_checker(self))
             refs = self._encode_full_references(refs, tile, width * height, image_refs_relative_size)
         else:
             text, = self._encode([prompt])

@@ -28,7 +28,9 @@ Name your references `ref_1`, `ref_2` and so on, counting images first, videos n
 
 You can also use H3 tags such as `<Picture 1>`, `<Video 1>` and `<Audio 1>`. Each kind starts at 1.
 
-Use up to 50 images, three videos and three separate audio clips. Each video or audio clip must last 2 to 30 seconds. Videos can total 60 seconds and separate audio another 60 seconds. Longer references increase attention time and memory use. Image and video references also need the Qwen3.5-27B vision weights on first use.
+Use up to 50 images, three videos and three separate audio clips. Each video or audio clip must last 2 to 30 seconds. Videos can total 60 seconds and separate audio another 60 seconds. Longer references increase attention time and memory use.
+
+MAGI-2 Full includes a separate Qwen3.5-27B INT8 ConvRot vision encoder (467 MB). It runs on the GPU before text encoding only for image or video references. A start image alone skips it.
 
 Start with **896×512 at 12.5 fps**. The default 125 frames last 10 seconds. For a shorter test use 65 frames (5.2 seconds). The maximum is **30 seconds** (375 frames at 12.5 fps or 750 at 25 fps). Choosing 1280×720 or 25 fps raises the cost of each step.
 

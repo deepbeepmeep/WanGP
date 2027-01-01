@@ -211,23 +211,40 @@ def unpack_source(archive, destination, runner, emit=None, *, inventory=None):
     return filenames
 
 
+def _verify_download(directory, runner, emit):
+    try:
+        return load_release(directory, emit=emit, check_cancelled=runner.check_cancelled)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise InstallError("changed_release", f"Incomplete WanGP download: {exc}") from exc
+
+
 def cached_download_release(url, commit, cache, runner, emit):
     repo, commit = repository_name(url), commit_id(commit)
     cache = inside(cache, digest({"repository": repo.lower(), "commit": commit})[:24])
     release = inside(cache, "release")
     with InstallationLock(cache):
-        runner.check_cancelled()
-        if release.exists():
-            emit({"type": "progress", "title": "Reusing Downloaded WanGP", "message": "Verifying cached source files; no source download is needed."})
-            manifest = load_release(release, emit=emit, check_cancelled=runner.check_cancelled)
-            if manifest.get("origin", {}).get("commit") != commit or manifest.get("origin", {}).get("repository", "").lower() != ("https://github.com/" + repo).lower():
-                raise InstallError("changed_release", "Cached source does not match the selected repository and commit")
+        # A cache hit and a fresh download share one retry, always for the pinned commit.
+        for attempt in range(2):
             runner.check_cancelled()
-            return release
-        # Failed/cancelled downloads remain separate from the published cache entry.
-        downloaded = download_release(url, commit, inside(cache, uuid.uuid4().hex[:12]), runner, emit)
+            cached = not attempt and release.exists()
+            if cached:
+                emit({"type": "progress", "title": "Reusing Downloaded WanGP", "message": "Verifying cached source files."})
+            try:
+                candidate = release if cached else download_release(url, commit, inside(cache, uuid.uuid4().hex[:12]), runner, emit)
+                manifest = _verify_download(candidate, runner, emit)
+                break
+            except InstallError as exc:
+                if attempt or exc.code != "changed_release":
+                    raise
+                runner.check_cancelled()
+                if cached:
+                    release.rename(inside(cache, "rejected-" + uuid.uuid4().hex[:12]))
+                emit({"type": "progress", "title": "Redownloading WanGP", "message": f"{exc}. Retrying {repo} at {commit[:8]} once."})
+        if manifest.get("origin", {}).get("commit") != commit or manifest.get("origin", {}).get("repository", "").lower() != ("https://github.com/" + repo).lower():
+            raise InstallError("changed_release", "Cached source does not match the selected repository and commit")
         runner.check_cancelled()
-        downloaded.replace(release)
+        if not cached:
+            candidate.replace(release)
         return release
 
 
@@ -258,17 +275,17 @@ def download_release(url, commit, directory, runner, emit):
         unpack_source(archive, source, runner, emit, inventory=inventory)
         runner.check_cancelled()
         version = local_version(source)
-        # This is a disposable staging cache, not an active installation. Hash
-        # the bytes during extraction instead of reopening/copying/fsyncing
-        # every file again. Transaction preparation validates the staged files;
-        # activation still uses durable, checked copies and rollback journals.
+        # Hash the archive bytes during extraction. The cache verifies the staged
+        # files against this inventory before publishing the directory.
         manifest = source_manifest(inventory, (version + "-" if version else "") + commit[:12])
         manifest.update(trust="github_commit_https", origin={"repository": "https://github.com/" + repo, "commit": commit, "version": version})
         manifest["manifest_sha256"] = digest({key: value for key, value in manifest.items() if key != "manifest_sha256"})
         atomic_json(release / "release.json", manifest)
         runner.check_cancelled()
         return release
-    except (HTTPError, URLError, TimeoutError, zipfile.BadZipFile) as exc:
+    except zipfile.BadZipFile as exc:
+        raise InstallError("changed_release", f"Damaged WanGP source archive: {exc}") from exc
+    except (HTTPError, URLError, TimeoutError) as exc:
         raise InstallError("source_download_failed", f"Could not download this WanGP revision: {exc}") from exc
     finally:
         # Only the temporary archive created by this operation is disposable.

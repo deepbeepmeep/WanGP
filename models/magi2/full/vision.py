@@ -13,9 +13,7 @@ from models.moss_image.text_encoder import TextEncoder
 from shared import media_process
 from shared.prompt_enhancer.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
 from shared.prompt_enhancer.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
-from shared.utils import files_locator as fl
 from shared.utils.phase_progress import GenerationAborted, set_phase_status, text_encoding_progress
-from .assets import VISION_FILE, VISION_FOLDER, VISION_SHARD
 from .references import FFMPEG, load_image, media_seconds, video_size
 from .sampling import PREFIX
 
@@ -31,20 +29,14 @@ class JointTextEncoder(TextEncoder):
         return self._layers(hidden, positions, skip_layers)
 
 
-def load_vision():
+def load_vision(path):
     config = Qwen3_5VisionConfig(depth=27, hidden_size=1152, num_heads=16, intermediate_size=4304, out_hidden_size=5120,
                                 hidden_act="gelu_pytorch_tanh", num_position_embeddings=2304, in_channels=3, patch_size=16,
                                 temporal_patch_size=2, spatial_merge_size=2, deepstack_visual_indexes=[])
     config._attn_implementation = "sdpa"
     with init_empty_weights(include_buffers=False):
         tower = Qwen3_5VisionModel(config)
-    path = fl.locate_file(f"{VISION_FOLDER}/{VISION_FILE}", error_if_none=False)
-    options = {}
-    if not path:
-        path = fl.locate_file(f"{VISION_FOLDER}/{VISION_SHARD}")
-        options["modelPrefix"] = "model.visual"
-    splits = {"qkv": {"mapped_modules": ["q_proj", "k_proj", "v_proj"], "split_sizes": [config.hidden_size] * 3}}
-    offload.load_model_data(tower, path, default_dtype=torch.bfloat16, fused_split_map=splits, **options)
+    offload.load_model_data(tower, path, default_dtype=torch.bfloat16)
     return tower.eval().requires_grad_(False)
 
 
@@ -90,12 +82,10 @@ def _patches(frames):
     return pixels.permute(0, 2, 5, 3, 6, 8, 1, 4, 7).reshape(-1, 1536), (t, h, w)
 
 
-def _visual_features(refs, interrupted):
+def _visual_features(tower, refs, interrupted):
     if not refs.images and not refs.videos:
         return []
     set_phase_status("Encoding Visual References")
-    tower = load_vision()
-    manager = offload.profile({"reference_vision": tower}, 0, budgets={"reference_vision": 0}, quantizeTransformer=False)
     results = []
     def check_abort(*args):
         if interrupted():
@@ -117,7 +107,6 @@ def _visual_features(refs, interrupted):
     finally:
         for hook in hooks:
             hook.remove()
-        manager.release()
     return results
 
 
@@ -168,8 +157,8 @@ def _prompt_inputs(tokenizer, prompt, visual, audio_count, device):
     return (torch.tensor([ids], device=device), torch.cat(positions, dim=1).unsqueeze(1).to(device), features), start
 
 
-def encode_prompt(encoder, tokenizer, prompt, refs, interrupted):
-    visual = _visual_features(refs, interrupted)
+def encode_prompt(encoder, vision_encoder, tokenizer, prompt, refs, interrupted):
+    visual = _visual_features(vision_encoder, refs, interrupted)
     inputs, start = _prompt_inputs(tokenizer, prompt, visual, refs.parents.count(-1), runtime.execution_device(encoder))
     with text_encoding_progress(encoder.layers[:-2], prompt_count=1, calls=1):
         # A contiguous suffix can still retain the entire visual context.
