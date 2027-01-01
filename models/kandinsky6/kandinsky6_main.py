@@ -82,7 +82,7 @@ class model_factory:
         latent = self.vae.encode(image).latent_dist.sample(generator) * self.vae.config.scaling_factor
         return latent.permute(0, 2, 3, 4, 1)  # (1, 1, height, width, channels)
 
-    def _piflow_denoise(self, video, audio, forward, sampling_steps, step_done):
+    def _piflow_denoise(self, video, audio, forward, sampling_steps, step_done, tiny_vae=False):
         piflow = self.config["piflow"]
         shift, eps = piflow["shift"], piflow["eps"]
         raw_t_src = torch.ones(1, device=video.device, dtype=torch.float32)
@@ -92,15 +92,18 @@ class model_factory:
             sigma = shift_timesteps(tau_src, shift)
             pred_video, pred_audio = forward(video, audio, sigma)
             segment = torch.full((1,), float(segment_size), device=video.device, dtype=sigma.dtype)
+            # The last PiFlow grid entry predicts x0 at the current source time.
+            preview = video.float() - sigma * pred_video[:, -1].float() if tiny_vae else None
             video = _piflow_step(pred_video, video, sigma, segment, tau_src, tau_dst, piflow)
             del pred_video
             audio = _piflow_step(pred_audio, audio, sigma, segment, tau_src, tau_dst, piflow)
             del pred_audio
             raw_t_src = tau_dst
-            step_done(step, video)
+            step_done(step, preview if preview is not None else video)
+            del preview
         return video, audio
 
-    def _pdd_denoise(self, video, audio, forward, sampling_steps, step_done):
+    def _pdd_denoise(self, video, audio, forward, sampling_steps, step_done, tiny_vae=False):
         """PDD student (NVIDIA FastGen's Euler PDD sampler, no noise injection): each step runs the network at a node of the fine grid
         and advances both latents over the next block of intervals with the plan-weighted mean of their heads' velocities."""
         pdd, transformer = self.config["pdd"], self.transformer
@@ -115,11 +118,13 @@ class model_factory:
             for head in heads:
                 head.set_plan(plans[step:step + 1])
             pred_video, pred_audio = forward(video, audio, torch.full((1,), sigmas[step], device=video.device, dtype=torch.float32))
+            preview = video - sigmas[step] * pred_video[:, 0].float() if tiny_vae else None
             video.add_(pred_video[:, 0], alpha=sigmas[step + 1] - sigmas[step])
             del pred_video
             audio.add_(pred_audio[:, 0], alpha=sigmas[step + 1] - sigmas[step])
             del pred_audio
-            step_done(step, video)
+            step_done(step, preview if preview is not None else video)
+            del preview
         return video, audio
 
     @generation_progress
@@ -163,7 +168,7 @@ class model_factory:
         if callback is not None:
             callback(-1, None, True, override_num_inference_steps=sampling_steps)
         denoise = self._pdd_denoise if "pdd" in self.config else self._piflow_denoise
-        video, audio = denoise(video, audio, forward, sampling_steps, step_done)
+        video, audio = denoise(video, audio, forward, sampling_steps, step_done, tiny_vae=getattr(callback, "tiny_vae", False))
         del text, ropes
 
         latents = (video[:, :latent_frames] / self.vae.config.scaling_factor).permute(0, 4, 1, 2, 3).to(self.vae.dtype)
