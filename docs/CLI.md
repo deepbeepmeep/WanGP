@@ -100,8 +100,21 @@ python wgp.py --process my_queue.zip --output-dir ./batch_outputs
 --process PATH          # Path to queue (.zip) or settings (.json) file (enables headless mode)
 --dry-run               # Validate file without generating (use with --process)
 --output-dir PATH       # Override output directory (use with --process)
+--gpus LIST             # Share the tasks between several GPUs, e.g. 0,1 (use with --process)
 --verbose LEVEL         # Verbosity level 0-2 for detailed logging
 ```
+
+### Several GPUs
+```bash
+python wgp.py --process my_queue.zip --gpus 0,1
+```
+One WanGP starts per GPU, and each of them runs the next task that no other one has taken. A single generation is not faster: several run at the same time. The numbers are those of `--gpu`.
+
+- Each GPU saves in its own subfolder of the output directory: `gpu0`, `gpu1`... Results of a queue saved from a workspace go there too, not in the gallery of the workspace.
+- The GPUs share the RAM: the RAM that is free at the start is divided equally between them. `--max-ram` and `--perc-reserved-mem-max` are then the totals for all the GPUs.
+- After a failed task, a GPU leaves the next ones to the others until the end of the queue, as it may be the problem. The last GPU goes on.
+- The first queue takes a little longer: every GPU but the first one compiles its own Triton kernels once.
+- Each console line starts with its GPU. A progress bar is shown once, when it ends.
 
 ### Console Output
 The CLI mode provides real-time feedback:
