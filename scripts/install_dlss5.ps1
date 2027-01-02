@@ -30,7 +30,7 @@ accept the copyright, licensing, and security risks and their use is legal for y
 "@
 
 if (-not $AcceptThirdPartyRisk) {
-    $answer = Read-Host "Type I ACCEPT to download and install these components"
+    $answer = Read-Host "Type 'I ACCEPT' to download and install these components:"
     if ($answer -cne "I ACCEPT") {
         throw "Installation cancelled."
     }
