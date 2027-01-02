@@ -43,12 +43,28 @@ def cpu_threads(format=None):
 
 
 _host_launch = None
+_dll_directory_handles = {}
 
 
 def _hip_runtime():
-    """The HIP runtime PyTorch for ROCm ships in torch/lib (amdhip64_<major>.dll on Windows, libamdhip64.so.<major> on Linux), else the system's."""
-    found = sorted(glob.glob(os.path.join(os.path.dirname(torch.__file__), "lib", "amdhip64*.dll" if os.name == "nt" else "libamdhip64.so*")))
-    return found[0] if found else ("amdhip64.dll" if os.name == "nt" else "libamdhip64.so")
+    """The HIP runtime PyTorch for ROCm ships in torch/lib (amdhip64_<major>.dll on Windows, libamdhip64.so.<major> on Linux), or for TheRock's ROCm wheels in the
+    _rocm_sdk_core package beside torch (_rocm_sdk_core/bin/amdhip64_<major>.dll on Windows), else the system's."""
+    if os.name == "nt":
+        torch_dir = os.path.dirname(torch.__file__)
+        site_dir = os.path.dirname(torch_dir)
+        patterns = [os.path.join(torch_dir, "lib", "amdhip64*.dll"), os.path.join(site_dir, "_rocm_sdk_core", "bin", "amdhip64*.dll"), os.path.join(site_dir, "rocm_sdk_core", "bin", "amdhip64*.dll")]
+        found = sorted(path for pattern in patterns for path in glob.glob(pattern))
+        if found:
+            folder = os.path.dirname(found[0])
+            try:
+                if hasattr(os, "add_dll_directory") and folder not in _dll_directory_handles:
+                    _dll_directory_handles[folder] = os.add_dll_directory(folder)
+            except OSError:
+                pass
+            return found[0]
+        return "amdhip64.dll"
+    found = sorted(glob.glob(os.path.join(os.path.dirname(torch.__file__), "lib", "libamdhip64.so*")))
+    return found[0] if found else "libamdhip64.so"
 
 
 def launch_host_job(function, job, stream):
