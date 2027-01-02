@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from transformers import AutoTokenizer
 
 from models.ideogram4.qwen3_vl_configuration import Qwen3VLConfig
-from models.ideogram4.qwen3_vl_transformers import Qwen3VLTextModel, Qwen3VLVisionModel
+from models.ideogram4.qwen3_vl_transformers import Qwen3VLTextModel, Qwen3VLVisionModel, _apply_rotary_inplace
 
 from .interrupt import GenerationInterrupted
 from shared.utils.phase_progress import text_encoding_progress
@@ -18,6 +18,7 @@ VISION_END = 151653
 IMAGE_PAD = 151655
 VIDEO_PAD = 151656
 TEXT_PAD = 151643
+IMPORTANCE_LAYER = 40  # PCRG: the layer whose attention from the prompt to each picture or video gives its importance map
 
 
 class _RawHiddenState(nn.Module):
@@ -134,16 +135,16 @@ class MiniMaxH3TextEncoder(nn.Module):
         def add_text(text):
             entries.extend(self._token_ids(text))
 
-        def add_visual(frames, video=False):
-            entries.extend((VISION_START, {"frames": frames, "video": video}, VISION_END))
+        def add_visual(frames, number, video=False):
+            entries.extend((VISION_START, {"frames": frames, "video": video, "item": number}, VISION_END))
 
-        for item in items:
+        for number, item in enumerate(items):
             kind = item["type"]
             counters[kind] += 1
             if kind == "image":
                 add_text(picture_label.format(counters[kind]))
                 if "frames" in item:  # a text-only presentation has the labels alone
-                    add_visual(item["frames"])
+                    add_visual(item["frames"], number)
             elif kind == "audio":
                 add_text(f"<Audio {counters[kind]}>: ")
             elif kind == "video":
@@ -157,7 +158,7 @@ class MiniMaxH3TextEncoder(nn.Module):
                 for index in range(0, len(timestamps), 2):
                     add_text(f"<{(timestamps[index] + timestamps[index + 1]) / 2.0:.1f} seconds>")
                     if frames is not None:
-                        add_visual(frames[index:index + 2], video=True)
+                        add_visual(frames[index:index + 2], number, video=True)
             else:
                 raise ValueError(f"Unsupported H3 presentation item: {kind}")
         add_text(prompt)
@@ -212,7 +213,42 @@ class MiniMaxH3TextEncoder(nn.Module):
                 del hidden
         return image, tags, result
 
-    def encode(self, prompt, items, device, dtype, picture_label=None, *, captions=None):
+    def _importance_hook(self, visuals, maps):
+        """PCRG: a pre-hook of the attention of layer IMPORTANCE_LAYER that sets maps[item] to the importance of each picture or video of the
+        presentation: the attention that the rows after the last of them (the prompt) pay to its tokens, summed over those rows and over the
+        heads, averaged over the blocks of a video, clipped to its 1st-99th percentile (attention sinks) and scaled to [0, 1], a [rows, columns]
+        map. The prompt rows' queries are computed again against every key with the layer's own projections, one head at a time."""
+        start = max(visual["index"] + visual["size"] for visual in visuals)
+
+        def hook(attention, args, kwargs):
+            hidden = kwargs["hidden_states"]
+            hidden = (hidden[0] if isinstance(hidden, list) else hidden)[0]  # left in its list, where the attention takes it
+            cos, sin = kwargs["position_embeddings"]
+            heads, kv_heads, dim, length = attention.config.num_attention_heads, attention.config.num_key_value_heads, attention.head_dim, hidden.shape[0]
+            q = attention.q_norm(attention.q_proj(hidden[start:]).view(length - start, heads, dim)).transpose(0, 1)[None]
+            k = attention.k_norm(attention.k_proj(hidden).view(length, kv_heads, dim)).transpose(0, 1)[None]
+            q = _apply_rotary_inplace(q, cos[:, start:], sin[:, start:], 1)[0].float()
+            k = _apply_rotary_inplace(k, cos, sin, 1)[0].float()
+            future = torch.ones(length - start, length - start, dtype=torch.bool, device=hidden.device).triu_(1)
+            mass = torch.zeros(length, device=hidden.device)
+            for head in range(heads):
+                scores = q[head] @ k[head * kv_heads // heads].T * attention.scaling
+                scores[:, start:].masked_fill_(future, float("-inf"))
+                mass += scores.softmax(dim=-1).sum(dim=0)
+            blocks = {}
+            for visual in visuals:
+                _, height, width = visual["grid"][0].tolist()
+                blocks.setdefault(visual["item"], []).append(mass[visual["index"]:visual["index"] + visual["size"]].view(height // 2, width // 2))
+            for item, item_blocks in blocks.items():
+                importance = torch.stack(item_blocks).mean(dim=0)
+                low, high = torch.quantile(importance.flatten(), torch.tensor([0.01, 0.99], device=importance.device))
+                maps[item] = (importance.clamp(low, high) - low) / (high - low + 1e-9)
+
+        return hook
+
+    def encode(self, prompt, items, device, dtype, picture_label=None, *, importance=False, captions=None):
+        """importance (PCRG, not with captions): also return the importance map of every picture and video of the presentation, one entry
+        per item (None for the others, and for all with an encoder of fewer layers, such as the distilled one)."""
         entries = self._presentation(prompt, items, picture_label)
         token_ids = []
         visual_specs = []
@@ -220,7 +256,7 @@ class MiniMaxH3TextEncoder(nn.Module):
             if isinstance(entry, int):
                 token_ids.append(entry)
             else:
-                visual_specs.append({"placeholder": len(token_ids), "frames": entry["frames"], "video": entry["video"]})
+                visual_specs.append({"placeholder": len(token_ids), "frames": entry["frames"], "video": entry["video"], "item": entry["item"]})
                 token_ids.append(VIDEO_PAD if entry["video"] else IMAGE_PAD)
 
         encoded_visuals = []
@@ -234,7 +270,7 @@ class MiniMaxH3TextEncoder(nn.Module):
             if merged is None:
                 raise GenerationInterrupted
             encoded_visuals.append({"placeholder": spec["placeholder"], "merged": merged, "deepstack": deepstack,
-                                    "grid": grid, "video": spec["video"]})
+                                    "grid": grid, "video": spec["video"], "item": spec["item"]})
 
         expanded_ids = []
         visuals = []
@@ -267,12 +303,19 @@ class MiniMaxH3TextEncoder(nn.Module):
 
         positions = _mrope_positions(visuals, embeds.shape[1], device)
         self.language_model._interrupt = self._interrupt
-        with text_encoding_progress(self.language_model.layers):
-            output = self.language_model(inputs_embeds=embeds, position_ids=positions, visual_pos_masks=visual_mask if visuals else None,
-                                         deepstack_visual_embeds=deepstack, use_cache=False, return_mid_results_layers=self.mid_result_layers)
+        maps, hook = [None] * len(items), None
+        if importance and visuals and len(self.language_model.layers) > IMPORTANCE_LAYER:
+            hook = self.language_model.layers[IMPORTANCE_LAYER].self_attn.register_forward_pre_hook(self._importance_hook(visuals, maps), with_kwargs=True)
+        try:
+            with text_encoding_progress(self.language_model.layers):
+                output = self.language_model(inputs_embeds=embeds, position_ids=positions, visual_pos_masks=visual_mask if visuals else None,
+                                             deepstack_visual_embeds=deepstack, use_cache=False, return_mid_results_layers=self.mid_result_layers)
+        finally:
+            if hook is not None:
+                hook.remove()
         if output.last_hidden_state is None:
             raise GenerationInterrupted
-        return self._conditioning(output, dtype), tags
+        return (self._conditioning(output, dtype), tags, maps) if importance else (self._conditioning(output, dtype), tags)
 
 
 class MiniMaxH3TextConnector(nn.Module):
