@@ -18,6 +18,9 @@ os.environ["GRADIO_LANG"] = "en"
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 # ROCm: without it, SDPA silently falls back to the math kernel on GPUs where AOTriton is still marked experimental
 os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+# AMD Triton: its buffer-ops pointer canonicalization pass fails to compile some LLM kernels (hyper-connections, router, indexed attention) on ROCm 10 / triton-windows 3.7.1;
+# disabling buffer ops keeps the same kernels on plain pointer operations unless the user overrides it
+os.environ.setdefault("AMDGCN_USE_BUFFER_OPS", "0")
 # OpenBLAS (NumPy, SciPy) commits a 32 MiB buffer per thread at import: 1.5 GB with 24 threads, unused by WanGP's PyTorch computations
 os.environ.setdefault("OPENBLAS_NUM_THREADS", str(min(8, os.cpu_count() or 8)))
 # Set until now at startup by modules that load on first use (the Wan configs, SCAIL, sklearn): Hugging Face tokenizers without their
