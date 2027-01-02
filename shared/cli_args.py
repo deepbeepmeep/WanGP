@@ -87,6 +87,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--attention", type=str, default="", help="attention mode")
     add("--vae-config", type=str, default="", help="vae config mode")
     add("--process", type=str, default="", help="Process a saved queue (.zip) or settings file (.json) without launching the web UI")
+    add("--gpus", type=str, default="", metavar="LIST", help="Share the tasks between several GPUs, e.g. 0,1: one WanGP per GPU, each saving in its own subfolder (use with --process)")
     add("--offline", action="store_true", help="Never download anything: use only the files already on this computer; a missing file stops the operation with an error")
     add("--no-deepy-scheduler", action="store_true", help="Do not run Deepy's scheduled jobs in this WanGP (another one using the same Deepy sessions folder can run them)")
     add("--deepy-server", action="store_true", help="Serve the Deepy chat and media galleries without the Gradio UI")

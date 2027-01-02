@@ -3,7 +3,9 @@ import os, sys
 p = os.path.dirname(os.path.abspath(__file__))
 if p not in sys.path:
     sys.path.insert(0, p)  # before any local import: an embedded Python with a ._pth file does not add the script's folder
+from installation import multi_gpu
 from installation.restart import request_restart, supervise
+if __name__ == "__main__": multi_gpu.run()  # --gpus: one WanGP per GPU, and nothing more is loaded here
 _restart_launch = supervise() if __name__ == "__main__" else False
 # A pipe or a file defaults to the ANSI code page with strict errors: any other character in a print would raise
 for _stream in (sys.stdout, sys.stderr): _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -10473,6 +10475,10 @@ def process_tasks_cli(queue, state):
 
     for task_idx, task in enumerate(queue):
         task_no = task_idx + 1
+        if not multi_gpu.take(task_no):  # --gpus: another GPU runs it
+            continue
+        if multi_gpu.shared_queue():  # the gallery of a workspace is a single file, which the GPUs would overwrite: each one saves in its own folder
+            task.pop("workspace_id", None)
         prompt_preview = (task.get('prompt', '') or '')[:60]
         print(f"\n[Task {task_no}/{total_tasks}] {prompt_preview}...")
 
@@ -10570,17 +10576,21 @@ def process_tasks_cli(queue, state):
         else:
             failed += 1
             notification_run.task_failed()
+            if multi_gpu.leave_queue():
+                print("  This GPU leaves the next tasks to the others")
+                break
 
     gen["queue"] = []
     release_ram_cache()  # the queue is done: the RAM a next generation of the same model would have reused goes back to the system
     elapsed = generation_clock(gen) - start_time
     print(f"\n{'='*50}")
-    summary = f"Queue completed: {completed}/{total_tasks} tasks in {format_time(elapsed)}"
+    notification_run.total_tasks = completed + failed + skipped  # --gpus: the tasks of this GPU
+    summary = f"Queue completed: {completed}/{notification_run.total_tasks} tasks in {format_time(elapsed)}"
     if skipped > 0:
         summary += f" ({skipped} skipped)"
     print(summary)
     notifications.finish_queue(server_config, gen, notification_run, elapsed)
-    return completed == (total_tasks - skipped)
+    return failed == 0
 
 
 def get_generation_status(prompt_no, prompts_max, repeat_no, repeat_max, window_no, total_windows):
