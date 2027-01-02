@@ -344,6 +344,18 @@
     "url": "https://github.com/g3n3rativ3/wan2gp-stereo3d-studio"
   },
   {
+    "name": "Traditional Chinese UI (繁體中文介面)",
+    "author": "WEIYIN-11",
+    "version": "1.0.0",
+    "description": "Shows the WanGP interface, Showrunner included, in Traditional Chinese (Taiwan). Disable it to get English back.",
+    "type": [
+      "extension"
+    ],
+    "date": "2026-12-20",
+    "wan2gp_version": "21.33",
+    "url": "https://github.com/WEIYIN-11/wan2gp-zh-tw"
+  },
+  {
     "name": "Video Compressor",
     "author": "Jedsdeadbaby",
     "version": "0.2",
