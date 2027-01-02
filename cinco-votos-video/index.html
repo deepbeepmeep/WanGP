@@ -1,0 +1,63 @@
+<!doctype html>
+<html
+  lang="pt-BR"
+  data-composition-variables='[
+    {"id":"color-ground","type":"color","label":"Fundo","default":"#F4EDDA"},
+    {"id":"color-ink","type":"color","label":"Texto","default":"#153C38"},
+    {"id":"color-accent","type":"color","label":"Destaque","default":"#E74C3C"},
+    {"id":"font-display","type":"string","label":"Fonte","default":"Outfit"}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      :root {
+        --color-ground: #F4EDDA;
+        --color-ink: #153C38;
+        --color-accent: #E74C3C;
+        --font-display: Outfit, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--color-ground);
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        background: var(--color-ground);
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="35"
+      data-width="1920"
+      data-height="1080"
+    >
+      <div
+        id="journey"
+        data-composition-id="journey"
+        data-composition-src="compositions/journey.html"
+        data-start="0"
+        data-duration="35"
+        data-track-index="1"
+        data-track-kind="graphics"
+        data-width="1920"
+        data-height="1080"
+      ></div>
+    </div>
+    <script>
+      window.__timelines["main"] = gsap.timeline({ paused: true });
+    </script>
+  </body>
+</html>
