@@ -1,0 +1,16 @@
+{
+    "model": {
+        "name": "Kandinsky S2V 1.0 Pro Base 21B",
+        "architecture": "kandinsky_s2v_pro",
+        "description": "Kandinsky S2V 1.0 Pro is the 21B version: a start image and a voice track become a talking video, with 50 steps and CFG 3.0 per 5-second chunk.",
+        "group": "kandinsky_s2v",
+        "URLs": [
+            "https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Pro/resolve/main/model/kandinsky_s2v_pro.safetensors"
+        ]
+    },
+    "prompt": "",
+    "num_inference_steps": 50,
+    "guidance_scale": 3.0,
+    "video_length": 125,
+    "resolution": "512x512"
+}

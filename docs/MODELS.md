@@ -123,6 +123,14 @@ Names such as FusioniX, FastWan, Lightning and Self-Forcing identify particular 
 
 Start with **five seconds at 832×480 and 24 fps**. Longer clips, up to ten seconds, are possible but can lose consistency. Describe the scene, action, camera and sound; the optional Prompt Enhancer can help with Kandinsky's speech and audio tags. There is no end-image, supplied-audio or continuation workflow. Kandinsky 5 remains available separately.
 
+### Kandinsky S2V 1.0
+
+Animate a **start image** with a **voice recording**. Select [Lite Distilled 2B](modeltype:kandinsky_s2v_lite_distill) or [Pro Distilled 21B](modeltype:kandinsky_s2v_pro_distill) for 16 steps per chunk. [Lite Base](modeltype:kandinsky_s2v_lite) and [Pro Base](modeltype:kandinsky_s2v_pro) use 50 schedule points and guidance 3.0 by default. A prompt is optional. For Base, a blank negative prompt uses the reference default.
+
+Choose 512×512, 768×512 or 512×768. WanGP crops the start image to fit. Start with **125 frames at 25 fps** for five seconds. Increase the frame count to follow a longer recording (250 frames for ten seconds). Each chunk uses the preceding frames for continuity. The clip ends at the requested length or the end of the recording, whichever comes first.
+
+The first run downloads the selected checkpoint (about 4.2 GiB for Lite or 39.8 GiB for Pro) and a shared 16.6 GiB Qwen2.5-Omni Thinker, plus CLIP and the HunyuanVideo VAE if missing.
+
 ### Other video families
 
 These are independent families, rather than variants of each other:

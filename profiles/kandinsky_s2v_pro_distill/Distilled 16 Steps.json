@@ -1,0 +1,4 @@
+{
+  "num_inference_steps": 16,
+  "guidance_scale": 1.0
+}
