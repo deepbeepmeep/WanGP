@@ -225,10 +225,11 @@ function render(){
   const nav=[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["storage","storage","Storage"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]
     .filter(([page])=>state.preferences.installations.length||["install","preferences","storage"].includes(page));
   document.querySelector("#app").innerHTML=html(
-    '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav><div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div>{managerNew}{star}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div><div class="topbar-tools">{picker}{toggle}</div></header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
+    '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav>{language}<div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div>{managerNew}{star}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div><div class="topbar-tools">{picker}{toggle}</div></header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
       shellState:state.consoleExpanded?'inert aria-hidden="true"':"",
       expandedConsole:state.consoleExpanded?consoleMarkup(launchLog(),"server-log","Start WanGP to see its console output here."):"",
       nav:nav.map(([page,icon,label])=>button("navigate",svg(icon)+label,state.page===page?"active":"",false,'data-page="'+page+'"')).join(""),
+      language:window.wangpI18n?.select()??"",
       warn:state.runtime_error||state.runtime_pending?"warn":"",runtime:state.runtime_error?"Runtime needs attention":state.runtime_pending?"Checking local runtime…":"Local runtime ready",version:esc(state.version||"0.1.0"),
       managerNew:state.page!=="overview"&&state.managerUpdate&&newerVersion(state.managerUpdate.version,state.version||"0")?button("view-manager-update","Manager "+esc(state.managerUpdate.version)+" is available","text-link small manager-new"):"",
       star:button("github-star","★ Star WanGP on GitHub","text-link small manager-new",false,'title="Opens the WanGP project page in your browser"'),
@@ -908,7 +909,8 @@ document.addEventListener("input",event=>{
 });
 document.addEventListener("change",async event=>{
   try{
-    if(event.target.id==="installation-picker"){await invoke("select_installation",{root:event.target.value});state.preferences.selected=event.target.value;state.inspection=null;state.versions=[];state.retention=null;await navigate(state.page);}
+    if(event.target.id==="language"){window.wangpI18n.set(event.target.value);render();}
+    else if(event.target.id==="installation-picker"){await invoke("select_installation",{root:event.target.value});state.preferences.selected=event.target.value;state.inspection=null;state.versions=[];state.retention=null;await navigate(state.page);}
     else if(event.target.dataset.versionKey&&state.storage){
       const {keys}=state.storage;
       if(event.target.checked)keys.add(event.target.dataset.versionKey);else keys.delete(event.target.dataset.versionKey);

@@ -139,3 +139,4 @@ dialog{border:1px solid var(--line);border-radius:17px;padding:29px;width:460px;
 .storage-line .path{margin-top:5px;overflow-wrap:anywhere;white-space:normal}
 .storage-size{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
 .storage-item .notice{margin:12px 0 0}.storage-item .actions{margin-top:12px}
+.language-picker{margin-top:auto;padding:0 12px 14px;font-size:11px;color:var(--muted)}.language-picker label{display:block;margin-bottom:5px}.language-picker select{width:100%}.language-picker+.sidebar-bottom{margin-top:0}
