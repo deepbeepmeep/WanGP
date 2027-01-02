@@ -224,7 +224,9 @@ class Pipeline:
             codes, condition, score = self.composer.compose(style, lyrics, score, source != "2", duration_seconds,
                                                             seed, temperature, top_k, top_p, fields)
         finally:
-            self.engine.suspend()  # its VRAM given back for the acoustic stages, its CUDA graphs kept for the next song
+            # release the state pool's addresses too (suspend keeps them reserved, and the acoustic's VMM
+            # allocations can land on one: its weights then read unmapped memory, CUBLAS_STATUS_EXECUTION_FAILED)
+            self.engine.release_runtime_allocations()
         check_abort()
         parts = self.synthesize(codes, condition, seed, sampling_steps, callback, loras_slists, sample_solver)
         audio = self.decode(parts, len(codes), VAE_tile_size)
