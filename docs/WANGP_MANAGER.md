@@ -26,6 +26,10 @@ chmod +x WanGPManager-x86_64.AppImage
 4. Choose **Download and prepare** for an online installation or **Prepare installation** for a local copy. Manager may download files while it checks dependencies.
 5. Review the summary and choose **Install WanGP** to install Python and the selected packages.
 
+On Windows, Manager uses your existing Git installation when available. If Git is missing, Manager automatically downloads and verifies a private copy of MinGit for plugin installs and updates. It also checks when you start an existing installation. This requires no administrator access and leaves your system PATH unchanged.
+
+If the Git download fails, you can still start WanGP. Check **Console & logs** and start WanGP through Manager again when you’re online. Manager retries the download automatically.
+
 ## Add an existing installation
 
 1. Open **Install / Add → Use existing installation**. Select the folder containing `wgp.py` or the root of a managed installation.
@@ -33,7 +37,7 @@ chmod +x WanGPManager-x86_64.AppImage
 3. If needed, use **Choose another Conda environment or Python** to select a Conda environment or browse to the Python executable you already use.
 4. Choose **Add installation**. Registration leaves your packages, models, plugins and settings in place.
 
-You can launch a registered installation even if Manager cannot update it. To update an existing copy, you need Git, a WanGP Git checkout and a virtual or Conda environment. Conda environments also require Conda. Stop WanGP and commit or stash changes to tracked source files before updating. Allow disk space for a second environment so you can roll back.
+You can launch a registered installation even if Manager cannot update it. To update an existing copy, you need a WanGP Git checkout and a virtual or Conda environment. On Linux, install Git first. Conda environments also require Conda. Stop WanGP and commit or stash changes to tracked source files before updating. Allow disk space for a second environment so you can roll back.
 
 ## Start WanGP
 

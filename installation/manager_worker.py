@@ -32,6 +32,7 @@ from .state import InstallError, InstallationLock, inside, plain_path, read_json
 from .transactions import TransactionEngine, active_operation, identifier, inspect_owned_source, prepare_transaction, read_installation, version_history
 from .uv import UvRuntime
 from .version import local_version
+from .windows_git import manager_git
 
 
 PROTOCOL = 1
@@ -159,7 +160,9 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
             root = plan["installation_root"] if plan else args["root"]
             runtime = UvRuntime(runtime.executable, runtime.data_directory, runtime.offline, runtime.base_python,
                                 cache_directory=inside(root, ".manager/cache/uv"))
-        result = _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan)
+        runner = ProcessRunner(data / "logs" / (request_id + ".log"), cancelled=cancelled.is_set, events=emit)
+        with manager_git(action, args, data, runtime, runner, plan):
+            result = _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan, runner)
     except Exception:
         if action == "preview":
             discard_preview(data, preview, emit)
@@ -169,8 +172,7 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
     return result
 
 
-def _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan):
-    runner = ProcessRunner(data / "logs" / (request_id + ".log"), cancelled=cancelled.is_set, events=emit)
+def _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan, runner):
     preferences = data / "preferences.json"
     settings = read_json(preferences) if action in ("preview", "apply", "environment_usage", "manager_storage", "remove_version") and preferences.exists() else {}
     kernel_options = {"kernel_updates": settings.get("update_kernel_wheels", True), "registrations": settings.get("installations", [])}

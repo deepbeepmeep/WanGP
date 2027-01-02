@@ -131,6 +131,8 @@ def manager_storage(data, registrations, args, runtime, runner, emit):
         ("logs", "Manager logs", data / "logs", None),
         ("python", "Managed Python runtimes", data / "runtime/python", None),
     ]
+    if (data / "runtime/git").is_dir():
+        locations.append(("git", "Git for Windows", data / "runtime/git", None))
     if root:
         base = Path(root) / ".manager"
         locations.extend([
